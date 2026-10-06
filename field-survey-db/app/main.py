@@ -454,6 +454,110 @@ def forms_publish(payload: dict = Body(...)) -> JSONResponse:
     return JSONResponse({"ok": True, "form": form})
 
 
+def _unique_tpl_name(base: str) -> str:
+    base = " ".join(str(base or "").split())[:50] or "디지털 입력 양식"
+    names = set(_TEMPLATES.list_names())
+    if base not in names:
+        return base
+    i = 2
+    while f"{base} ({i})" in names:
+        i += 1
+    return f"{base} ({i})"
+
+
+_AUTO_SAVED: dict[str, str] = {}     # doc_id → 그 조사표로 저장한 템플릿 이름(공개 실패 후 다시 눌러도 템플릿을 늘리지 않게)
+
+
+@app.post("/api/forms/auto/analyze")
+def forms_auto_analyze(file: UploadFile) -> JSONResponse:
+    """조사표(hwpx·pdf) 한 건 → 박스 자동 생성 → 입력 양식으로 고도화(필수·고르기 목록·날짜·사진…) → 검토 화면용 결과.
+
+    아직 아무것도 저장하지 않는다(문서만 기억). 검토 뒤 /api/forms/auto/publish 가 템플릿 저장 + 양식 만들기.
+    한글 변환·글자 인식이 오래 걸리므로 async 가 아닌 함수(작업 스레드에서 돌아 다른 요청을 막지 않음)."""
+    from core import form_auto
+    name = Path(file.filename or "조사표.pdf").name
+    if Path(name).suffix.lower() not in (".pdf", ".hwpx", ".hwp"):
+        return JSONResponse({"error": "조사표는 PDF 또는 한글(hwpx) 파일이어야 합니다."}, status_code=400)
+    req_dir = config.UPLOAD_DIR / ("auto_" + uuid.uuid4().hex[:8])
+    req_dir.mkdir(parents=True, exist_ok=True)
+    src = req_dir / name
+    with src.open("wb") as f:
+        shutil.copyfileobj(file.file, f)
+    try:
+        pdf_path = to_pdf(str(src), str(config.PDF_CACHE_DIR))
+        doc = read_pdf(pdf_path)
+    except Exception as e:  # noqa: BLE001
+        msg = str(e)
+        if src.suffix.lower() in (".hwpx", ".hwp"):
+            msg = (f"hwpx를 PDF로 변환하지 못했습니다. 한글(HWP)이 설치되어 있어야 합니다. "
+                   f"(원인: {e}) — PDF 파일을 직접 올리면 한글 없이도 됩니다.")
+        return JSONResponse({"error": msg}, status_code=400)
+    if doc.pages and _unread_scan_pages(doc) == len(doc.pages):
+        return JSONResponse({"error": "스캔 문서인데 글자를 읽지 못했습니다 — 글자 인식(OCR) 기능을 받은 뒤 다시 올리거나, "
+                                      "빈 양식 PDF(한글에서 PDF로 저장)를 올리세요.",
+                             "ocr_missing": True, "ocr_setup": ocr_runtime.status()}, status_code=400)
+    if _survey_info(doc, pdf_path):
+        return JSONResponse({"error": "설문지(문항·척도표) 형식은 아직 디지털 입력 양식으로 자동 변환하지 않습니다. "
+                                      "칸이 있는 조사표를 올리거나 템플릿 디자이너에서 박스를 직접 지정하세요."},
+                            status_code=422)
+    try:
+        r = form_auto.auto_form(_suggest_all(doc, pdf_path), doc, pdf_path)
+    except Exception as e:  # noqa: BLE001
+        return JSONResponse({"error": f"양식을 분석하지 못했습니다: {e}"}, status_code=500)
+    if not any((b.get("mode") != "title") and not (b.get("form") or {}).get("skip") for b in r["boxes"]):
+        return JSONResponse({"error": "입력 칸을 찾지 못했습니다 — 표 테두리가 있는 조사표에서 동작합니다. "
+                                      "템플릿 디자이너에서 박스를 직접 그려 저장한 뒤 템플릿으로 만드세요."}, status_code=422)
+    doc_id = uuid.uuid4().hex[:10]
+    _PDF_DOCS[doc_id] = {"pdf_path": pdf_path, "doc": doc}
+    title = r["title"] or Path(file.filename or "").stem
+    return JSONResponse({
+        "doc_id": doc_id, "filename": file.filename, "title": title,
+        "name": _unique_tpl_name(f"{title} · 디지털 입력"),
+        "pages": [{"page_no": p.page_no, "width": p.width, "height": p.height} for p in doc.pages],
+        "boxes": r["boxes"], "choices": r["choices"], "dropped": r["dropped"],
+    })
+
+
+@app.post("/api/forms/auto/publish")
+def forms_auto_publish(payload: dict = Body(...)) -> JSONResponse:
+    """검토한 박스 → 템플릿 저장(양식 PDF 함께) → 디지털 양식 만들기 → 공유 링크. 같은 이름 템플릿은 덮지 않는다."""
+    doc_id = str(payload.get("doc_id") or "")
+    entry = _PDF_DOCS.get(doc_id)
+    if not entry:
+        return JSONResponse({"error": "올린 조사표를 찾을 수 없습니다(도우미를 다시 켰다면 조사표를 다시 올려 주세요)."},
+                            status_code=404)
+    boxes = [b for b in (payload.get("boxes") or []) if isinstance(b, dict) and str(b.get("field") or "").strip()]
+    try:
+        for b in boxes:
+            for k in ("x0", "y0", "x1", "y1"):
+                b[k] = float(b[k])
+            b["page"] = int(b.get("page", 0) or 0)
+            if not isinstance(b.get("form"), dict):
+                b["form"] = {}
+    except (KeyError, TypeError, ValueError):
+        return JSONResponse({"error": "박스 좌표가 올바르지 않습니다."}, status_code=400)
+    if not boxes:
+        return JSONResponse({"error": "입력 항목이 없습니다."}, status_code=400)
+    # 같은 조사표로 이미 저장했으면(공개 실패 후 다시 누름) 그 템플릿을 덮는다 — 아니면 기존 템플릿을 덮지 않는 새 이름
+    name = _AUTO_SAVED.get(doc_id) if _TEMPLATES.get(_AUTO_SAVED.get(doc_id, "")) else None
+    name = name or _unique_tpl_name(payload.get("name") or "디지털 입력 양식")
+    _TEMPLATES.save(name, boxes, origin="auto")
+    _AUTO_SAVED[doc_id] = name
+    pdf = _tpl_pdf_path(name)
+    try:
+        shutil.copyfile(entry["pdf_path"], pdf)
+    except OSError:
+        pdf = None
+    try:
+        form = forms.publish(_FORMS, _forms_client(), name, boxes, pdf if pdf and pdf.exists() else None,
+                             title=(payload.get("title") or "").strip(), gps=bool(payload.get("gps")))
+    except forms.FormsError as e:
+        return JSONResponse({"error": f"{e} — 템플릿 '{name}' 은 저장해 두었으니 연결되면 아래 '저장된 템플릿으로 만들기'에서 "
+                                      f"다시 만들 수 있습니다.", "template": name},
+                            status_code=_forms_err(e).status_code)
+    return JSONResponse({"ok": True, "form": form, "template": name})
+
+
 @app.post("/api/forms/{form_id}/sync")
 def forms_sync(form_id: str) -> JSONResponse:
     if not _form_or_404(form_id):
@@ -1277,6 +1381,8 @@ def _pdf_apply_auto(files: list[UploadFile], req_dir, stamp: str,
     # ① 화면에 불러온 템플릿 ② 가장 최근 저장본 순으로 앞에 둔다.
     cur_name = next((n for n, t in saved if box_list and _same_boxes(box_list, t["boxes"])), None)
     saved.sort(key=lambda nt: nt[1].get("saved_at") or "", reverse=True)   # 최근 저장 순(없으면 뒤로, 순서 유지)
+    # 조사표를 올려 자동으로 만든 디지털 입력용 템플릿(라벨 칸 뺌·선택지 칸 합침)은 사람이 다듬은 템플릿보다 뒤로
+    saved.sort(key=lambda nt: 1 if nt[1].get("origin") == "auto" else 0)
     saved.sort(key=lambda nt: 0 if nt[0] == cur_name else 1)
     # 화면의 박스가 저장 템플릿을 그대로 불러온 것(템플릿 모드)이면 '현재 양식'으로
     # 중복 등록하지 않는다 — 제목 없는 복사본이 끼어들어 미등록 양식을 흡수하는 것 방지

@@ -8,6 +8,7 @@
   · 템플릿의 양식 PDF 가 값이 인쇄된 '작성 예시'면 칸 안의 예시 값·√·사진을 흰색으로 덮고 쓴다(빈 양식이면 그대로)
 글꼴은 PyMuPDF 에 든 CJK(Droid Sans Fallback) — 한글·√ 모두 있어 따로 설치할 것이 없다. 저장할 때 쓴 글자만 남겨(subset) 파일을 작게 한다.
   · 체크 박스 안에 인쇄된 작은 네모(□)가 있으면 그 위에 √ 를 찍는다(라벨과 네모가 한 박스일 때)
+  · 고르기 목록(box["form"]["marks"], core/form_auto)은 고른 선택지의 네모에 √, 네모 없는 선택지는 글자에 동그라미
 """
 from __future__ import annotations
 
@@ -26,6 +27,8 @@ def _fmt(v) -> str:
         return "√"
     if isinstance(v, float):
         return str(int(v)) if v.is_integer() else repr(v)
+    if isinstance(v, list) and all(isinstance(x, (str, int, float)) for x in v):
+        return ", ".join(str(x).strip() for x in v if str(x).strip())
     if isinstance(v, (list, dict)):
         return json.dumps(v, ensure_ascii=False)
     return str(v).strip()
@@ -116,6 +119,26 @@ def _draw_check(page, font, rect) -> None:
     tw = fitz.TextWriter(page.rect, color=INK)
     tw.append(fitz.Point(x, y), "√", font=font, fontsize=fs)
     tw.write_text(page)
+
+
+def _fill_choice(page, font, marks: list[dict], value) -> None:
+    """고르기 목록 — 고른 선택지의 네모에 √(네모가 없는 '기타' 같은 선택지는 글자에 동그라미)."""
+    import fitz
+    chosen = value if isinstance(value, list) else [value]
+    picked = {"".join(str(x).split()) for x in chosen if x not in (None, "", False)}
+    for m in marks:
+        try:
+            r = fitz.Rect(float(m["x0"]), float(m["y0"]), float(m["x1"]), float(m["y1"]))
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not m.get("circle") and not m.get("glyph"):   # 글자 네모(□맑음)는 네모 자체가 글자라 덮으면 사라진다
+            _clear(page, r)                              # 작성 예시의 √ 가 남지 않게(그려진 네모 안쪽만)
+        if "".join(str(m.get("label", "")).split()) not in picked:
+            continue
+        if m.get("circle"):
+            page.draw_oval(fitz.Rect(r.x0 - 3, r.y0 - 2, r.x1 + 3, r.y1 + 2), color=INK, width=0.9, overlay=True)
+        else:
+            _draw_check(page, font, fitz.Rect(r.x0 - 1, r.y0 - 1, r.x1 + 1, r.y1 + 1))
 
 
 def _table_grid(pdf_path: str, page_no: int, rect, header_rows: int) -> list[list]:
@@ -216,6 +239,10 @@ def fill_pdf(template_pdf: str, boxes: list[dict], entries: list[dict], out_path
             except (KeyError, TypeError, ValueError):
                 continue
             v = values.get(key)
+            marks = (b.get("form") or {}).get("marks") or []
+            if marks and mode not in ("check", "image", "table"):
+                _fill_choice(page, font, marks, v)
+                continue
             if mode == "check":
                 _clear(page, rect)                      # 예시로 찍힌 √ 가 남지 않게
                 if _is_checked(v):

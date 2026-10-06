@@ -46,6 +46,173 @@ $("publishBtn").addEventListener("click", async () => {
   } finally { hideOverlay(); }
 });
 
+// ---- 1-가. 조사표 올리기 → 자동 분석(박스·필수·고르기 목록…) → 검토 → 템플릿 저장 + 양식 만들기
+let AUTO = null;          // {doc_id, title, name, pages, boxes}
+const TYPE_OPTS = [
+  ["text", "글(한 줄)"], ["long", "긴 글"], ["number", "숫자"], ["date", "날짜"], ["time", "시각"],
+  ["datetime", "날짜·시각"], ["choice", "고르기(하나)"], ["multi", "고르기(여러 개)"],
+];
+const FIXED = { title: "제목(머리글)", table: "표(여러 행)", image: "사진", check: "체크" };
+
+function boxType(b) {
+  const f = b.form || {};
+  if (f.type === "choice") return f.multiple ? "multi" : "choice";
+  if ((f.type || "text") === "text" && f.multiline) return "long";
+  return f.type || (b.mode === "number" ? "number" : "text");
+}
+function boxLabel(b) {
+  const f = b.form || {};
+  if (f.label) return f.label;
+  if (b.use_anchor && b.anchor && b.anchor.label) return b.anchor.label;
+  return String(b.field || "").replace(/^P\d+_/, "") || "항목";
+}
+
+const drop = $("autoDrop");
+$("autoPick").addEventListener("click", () => $("autoFile").click());
+$("autoFile").addEventListener("change", () => { const f = $("autoFile").files[0]; if (f) analyze(f); $("autoFile").value = ""; });
+["dragenter", "dragover"].forEach((t) => drop.addEventListener(t, (e) => { e.preventDefault(); drop.classList.add("over"); }));
+["dragleave", "drop"].forEach((t) => drop.addEventListener(t, (e) => { e.preventDefault(); drop.classList.remove("over"); }));
+drop.addEventListener("drop", (e) => { const f = e.dataTransfer.files && e.dataTransfer.files[0]; if (f) analyze(f); });
+
+async function analyze(file) {
+  $("autoMsg").textContent = ""; $("publishMsg").textContent = "";
+  showOverlay("조사표를 읽고 입력 칸을 찾는 중… (한글 파일은 PDF 변환에 20초쯤 걸립니다)");
+  try {
+    const fd = new FormData(); fd.append("file", file);
+    AUTO = await api("/api/forms/auto/analyze", { method: "POST", body: fd });
+    if (!$("titleInput").value.trim() && AUTO.title) $("titleInput").value = AUTO.title;
+    if ($("autoSkipReview").checked) { hideOverlay(); await autoPublish(); return; }
+    renderReview();
+    $("autoReview").hidden = false; drop.hidden = true;
+    $("autoReview").scrollIntoView({ behavior: "smooth", block: "start" });
+  } catch (e) {
+    $("autoMsg").textContent = "분석하지 못했습니다: " + e.message;
+  } finally { hideOverlay(); }
+}
+
+function renderReview() {
+  const live = AUTO.boxes.filter((b) => b.mode !== "title" && !(b.form || {}).skip);
+  const nChoice = live.filter((b) => (b.form || {}).type === "choice").length;
+  const nReq = live.filter((b) => (b.form || {}).required).length;
+  $("rvTitle").textContent = AUTO.title || AUTO.filename || "조사표";
+  $("rvSummary").textContent = ` · 입력 항목 ${live.length}개 · 고르기 목록 ${nChoice}개 · 필수 ${nReq}개`
+    + (AUTO.dropped && AUTO.dropped.length ? ` · 라벨 칸 ${AUTO.dropped.length}개 제외` : "");
+  $("rvName").textContent = `템플릿 이름: ${AUTO.name}`;
+  // 쪽 그림 + 박스
+  $("rvPages").innerHTML = AUTO.pages.map((p) => `<div class="rv-page" data-p="${p.page_no}"><img src="/api/pdf/page/${AUTO.doc_id}/${p.page_no}" alt="${p.page_no + 1}쪽"></div>`).join("");
+  AUTO.boxes.forEach((b, i) => {
+    const pg = AUTO.pages.find((p) => p.page_no === b.page); const host = $("rvPages").querySelector(`[data-p="${b.page}"]`);
+    if (!pg || !host) return;
+    const d = document.createElement("div"); d.className = "rv-box"; d.dataset.i = i;
+    Object.assign(d.style, { left: (b.x0 / pg.width * 100) + "%", top: (b.y0 / pg.height * 100) + "%",
+      width: ((b.x1 - b.x0) / pg.width * 100) + "%", height: ((b.y1 - b.y0) / pg.height * 100) + "%" });
+    d.innerHTML = `<i>${b.order || i + 1}</i>`;
+    d.addEventListener("mouseenter", () => hot(i, true)); d.addEventListener("mouseleave", () => hot(i, false));
+    d.addEventListener("click", () => { const r = $("rvTable").querySelector(`tr[data-i="${i}"]`); if (r) r.scrollIntoView({ block: "center", behavior: "smooth" }); });
+    host.appendChild(d);
+  });
+  // 항목 표
+  const rows = AUTO.boxes.map((b, i) => {
+    const f = b.form || {}, on = !f.skip, fixed = FIXED[b.mode];
+    let typeCell, detail = "";
+    if (fixed) {
+      typeCell = `<span class="fixed">${fixed}</span>`;
+      if (b.mode === "table") detail = (b.columns || []).map((c) => `<span class="tag">${esc(c)}${(f.col_types || {})[c] === "number" ? " · 숫자" : ""}</span>`).join("");
+      if (b.mode === "check" && f.group) detail = `<span class="tag">묶음: ${esc(f.group)}</span>`;
+    } else {
+      const t = boxType(b);
+      typeCell = `<select data-k="type">${TYPE_OPTS.map(([v, l]) => `<option value="${v}"${v === t ? " selected" : ""}>${l}</option>`).join("")}</select>`;
+      detail = `<input type="text" class="opt" data-k="options" placeholder="선택지 (쉼표로 구분)" value="${esc((f.options || []).join(", "))}"${t === "choice" || t === "multi" ? "" : " hidden"}>`
+        + `<input type="text" class="opt" data-k="hint" placeholder="안내 문구(선택)" value="${esc(f.hint || "")}">`
+        + ((f.marks || []).length ? `<span class="tag" title="PDF 에서 고른 선택지 네모에 √">□ 선택지 ${f.marks.length}개 · PDF 에 √</span>` : "")
+        + (f.show_if ? `<span class="tag">‘${esc(f.show_if.value)}’ 고를 때만 보임</span>` : "")
+        + (f.unit ? `<span class="tag">단위 ${esc(f.unit)}</span>` : "");
+    }
+    const req = b.mode === "title" || b.mode === "check" ? "" : `<input type="checkbox" data-k="required"${f.required ? " checked" : ""} title="필수">`;
+    return `<tr data-i="${i}" class="${on ? "" : "off"}">
+      <td><input type="checkbox" data-k="on"${on ? " checked" : ""} title="입력 양식에 넣기"></td>
+      <td class="num">${b.order || i + 1}</td>
+      <td><input type="text" data-k="label" value="${esc(b.mode === "title" ? (f.label || AUTO.title || "제목") : boxLabel(b))}"></td>
+      <td>${typeCell}</td><td style="text-align:center">${req}</td><td>${detail}</td></tr>`;
+  });
+  $("rvTable").innerHTML = `<thead><tr><th>넣기</th><th>#</th><th>항목 이름</th><th>유형</th><th>필수</th><th>선택지 · 안내</th></tr></thead><tbody>${rows.join("")}</tbody>`;
+  $("rvTable").querySelectorAll("tr[data-i]").forEach((tr) => {
+    const i = +tr.dataset.i;
+    tr.addEventListener("mouseenter", () => hot(i, true)); tr.addEventListener("mouseleave", () => hot(i, false));
+    tr.addEventListener("input", (e) => onReviewEdit(i, tr, e.target));
+    tr.addEventListener("change", (e) => onReviewEdit(i, tr, e.target));
+  });
+  syncBoxes();
+}
+
+function hot(i, on) {
+  const d = $("rvPages").querySelector(`.rv-box[data-i="${i}"]`), r = $("rvTable").querySelector(`tr[data-i="${i}"]`);
+  if (d) { d.classList.toggle("hot", on); if (on) d.scrollIntoView({ block: "nearest" }); }
+  if (r) r.classList.toggle("hot", on);
+}
+function syncBoxes() {
+  AUTO.boxes.forEach((b, i) => { const d = $("rvPages").querySelector(`.rv-box[data-i="${i}"]`); if (d) d.classList.toggle("off", !!(b.form || {}).skip); });
+}
+
+function onReviewEdit(i, tr, el) {
+  const b = AUTO.boxes[i]; const f = (b.form = b.form || {}); const k = el.dataset.k;
+  if (k === "on") { if (el.checked) delete f.skip; else f.skip = true; tr.classList.toggle("off", !el.checked); syncBoxes(); }
+  else if (k === "label") f.label = el.value.trim();
+  else if (k === "required") f.required = el.checked;
+  else if (k === "hint") f.hint = el.value.trim();
+  else if (k === "options") {
+    const before = f.options || [];
+    f.options = el.value.split(/[,，、]/).map((s) => s.trim()).filter(Boolean);
+    // PDF 의 √ 자리(marks)는 선택지 순서대로 — 이름을 고치면 같은 자리의 이름도 바꾸고, 그 선택지를 보는 조건 항목도 따라간다
+    (f.marks || []).forEach((m, j) => { if (j < f.options.length) m.label = f.options[j]; });
+    before.forEach((old, j) => {
+      const now = f.options[j];
+      if (now && now !== old) AUTO.boxes.forEach((x) => { const si = (x.form || {}).show_if; if (si && si.field === b.field && si.value === old) si.value = now; });
+    });
+  }
+  else if (k === "type") {
+    const t = el.value;
+    f.type = t === "long" ? "text" : t === "multi" ? "choice" : t;
+    f.multiline = t === "long";
+    f.multiple = t === "multi";
+    if (f.type !== "choice") delete f.marks;            // 고르기가 아니면 PDF 의 √ 자리도 쓰지 않는다
+    if (f.type === "choice" && !(f.options || []).length) f.options = [];
+    b.mode = f.type === "number" ? "number" : (b.mode === "number" ? "text" : b.mode);
+    tr.querySelector('[data-k="options"]').hidden = f.type !== "choice";
+    if (f.type === "choice") tr.querySelector('[data-k="options"]').focus();
+    else if (AUTO.boxes.some((x) => ((x.form || {}).show_if || {}).field === b.field)) {
+      // 고르기가 아니게 되면 '기타를 고를 때만 보이는' 항목은 늘 보이게
+      AUTO.boxes.forEach((x) => { if (((x.form || {}).show_if || {}).field === b.field) delete x.form.show_if; });
+      renderReview();
+    }
+  }
+}
+
+async function autoPublish() {
+  if (!AUTO) return;
+  const bad = AUTO.boxes.find((b) => !(b.form || {}).skip && (b.form || {}).type === "choice" && !(b.form.options || []).length);
+  if (bad) { alert(`'${boxLabel(bad)}' 의 선택지를 쉼표로 적어 주세요.`); return; }
+  showOverlay("템플릿을 저장하고 오토다타 웹에 양식을 만드는 중…");
+  try {
+    const d = await api("/api/forms/auto/publish", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ doc_id: AUTO.doc_id, name: AUTO.name, boxes: AUTO.boxes,
+                             title: $("titleInput").value.trim() || AUTO.title, gps: $("gpsChk").checked }),
+    });
+    $("publishMsg").textContent = `만들었습니다 — 템플릿 '${d.template}' 으로 저장하고 디지털 양식을 공개했습니다. 아래 2번의 공유 링크·QR 을 조사자에게 전하세요.`;
+    resetAuto(); $("titleInput").value = "";
+    await loadTemplates();
+    await loadForms(d.form.id);
+    $("formDetail").scrollIntoView({ behavior: "smooth", block: "start" });
+  } catch (e) {
+    $("autoMsg").textContent = "만들지 못했습니다: " + e.message;
+    loadTemplates();
+  } finally { hideOverlay(); }
+}
+function resetAuto() { AUTO = null; $("autoReview").hidden = true; drop.hidden = false; $("rvPages").innerHTML = ""; $("rvTable").innerHTML = ""; }
+$("autoPublishBtn").addEventListener("click", autoPublish);
+$("autoCancelBtn").addEventListener("click", () => { resetAuto(); $("autoMsg").textContent = ""; });
+
 // ---- 2. 만든 양식 목록·공유
 async function loadForms(selectId) {
   try { FORMS = (await api("/api/forms")).forms || []; } catch (e) { FORMS = []; }
@@ -59,7 +226,7 @@ async function loadForms(selectId) {
 function renderList() {
   const host = $("formList"); host.innerHTML = "";
   if (!FORMS.length) {
-    host.innerHTML = `<li class="empty-hint">아직 만든 양식이 없습니다 — 1번에서 템플릿을 골라 만드세요.</li>`;
+    host.innerHTML = `<li class="empty-hint">아직 만든 양식이 없습니다 — 1번에서 조사표를 올리거나 템플릿을 골라 만드세요.</li>`;
     return;
   }
   FORMS.forEach((f) => {
@@ -183,6 +350,7 @@ function cellValue(f, e) {
     return url ? `<a href="${esc(url)}" target="_blank" rel="noopener"><img class="thumb" src="${esc(url)}" alt="사진"></a>` : "";
   }
   if (f.type === "check") return v === true ? "☑" : "";
+  if (Array.isArray(v) && f.type !== "table") return esc(v.join(", "));
   if (f.type === "table") {
     const rows = Array.isArray(v) ? v : [];
     const cols = f.columns || [];

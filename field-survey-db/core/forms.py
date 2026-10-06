@@ -98,7 +98,9 @@ def build_definition(name: str, boxes: list[dict], *, title: str = "", gps: bool
     """박스 목록 → 휴대전화 입력 페이지가 그리는 양식 정의. 좌표는 넣지 않는다(PDF 채우기는 이 PC의 스냅숏으로).
 
     박스 이름은 dedup_boxes 로 먼저 유일하게 해 두어야 기록값이 박스와 1:1 로 맞는다.
+    박스의 box["form"](core/form_auto — 필수·고르기 목록·날짜 등)을 항목에 옮기고, skip 인 박스는 뺀다.
     """
+    from core.form_auto import definition_attrs
     fields: list[dict] = []
     seen: set[str] = set()
     for b in sorted(boxes, key=lambda z: z.get("order", 0)):
@@ -106,9 +108,14 @@ def build_definition(name: str, boxes: list[dict], *, title: str = "", gps: bool
         if not key or key in seen:
             continue
         ftype = _TYPE.get(b.get("mode") or "text", "text")
-        f = {"key": key, "label": field_label(b), "type": ftype, "page": int(b.get("page", 0) or 0)}
+        attrs = definition_attrs(b, ftype)
+        if attrs.pop("skip", False):
+            continue
+        f = {"key": key, "label": field_label(b), "type": ftype, "page": int(b.get("page", 0) or 0), **attrs}
+        ftype = f["type"]
         if ftype == "title":       # 인쇄된 제목 — 입력 페이지에서는 쪽 머리글로만 보인다
-            value = str((b.get("anchor") or {}).get("label") or "").strip() or re.sub(r"^P\d+_", "", key)
+            value = (str((b.get("form") or {}).get("label") or "").strip()
+                     or str((b.get("anchor") or {}).get("label") or "").strip() or re.sub(r"^P\d+_", "", key))
             if re.sub(r"\s*\(\d+\)$", "", value).strip() in _PLACEHOLDER:   # 이름 없는 제목 박스('새 항목')는 머리글로 쓸 게 없다
                 continue
             f["value"] = value
@@ -116,7 +123,13 @@ def build_definition(name: str, boxes: list[dict], *, title: str = "", gps: bool
         if ftype == "table":
             cols = [str(c).strip() for c in (b.get("columns") or []) if str(c).strip()]
             f["columns"] = cols or ["값"]
+            if "col_types" in f:
+                f["col_types"] = {c: t for c, t in f["col_types"].items() if c in f["columns"]}
         fields.append(f)
+    keys = {f["key"] for f in fields}
+    for f in fields:                 # 조건 항목은 기준 항목이 양식에 있을 때만
+        if f.get("show_if") and f["show_if"]["field"] not in keys:
+            del f["show_if"]
     if not any(f["type"] != "title" for f in fields):
         raise FormsError("템플릿에 입력할 항목(박스)이 없습니다. 템플릿 디자이너에서 박스를 지정해 저장하세요.")
     return {"title": (title or name).strip() or name, "template": name, "gps": bool(gps),
@@ -283,7 +296,8 @@ def public_dto(form: dict) -> dict:
 
 def publish(registry: FormRegistry, client: CloudClient, name: str, boxes: list[dict],
             template_pdf: str | Path | None, *, title: str = "", gps: bool = False) -> dict:
-    boxes = dedup_boxes(boxes)
+    from core.form_auto import enrich_light
+    boxes = enrich_light(dedup_boxes(boxes))     # 유형·필수가 비어 있는 박스만 라벨로 채운다(정해 둔 값은 그대로)
     definition = build_definition(name, boxes, title=title, gps=gps)
     r = client.create(definition)
     if not all(r.get(k) for k in ("id", "write_key", "admin_key", "share_url")) or not valid_id(str(r["id"])):
@@ -443,6 +457,8 @@ def _text(v) -> str:
         return "√"
     if isinstance(v, float):
         return str(int(v)) if v.is_integer() else repr(v)
+    if isinstance(v, list) and all(isinstance(x, (str, int, float)) for x in v):
+        return ", ".join(str(x).strip() for x in v if str(x).strip())      # 여러 개 고르기
     if isinstance(v, (list, dict)):
         return json.dumps(v, ensure_ascii=False)
     return str(v).strip()

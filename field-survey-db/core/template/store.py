@@ -24,10 +24,13 @@ class TemplateStore:
             json.dumps(self._data, ensure_ascii=False, indent=2), encoding="utf-8"
         )
 
-    def save(self, name: str, boxes: list[dict]) -> None:
+    def save(self, name: str, boxes: list[dict], origin: str = "") -> None:
         import time
         # saved_at: 같은 양식의 템플릿이 여러 개일 때 일괄 처리가 '가장 최근 저장본'을 고르는 기준
+        # origin="auto": 조사표를 올려 자동으로 만든 디지털 입력용 — 일괄 처리에서는 사람이 다듬은 템플릿보다 뒤로
         self._data[name] = {"name": name, "boxes": boxes, "saved_at": time.strftime("%Y-%m-%dT%H:%M:%S")}
+        if origin:
+            self._data[name]["origin"] = origin
         self._save()
 
     def get(self, name: str) -> dict | None:
