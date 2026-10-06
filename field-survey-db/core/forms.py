@@ -148,12 +148,16 @@ class CloudClient:
         self.timeout = timeout
         self.user_agent = user_agent or USER_AGENT
 
-    def _request(self, method: str, path: str, body=None, headers: dict | None = None) -> tuple[int, str, bytes]:
+    def _request(self, method: str, path: str, body=None, headers: dict | None = None,
+                 raw: bytes | None = None, raw_type: str = "") -> tuple[int, str, bytes]:
         data = None
         h = {"accept": "application/json", "user-agent": self.user_agent, **(headers or {})}
         if body is not None:
             data = json.dumps(body, ensure_ascii=False).encode("utf-8")
             h["content-type"] = "application/json"
+        elif raw is not None:                     # 쪽 그림처럼 JSON 이 아닌 본문
+            data = raw
+            h["content-type"] = raw_type or "application/octet-stream"
         req = urllib.request.Request(self.origin + path, data=data, method=method, headers=h)
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as r:
@@ -179,6 +183,15 @@ class CloudClient:
     def create(self, definition: dict) -> dict:
         h = {"x-publish-key": self.publish_key} if self.publish_key else {}
         return self._json("POST", "/api/forms", {"definition": definition}, h)
+
+    def put_page(self, form_id: str, admin_key: str, page: int, data: bytes, mime: str = "image/png") -> dict:
+        """'조사표 보며 입력' 화면의 쪽 그림 올리기(관리 키)."""
+        _, _, payload = self._request("PUT", f"/api/forms/{form_id}/pages/{int(page)}",
+                                      headers={"x-admin-key": admin_key}, raw=data, raw_type=mime)
+        try:
+            return json.loads(payload.decode("utf-8"))
+        except Exception:  # noqa: BLE001
+            return {"ok": True}
 
     def entries(self, form_id: str, admin_key: str, since: int = 0) -> dict:
         return self._json("GET", f"/api/forms/{form_id}/entries?since={int(since)}",
@@ -299,20 +312,42 @@ def publish(registry: FormRegistry, client: CloudClient, name: str, boxes: list[
     from core.form_auto import enrich_light
     boxes = enrich_light(dedup_boxes(boxes))     # 유형·필수가 비어 있는 박스만 라벨로 채운다(정해 둔 값은 그대로)
     definition = build_definition(name, boxes, title=title, gps=gps)
+    images: list = []
     if template_pdf and Path(template_pdf).exists():
-        # 종이 양식과 같은 칸 배치(양식 모양) — 칸 선이 없는 양식(스캔)이면 빈 목록이라 휴대전화는 목록 모양만
-        from core.form_layout import build_layout
-        layout = build_layout(str(template_pdf), boxes, definition)
-        if layout and len(json.dumps(layout, ensure_ascii=False)) < 300 * 1024:
-            definition["layout"] = layout
+        # 조사표 보며 입력 — 종이 양식 쪽 그림 + 입력 칸 자리(스캔 양식도 그림 그대로). 못 만들면 목록 입력만
+        from core.form_view import build_view
+        try:
+            view, images = build_view(str(template_pdf), boxes, definition)
+        except Exception:  # noqa: BLE001
+            view, images = None, []
+        if view and images and len(json.dumps(view, ensure_ascii=False)) < 300 * 1024:
+            definition["view"] = view
+        else:
+            images = []
     r = client.create(definition)
     if not all(r.get(k) for k in ("id", "write_key", "admin_key", "share_url")) or not valid_id(str(r["id"])):
         raise FormsError("오토다타 웹의 응답이 올바르지 않습니다(서버가 아직 새 버전이 아닐 수 있습니다).")
+    view_pages = 0
+    try:
+        for pno, data, mime in images:
+            client.put_page(r["id"], r["admin_key"], pno, data, mime)
+            view_pages += 1
+    except FormsError as e:
+        if e.code not in (404, 405):
+            try:                               # 그림 없는 반쪽 양식이 남지 않게 지우고 알린다
+                client.delete(r["id"], r["admin_key"])
+            except FormsError:
+                pass
+            raise FormsError(f"조사표 그림을 오토다타 웹에 올리지 못해 양식을 만들지 않았습니다 — 다시 시도하세요. ({e})",
+                             e.code) from None
+        # 404·405: 쪽 그림을 모르는 예전 웹 — 양식은 그대로 쓴다. 휴대전화는 쪽 그림이 다 올라와 있을 때만 조사표 화면을
+        # 쓰므로(웹이 올라온 쪽 번호를 알려 줌) 이 양식은 웹을 새로 배포한 뒤에도 목록 입력. 조사표 화면은 양식을 다시 만들면 된다.
     form = {"id": r["id"], "title": definition["title"], "template": name, "gps": bool(gps),
             "origin": client.origin, "share_url": r["share_url"], "write_key": r["write_key"],
             "admin_key": r["admin_key"], "created": definition["created"], "closed": False,
             "count": 0, "last_seq": 0, "synced": "", "definition": definition,
-            "has_pdf": bool(template_pdf and Path(template_pdf).exists())}
+            "has_pdf": bool(template_pdf and Path(template_pdf).exists()),
+            "view_pages": view_pages}               # 휴대전화 '조사표 보며 입력'에 올린 쪽 그림 수(0 이면 목록 입력)
     folder = registry.folder(form["id"])
     (folder / "template.json").write_text(
         json.dumps({"name": name, "boxes": boxes, "definition": definition}, ensure_ascii=False, indent=1),

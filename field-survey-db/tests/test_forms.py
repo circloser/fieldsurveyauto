@@ -31,6 +31,7 @@ class _Cloud(http.server.BaseHTTPRequestHandler):
     forms: dict = {}
     publish_key = ""
     port = 0
+    put_status = None          # 쪽 그림 올리기 실패 흉내(404 = 예전 웹, 500 = 끊김)
 
     def log_message(self, *a):  # noqa: D401
         pass
@@ -128,6 +129,20 @@ class _Cloud(http.server.BaseHTTPRequestHandler):
             self.wfile.write(p[1])
             return None
         return self._json(404, {"error": "없는 주소입니다."})
+
+    def do_PUT(self):  # noqa: N802
+        m = re.match(r"^/api/forms/([a-z0-9]+)/pages/(\d+)$", urllib.parse.urlparse(self.path).path)
+        n = int(self.headers.get("content-length") or 0)
+        body = self.rfile.read(n) if n else b""
+        if self.put_status:
+            return self._json(self.put_status, {"error": "쪽 그림을 받을 수 없습니다(시험)."})
+        f = self._form(m.group(1)) if m else None
+        if not f:
+            return self._json(404, {"error": "없는 양식입니다."})
+        if self.headers.get("x-admin-key") != f["admin_key"]:
+            return self._json(403, {"error": "관리 키가 맞지 않습니다."})
+        f.setdefault("pages", {})[int(m.group(2))] = (self.headers.get("content-type"), body)
+        return self._json(200, {"ok": True})
 
     def do_DELETE(self):  # noqa: N802
         m = re.match(r"^/api/forms/([a-z0-9]+)$", urllib.parse.urlparse(self.path).path)

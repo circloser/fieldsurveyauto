@@ -208,41 +208,113 @@ def test_auto_analyze_publish_submit_export(cloud, blank):  # noqa: F811
         assert s in text, s
 
 
-def test_sheet_layout_matches_paper_grid(blank, auto):
-    """양식 모양 — 종이 칸 배치(라벨 칸·입력 칸·표 줄 수·열 너비·칸 밖 글 줄)를 격자로."""
-    from core.form_layout import build_layout
+def _png_dark(png: bytes, rect_pt, page_w: float, inset: float = 3.0) -> int:
+    """쪽 그림(PNG)에서 PDF 좌표 사각형 안쪽의 어두운 픽셀 수."""
+    import io as _io
+    from PIL import Image
+    im = Image.open(_io.BytesIO(png)).convert("L")
+    z = im.width / page_w
+    x0, y0, x1, y1 = rect_pt
+    crop = im.crop((round((x0 + inset) * z), round((y0 + inset) * z), round((x1 - inset) * z), round((y1 - inset) * z)))
+    return sum(1 for p in crop.getdata() if p < 128)
+
+
+def test_view_page_image_and_cell_positions(blank, auto):
+    """조사표 보며 입력 — 쪽 그림(가벼운 PNG) + 칸 자리(쪽 비율), 표 칸 격자, 고르기 네모 자리."""
+    from PIL import Image
+    import io as _io
+    from core.form_view import build_view
     boxes = form_auto.enrich_light(forms.dedup_boxes(auto["boxes"]))
     d = forms.build_definition("t", boxes)
-    lay = build_layout(str(blank), boxes, d)
-    assert len(lay) == 1
-    L = lay[0]
-    assert abs(sum(L["cols"]) - 100) < 0.5 and len(L["rows"]) >= 10
-    items = L["items"]
-    lab = {i["text"]: i for i in items if i["t"] == "l"}
-    fld = {i["k"]: i for i in items if i["t"] == "f"}
-    for name in ("조사지역", "조사일자", "조사자", "날씨", "조사 방법", "특이사항", "확인자"):
-        assert name in lab, name
-        assert lab[name].get("bg", "").startswith("#")                    # 라벨 칸 배경색 그대로
-    # 라벨 칸 바로 오른쪽이 입력 칸(같은 행, 열이 이어짐)
-    assert fld["조사지역"]["r"] == lab["조사지역"]["r"] and fld["조사지역"]["c"][0] == lab["조사지역"]["c"][1]
-    assert fld["조사 방법"]["c"][1] == fld["조사 방법_기타"]["c"][0]           # 선택지 칸 옆에 '기타' 적는 칸
-    assert fld["관찰 기록"]["rows"] == 5 and len(fld["관찰 기록"]["colw"]) == 4
-    assert fld["제목"]["c"] == [0, len(L["cols"])]                          # 제목은 표 폭 전체
-    texts = [i["text"] for i in items if i["t"] == "x"]
-    assert "관찰 기록" in texts and "현장 사진" in texts
-    assert set(fld) == {f["key"] for f in d["fields"]}                     # 모든 항목이 칸에 놓임
-    # 고르기 목록이 종이 네모(marks)에서 왔으면 휴대전화에서도 '도보 □' 모양
-    assert next(f for f in d["fields"] if f["key"] == "조사 방법")["inline"] is True
+    view, images = build_view(str(blank), boxes, d)
+    assert view["pages"] == [{"page": 0, "w": 595.0, "h": 842.0}]
+    (pno, png, mime), = images
+    im = Image.open(_io.BytesIO(png))
+    assert pno == 0 and mime == "image/png" and im.width == 1240 and len(png) < 60 * 1024   # 휴대전화 데이터 절약
+    keys = {f["key"] for f in d["fields"] if f["type"] != "title"}
+    assert set(view["items"]) == keys                                       # 입력 항목마다 칸 자리
+    r = view["items"]["조사지역"]["r"]
+    assert abs(r[0] - 140 / 595) < 0.01 and abs(r[1] - 100 / 842) < 0.01 and abs(r[2] - 330 / 595) < 0.01
+    cells = view["items"]["관찰 기록"]["cells"]
+    assert len(cells["rows"]) == 5 and len(cells["cols"]) == 4             # 종이의 빈 줄 5개 × 열 4개
+    assert cells["rows"][0][0] > view["items"]["관찰 기록"]["r"][1]          # 머리글 줄 아래부터
+    marks = view["items"]["조사 방법"]["marks"]
+    assert [m["label"] for m in marks] == ["도보", "차량", "선박", "기타"] and marks[-1].get("circle")
 
 
-def test_publish_attaches_layout_only_with_pdf(cloud):  # noqa: F811
-    d = _Cloud.forms
+def test_view_check_square_position(tmp_path):
+    """라벨과 네모가 한 박스인 체크('도보 □') — 휴대전화가 √ 를 네모 자리에 그리도록 네모 위치를 준다."""
+    import importlib.util as _u
+    from core.form_view import build_view
+    spec = _u.spec_from_file_location("make_examples", ROOT / "tools" / "make_examples.py")
+    mod = _u.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    pdf = tmp_path / "빈양식.pdf"
+    boxes = mod.blank_form(pdf)                     # 설명서 예제 템플릿: 도보·차량·선박 = 체크 박스
+    d = forms.build_definition("t", forms.dedup_boxes(boxes))
+    view, _ = build_view(str(pdf), forms.dedup_boxes(boxes), d)
+    it = view["items"]["도보"]
+    sq, r = it["sq"], it["r"]
+    assert r[0] <= sq[0] < sq[2] <= r[2] and r[1] <= sq[1] < sq[3] <= r[3]
+    assert sq[0] > (r[0] + r[2]) / 2                   # '도보 □' — 네모는 오른쪽
+
+
+def test_view_skips_rotated_or_huge_pages(tmp_path, monkeypatch):
+    """돌려 놓은 쪽(칸 자리가 어긋남)·줄여도 너무 큰 쪽 그림 → 조사표 화면 없이 목록 입력."""
+    import fitz
+    from core import form_view
+    from tests.test_forms import _make_template_pdf
+    pdf = tmp_path / "양식.pdf"
+    _make_template_pdf(pdf)
+    d = forms.build_definition("시험양식", BOXES)
+    assert form_view.build_view(str(pdf), BOXES, d)[0] is not None
+    rot = tmp_path / "돌림.pdf"
+    doc = fitz.open(str(pdf)); doc[0].set_rotation(90); doc.save(str(rot)); doc.close()
+    assert form_view.build_view(str(rot), BOXES, d) == (None, [])
+    monkeypatch.setattr(form_view, "MAX_BYTES", 100)
+    assert form_view.build_view(str(pdf), BOXES, d) == (None, [])
+
+
+def test_view_blanks_printed_example_values(tmp_path):
+    """작성 예시 양식 — 입력 칸 안에 인쇄된 예시 값·√ 는 그림에서 지우고, 라벨은 그대로."""
+    from core.form_view import build_view
+    from tests.test_forms import _make_template_pdf
+    pdf = tmp_path / "예시.pdf"
+    _make_template_pdf(pdf)                       # '조사 지역' 칸에 '예시값', 체크 칸에 '√' 가 인쇄된 양식
+    d = forms.build_definition("시험양식", BOXES)
+    view, images = build_view(str(pdf), BOXES, d)
+    png = images[0][1]
+    assert _png_dark(png, (150, 100, 400, 122), 595) == 0                 # 예시값 지워짐
+    assert _png_dark(png, (300, 130, 322, 152), 595) == 0                 # 예시 √ 지워짐
+    assert _png_dark(png, (58, 104, 140, 120), 595, inset=0) > 20          # 라벨 '조사 지역' 은 남음
+    assert view["items"]["관찰표"]["cells"]["rows"] and len(view["items"]["관찰표"]["cells"]["cols"]) == 3
+
+
+def test_publish_uploads_page_images(cloud):  # noqa: F811
     c = TestClient(app_main.app)
     r = c.post("/api/forms/publish", json={"template": "시험양식"})
-    assert "layout" in d[r.json()["form"]["id"]]["definition"]
+    assert r.status_code == 200, r.text
+    form = r.json()["form"]
+    remote = _Cloud.forms[form["id"]]
+    assert "view" in remote["definition"] and form["view_pages"] == 1
+    assert remote["pages"][0][0] == "image/png" and remote["pages"][0][1][:8] == b"\x89PNG\r\n\x1a\n"
+    # 양식 PDF 가 없는 템플릿 — 그림 없이 목록 입력
     app_main._TEMPLATES.save("PDF없음2", BOXES_NO_PDF)
     r = c.post("/api/forms/publish", json={"template": "PDF없음2"})
-    assert "layout" not in d[r.json()["form"]["id"]]["definition"]
+    assert "view" not in _Cloud.forms[r.json()["form"]["id"]]["definition"]
+    # 예전 웹(쪽 그림을 모름, 404) — 양식은 만들어지고 휴대전화는 목록 입력
+    _Cloud.put_status = 404
+    try:
+        r = c.post("/api/forms/publish", json={"template": "시험양식"})
+        assert r.status_code == 200 and r.json()["form"]["view_pages"] == 0
+        # 그림을 올리다 끊김(500) — 반쪽 양식을 지우고 알린다
+        _Cloud.put_status = 500
+        before = set(_Cloud.forms)
+        r = c.post("/api/forms/publish", json={"template": "시험양식"})
+        assert r.status_code >= 400 and "그림" in r.json()["error"]
+        assert set(_Cloud.forms) == before                                  # 웹에 남은 양식 없음
+    finally:
+        _Cloud.put_status = None
 
 
 def test_auto_analyze_rejects_non_forms(cloud, tmp_path):  # noqa: F811

@@ -281,10 +281,29 @@ def phone_submit(share_url: str, entry: dict, photo: bool):
         raise SystemExit(f"기록 보내기 실패 {st} {payload[:200]!r}")
 
 
+def shot_entry_auto(s: Shooter, base: str) -> None:
+    """조사표를 올린 뒤의 검토 화면(자동으로 찾은 입력 칸 · 유형 · 필수 · 선택지) — 만들지는 않고 취소한다."""
+    p = s.page
+    p.goto(base + "/entry")
+    p.set_input_files("#autoFile", str(EXAMPLES / "야생조류_현장조사표_빈양식.pdf"))
+    try:
+        p.wait_for_selector("#autoReview:not([hidden])", timeout=60000)
+    except Exception:  # noqa: BLE001
+        log("경고: 조사표를 분석하지 못해 검토 화면 그림을 건너뜁니다 —", p.locator("#autoMsg").inner_text())
+        return
+    p.wait_for_function("[...document.querySelectorAll('#rvPages img')].every(i => i.complete && i.naturalWidth > 0)")
+    s.fit()
+    card = s.rect(".steps-bottom .step-card", 16, nth=0)
+    s.shot("entry_auto", [s.rect("#rvPages"), s.rect("#rvTable"), s.rect("#autoPublishBtn")],
+           crop=(0, card[1], WIDTH, card[3]))
+    p.click("#autoCancelBtn")
+
+
 def shot_entry(s: Shooter, base: str) -> dict | None:
     p = s.page
     p.goto(base + "/entry")
     p.wait_for_selector("#tplSel option", state="attached")
+    p.evaluate("document.getElementById('tplAlt').open = true")      # '저장된 템플릿으로 만들기' 펼치기
     s.fit()
     card = s.rect(".steps-bottom .step-card", 16, nth=0)
     s.shot("entry_publish", [s.rect("#tplSel"), s.rect("#titleInput"), s.rect("#gpsChk", 6), s.rect("#publishBtn")],
@@ -308,67 +327,42 @@ def shot_entry(s: Shooter, base: str) -> dict | None:
     return {"form": form, "share": share, "third": ents[2]}
 
 
+def _phone_values(p, fid: str, values: dict) -> None:
+    """휴대전화 화면에 값을 넣는다 — '쓰던 기록'(기기에 임시 저장)으로 넣고 다시 열면 화면이 그 값을 칸에 그린다."""
+    p.evaluate("([k, v]) => localStorage.setItem(k, JSON.stringify({v, ot: {}, t: Date.now()}))", ["autodata_d_" + fid, values])
+    p.reload()
+    p.wait_for_selector("#vapp:not([hidden])")
+    p.wait_for_function("[...document.querySelectorAll('.vpage img')].every(i => i.complete && i.naturalWidth > 0)")
+    p.wait_for_timeout(400)
+
+
 def shot_phone(pw, share: str, entry: dict):
-    """휴대전화 입력 페이지 — 위쪽(항목)과 아래쪽(표·위치·보낸 기록·버튼)을 나란히 붙인 한 장."""
-    from PIL import Image
+    """휴대전화 '조사표 보며 입력' 화면 — 종이 양식 축소판 + 아래 입력 창(‹ 이전 · 다음 ›)."""
     ctx = pw.chromium.launch(channel=CHANNEL, headless=True).new_context(
-        viewport={"width": 390, "height": 1040}, device_scale_factor=2, is_mobile=True, has_touch=True, locale="ko-KR",
+        viewport={"width": 390, "height": 844}, device_scale_factor=2, is_mobile=True, has_touch=True, locale="ko-KR",
         bypass_csp=True)   # 입력 페이지의 CSP 가 Playwright 의 평가 스크립트를 막지 않게
     p = ctx.new_page()
     p.goto(share)
-    p.wait_for_selector("#sendBtn")
-    v = entry["values"]
-    # 먼저 한 건을 보내(보낸 기록 목록에 남게) — 실제로 웹에 저장된다
-    p.fill('[data-k="조사지역"]', v["조사지역"])
-    p.fill('[data-k="조사일자"]', v["조사일자"])
-    p.fill('[data-k="조사자"]', v["조사자"])
-    p.fill('[data-k="날씨"]', v["날씨"])
-    p.fill('[data-k="시작시각"]', v["시작시각"])
-    p.fill('[data-k="종료시각"]', v["종료시각"])
-    for k in ("도보", "차량", "선박"):
-        if v.get(k):
-            p.check(f'[data-k="{k}"]')
-    rows = v["관찰기록"]
-    for i, r in enumerate(rows):
-        if i > 0:
-            p.click('[data-addrow="관찰기록"]')
-        tr = p.locator('[data-table="관찰기록"] tbody tr').nth(i)
-        for col, val in r.items():
-            tr.locator(f'input[data-col="{col}"]').fill(str(val))
-    p.fill('[data-k="특이사항"]', v["특이사항"])
-    p.fill('[data-k="사진설명"]', v["사진설명"])
-    p.fill('[data-k="조사기관"]', v["조사기관"])
-    p.fill('[data-k="확인자"]', v["확인자"])
-    p.evaluate("""() => { const o = document.getElementById('gpsOut'); if (o) o.textContent = '37.0988, 127.5012 (±12m)'; }""")
-    p.click("#sendBtn")
-    p.wait_for_function("document.getElementById('status').textContent.includes('보냈습니다')", timeout=20000)
-    # 다음 기록을 쓰는 중인 화면 — 위쪽
-    p.fill('[data-k="조사지역"]', "가온천 하류 습지")
-    p.fill('[data-k="조사일자"]', "2026-04-15")
-    p.fill('[data-k="조사자"]', "홍길동")
-    p.fill('[data-k="날씨"]', "맑음")
-    p.check('[data-k="도보"]')
-    p.evaluate("window.scrollTo(0, 0)")
+    p.wait_for_selector("#vapp:not([hidden])")
+    fid = share.split("/f/")[1].split("?")[0]
+    # 먼저 한 건을 보내(보낸 기록에 남게) — 실제로 웹에 저장된다
+    _phone_values(p, fid, entry["values"])
+    p.click("#vSend")
+    p.wait_for_function("document.getElementById('vToast').textContent.includes('보냈습니다')", timeout=20000)
+    # 다음 기록을 종이에서 옮겨 적는 중 — 표 2줄째 개체수 칸을 눌러 쓰는 화면
+    _phone_values(p, fid, {"조사지역": "가온천 하류 습지", "조사일자": "2026-04-15", "조사자": "홍길동", "날씨": "맑음",
+                           "시작시각": "09:10", "도보": True,
+                           "관찰기록": [{"종명": "중대백로", "개체수": "4", "행동": "채식"}, {"종명": "왜가리"}]})
+    b = p.locator('.vb[data-k="관찰기록"][data-row="1"][data-col="1"]').bounding_box()
+    p.touchscreen.tap(b["x"] + b["width"] / 2, b["y"] + b["height"] / 2)
+    p.wait_for_timeout(500)
+    p.locator("#vNum").fill("2")
+    p.evaluate("document.getElementById('vToast').hidden = true; const h = document.getElementById('vHelp'); if (h) h.hidden = true;")
     p.wait_for_timeout(300)
     s = Shooter(p)
-    top = s.grab()
-    marks_top = [s.rect(".band"), s.union(s.rect('[data-k="조사지역"]', 2), s.rect('[data-k="시작시각"]', 2)),
-                 s.rect(".chk", nth=0)]
-    top = s.shot("phone_top", marks_top, img=top, save=False)
-    # 아래쪽: 표·사진·위치·보낸 기록·버튼 — 표(여러 행)가 맨 위에 오도록 스크롤
-    p.locator('[data-table="관찰기록"]').evaluate("el => el.scrollIntoView({block: 'start'})")
-    p.evaluate("window.scrollBy(0, -12)")
-    p.wait_for_timeout(300)
-    bottom = s.grab()
-    marks_bottom = [s.union(s.rect('[data-table="관찰기록"] table', 2), s.rect('[data-addrow="관찰기록"]', 2)),
-                    s.rect(".pbtn", nth=0), s.rect("#gpsBtn"), s.rect("#hist"), s.rect(".bar")]
-    bottom = s.shot("phone_bottom", marks_bottom, img=bottom, start=4, save=False)
-    gap = 24
-    canvas = Image.new("RGB", (top.width + bottom.width + gap, max(top.height, bottom.height)), (238, 242, 236))
-    canvas.paste(top, (0, 0))
-    canvas.paste(bottom, (top.width + gap, 0))
-    canvas.save(OUT / "phone.png", optimize=True)
-    log("그림: phone.png", canvas.size)
+    marks = [s.rect("#vView", -6), s.rect(".vb.vcell.cur", 3), s.rect(".vmid", 2), s.rect("#vPrev", 2), s.rect(".vzoom", 3),
+             s.union(s.rect("#vProg", 2), s.rect("#vListBtn", 2)), s.rect(".vbar", -2)]
+    s.shot("phone", marks)
     ctx.close()
 
 
@@ -542,6 +536,7 @@ def main():
         shot_web_start(s, web, port)
         shot_start(s, base)
         shot_designer(s, base)
+        shot_entry_auto(s, base)
         made = shot_entry(s, base) if forms_ok else None
         if made:
             shot_phone(pw, made["share"], made["third"])

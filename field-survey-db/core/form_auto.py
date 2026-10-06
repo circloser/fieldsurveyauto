@@ -477,8 +477,6 @@ def definition_attrs(box: dict, base_type: str) -> dict:
             out["multiple"] = bool(f.get("multiple"))
             if str(f.get("other") or "").strip():
                 out["other"] = str(f["other"]).strip()[:20]
-            if f.get("marks"):
-                out["inline"] = True        # 종이에 '도보 □ 차량 □' 로 인쇄된 선택지 — 양식 모양에서도 그렇게
     for k in ("unit", "hint", "group"):
         if str(f.get(k) or "").strip():
             out[k] = str(f[k]).strip()[:60]
