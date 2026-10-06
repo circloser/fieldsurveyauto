@@ -245,11 +245,13 @@ def detect_choices(pdf_path: str, page, cells: list | None = None) -> list[dict]
                           "y1": round(t0.y1, 1), "circle": True}
             if wide is None:
                 wide = _wide_rects(pdf_path, page.page_no)
-            cand = [r for r in wide if r[0] >= tail[0].x1 - 2 and _same_line((r[1] + r[3]) / 2, tail[0].cy, 12)
-                    and r[2] <= region["x1"] + 2]
+            # 적는 칸은 '기타' 바로 오른쪽 — 표 선이 그 칸을 옆 칸으로 나누어도(칸 밖이어도) 찾는다
+            cand = [r for r in wide if 0 <= r[0] - tail[0].x1 + 2 < 30 and _same_line((r[1] + r[3]) / 2, tail[0].cy, 12)]
             if cand:
                 r = min(cand, key=lambda r: r[0])
                 other_rect = {"x0": round(r[0], 1), "y0": round(r[1], 1), "x1": round(r[2], 1), "y1": round(r[3], 1)}
+            elif region["x1"] - tail[0].x1 < 30:
+                other_rect = None              # 적을 자리가 없다 — 선택지 '기타'만
             else:
                 other_rect = {"x0": round(tail[0].x1 + 2, 1), "y0": round(tail[0].y0 - 2, 1),
                               "x1": round(region["x1"] - 2, 1), "y1": round(tail[0].y1 + 2, 1)}
@@ -475,6 +477,8 @@ def definition_attrs(box: dict, base_type: str) -> dict:
             out["multiple"] = bool(f.get("multiple"))
             if str(f.get("other") or "").strip():
                 out["other"] = str(f["other"]).strip()[:20]
+            if f.get("marks"):
+                out["inline"] = True        # 종이에 '도보 □ 차량 □' 로 인쇄된 선택지 — 양식 모양에서도 그렇게
     for k in ("unit", "hint", "group"):
         if str(f.get(k) or "").strip():
             out[k] = str(f[k]).strip()[:60]

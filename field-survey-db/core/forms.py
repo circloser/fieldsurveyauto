@@ -299,6 +299,12 @@ def publish(registry: FormRegistry, client: CloudClient, name: str, boxes: list[
     from core.form_auto import enrich_light
     boxes = enrich_light(dedup_boxes(boxes))     # 유형·필수가 비어 있는 박스만 라벨로 채운다(정해 둔 값은 그대로)
     definition = build_definition(name, boxes, title=title, gps=gps)
+    if template_pdf and Path(template_pdf).exists():
+        # 종이 양식과 같은 칸 배치(양식 모양) — 칸 선이 없는 양식(스캔)이면 빈 목록이라 휴대전화는 목록 모양만
+        from core.form_layout import build_layout
+        layout = build_layout(str(template_pdf), boxes, definition)
+        if layout and len(json.dumps(layout, ensure_ascii=False)) < 300 * 1024:
+            definition["layout"] = layout
     r = client.create(definition)
     if not all(r.get(k) for k in ("id", "write_key", "admin_key", "share_url")) or not valid_id(str(r["id"])):
         raise FormsError("오토다타 웹의 응답이 올바르지 않습니다(서버가 아직 새 버전이 아닐 수 있습니다).")

@@ -332,6 +332,53 @@ function shellHtml(title, body, script = "") {
   .f .miss { display:none; font-size:12px; color:#c92a2a; margin-top:4px; }
   .f.missing .miss { display:block; }
   .gl { display:block; font-size:14px; font-weight:600; margin:0 0 6px; }
+  /* 양식 모양 — 종이 조사표의 칸 배치 그대로(검은 칸 선·라벨 칸 배경), 좁은 화면은 옆으로 밀어 보기 */
+  .modes { display:flex; gap:6px; margin:0 0 10px; }
+  .modes button { flex:1; padding:8px; border:1px solid var(--line); background:#fff; border-radius:10px; font:inherit; font-size:14px; cursor:pointer; }
+  .modes button.on { background:var(--soft); border-color:var(--green); color:var(--green-dark); font-weight:700; }
+  form.sheet-mode { padding:10px; }
+  .wrap:has(form.sheet-mode) { max-width:980px; }
+  .sheet-wrap { overflow-x:auto; -webkit-overflow-scrolling:touch; margin:0 -2px 10px; padding:2px; }
+  .sheet { display:grid; min-width:560px; font-size:14px; background:#fff; padding:1px 0 0 1px; }
+  .sheet .cl { border:1px solid #2b2f33; margin:-1px 0 0 -1px; padding:3px 6px; display:flex; align-items:center; position:relative; min-width:0; background:#fff; }
+  .sheet .cl.lab { justify-content:center; text-align:center; font-weight:600; font-size:13.5px; white-space:pre-line; line-height:1.3; }
+  .sheet .tx { display:flex; align-items:flex-end; padding:2px 2px 4px; font-size:13px; font-weight:600; color:#333; }
+  .sheet .tx.ttl, .sheet .tx.big { justify-content:center; align-items:center; font-size:20px; font-weight:700; color:var(--ink); letter-spacing:.02em; }
+  .sheet .fc input[type=text], .sheet .fc input[type=number], .sheet .fc input[type=date], .sheet .fc input[type=time], .sheet .fc input[type=datetime-local],
+  .sheet .fc textarea, .sheet .fc select, .sheet .fi input[type=text], .sheet .fi textarea { border:none; border-radius:4px; background:transparent; padding:6px 4px; min-height:0; width:100%; font-size:15px; }
+  .sheet .fc textarea { align-self:stretch; height:100%; min-height:44px; resize:none; }
+  .sheet .fc input:focus, .sheet .fc textarea:focus, .sheet .fc select:focus, .sheet .fi input:focus, .sheet .fi textarea:focus { outline:none; background:#fffbe3; }
+  .sheet .fc { flex-direction:column; align-items:stretch; justify-content:center; }
+  .sheet .fc.t-image, .sheet .fc.t-table { justify-content:flex-start; padding:0; }
+  .sheet .unitw { gap:4px; }
+  .sheet .cr { position:absolute; top:1px; right:4px; font-size:13px; }
+  .sheet .flow { flex-wrap:wrap; gap:4px 10px; }
+  .sheet .fw { white-space:nowrap; }
+  .sheet .fi { display:inline-flex; align-items:center; position:relative; min-width:0; }
+  .sheet .fi[hidden] { display:none; }
+  .sheet .opts { display:flex; flex-wrap:wrap; gap:4px 18px; align-items:center; }
+  .sheet .opt, .sheet .ck { display:inline-flex; align-items:center; gap:6px; cursor:pointer; white-space:nowrap; padding:4px 0; }
+  .sheet .opt input, .sheet .ck input { appearance:none; -webkit-appearance:none; width:20px; height:20px; border:1.5px solid #2b2f33; border-radius:2px; background:#fff; margin:0; flex:none; cursor:pointer; }
+  .sheet .opt input:checked, .sheet .ck input:checked { background:var(--green); box-shadow:inset 0 0 0 3px #fff; border-color:var(--green-dark); }
+  .sheet .other-in { margin-top:4px; border:1px dashed var(--line) !important; }
+  .sheet .cphoto { display:flex; flex-direction:column; align-items:center; justify-content:center; gap:8px; height:100%; padding:8px; }
+  .sheet .cphoto img { max-width:100%; max-height:220px; object-fit:contain; border:none; }
+  .sheet .cphoto img:not([src]), .sheet .cphoto img[src=""] { display:none; }
+  .sheet .ctbl { width:100%; border-collapse:collapse; table-layout:fixed; }
+  .sheet .ctbl th { background:#eef2e8; font-weight:600; font-size:13px; padding:6px 4px; border-bottom:1px solid #2b2f33; border-right:1px solid #2b2f33; text-align:center; }
+  .sheet .ctbl td { border-bottom:1px solid #2b2f33; border-right:1px solid #2b2f33; padding:0; height:34px; }
+  .sheet .ctbl th:last-child, .sheet .ctbl td:last-child { border-right:none; }
+  .sheet .ctbl input { width:100%; border:none; padding:7px 5px; font:inherit; font-size:14px; background:transparent; border-radius:0; }
+  .sheet .ctbl input:focus { outline:none; background:#fffbe3; }
+  .sheet .addrow { border:none; background:none; color:var(--green-dark); font:inherit; font-size:13px; padding:6px; cursor:pointer; text-align:left; }
+  .sheet .cl.missing { background:#fff0f0 !important; box-shadow:inset 0 0 0 2px #e03131; }
+  .sheet .fi.missing { box-shadow:0 0 0 2px #e03131; border-radius:4px; }
+  .sheet .cl[hidden] { display:flex !important; }
+  .sheet .cl[hidden] > * { visibility:hidden; }
+  .sheet .miss { display:none !important; }
+  .sheet-rest { margin-top:12px; }
+  .swipe { display:none; margin:-4px 0 8px !important; }
+  @media (max-width: 600px) { .swipe { display:block; } }
   input[type=date], input[type=time], input[type=datetime-local] { width:100%; font:inherit; padding:10px 12px; border:1px solid var(--line); border-radius:10px; background:#fff; min-height:46px; }
 </style>
 </head>
@@ -395,16 +442,147 @@ const FORM_SCRIPT = String.raw`
     if (f.other) h += '<input type="text" class="other-in" data-o="' + k + '" placeholder="직접 적기" hidden>';
     return h;
   }
+  // ---- 양식 모양: 종이 조사표의 칸 배치(def.layout, core/form_layout.py)를 CSS 격자로. 목록 모양과 data-* 규칙이 같아 값 모으기·검사는 공통
+  const LAYOUT = Array.isArray(def.layout) ? def.layout : [];
+  const MKEY = "autodata_mode";
+  let mode = LAYOUT.length ? "sheet" : "list";
+  try { const m = localStorage.getItem(MKEY); if (LAYOUT.length && (m === "sheet" || m === "list")) mode = m; } catch (e) {}
+  const byKey = (k) => fields.find((x) => x.key === k);
+  function req(f) { return f.required ? '<b class="req cr" title="필수">*</b>' : ""; }
+  function siAttr(f) { return f.show_if ? ' data-sf="' + esc(f.show_if.field) + '" data-sv="' + esc(f.show_if.value) + '"' : ""; }
+  function cellControl(f, it, nested) {             // 칸 안의 입력(라벨은 옆 칸에 인쇄되어 있으므로 안내 글로만)
+    const k = esc(f.key), lab = esc(f.label || f.key);
+    const ph = ' placeholder="' + esc(f.hint || (nested ? (f.label || "") : "")) + '" aria-label="' + lab + '"';
+    if (f.type === "check") return '<label class="ck"><span>' + lab + '</span><input type="checkbox" data-k="' + k + '"></label>';
+    if (f.type === "number") return '<div class="unitw"><input type="number" inputmode="decimal" step="any" data-k="' + k + '"' + ph + ">" + (f.unit ? "<span>" + esc(f.unit) + "</span>" : "") + "</div>";
+    if (f.type === "date") return '<input type="date" data-k="' + k + '" value="' + today() + '" aria-label="' + lab + '">';
+    if (f.type === "time") return '<input type="time" data-k="' + k + '" aria-label="' + lab + '">';
+    if (f.type === "datetime") return '<input type="datetime-local" data-k="' + k + '" aria-label="' + lab + '">';
+    if (f.type === "choice") {
+      const name = "c_" + k, t = f.multiple ? "checkbox" : "radio";
+      if (f.inline || f.multiple) {               // 종이처럼 '도보 □ 차량 □'
+        return '<div class="opts">' + (f.options || []).map((o) => '<label class="opt"><span>' + esc(o) + '</span><input type="' + t + '" name="' + name + '" data-c="' + k + '" value="' + esc(o) + '"></label>').join("")
+          + (f.other ? '<label class="opt"><span>' + esc(f.other) + '</span><input type="' + t + '" name="' + name + '" data-c="' + k + '" value="' + OTHER + '"></label>' : "") + "</div>"
+          + (f.other ? '<input type="text" class="other-in" data-o="' + k + '" placeholder="직접 적기" hidden>' : "");
+      }
+      return '<select data-k="' + k + '" aria-label="' + lab + '"><option value=""></option>' + (f.options || []).map((o) => '<option value="' + esc(o) + '">' + esc(o) + "</option>").join("")
+        + (f.other ? '<option value="' + OTHER + '">' + esc(f.other) + "</option>" : "") + "</select>"
+        + (f.other ? '<input type="text" class="other-in" data-o="' + k + '" placeholder="직접 적기" hidden>' : "");
+    }
+    if (f.type === "image") return '<div class="cphoto"><img data-prev="' + k + '" alt=""><label class="btn ghost small">📷 ' + lab + '<input type="file" accept="image/*" capture="environment" data-photo="' + k + '" hidden></label></div>';
+    if (f.type === "table") {
+      const cols = (f.columns && f.columns.length) ? f.columns : ["값"];
+      const w = (it && it.colw && it.colw.length === cols.length) ? it.colw : null;
+      return '<table class="ctbl" data-table="' + k + '" data-rows="' + ((it && it.rows) || 1) + '">' + (w ? "<colgroup>" + w.map((x) => '<col style="width:' + (x * 100).toFixed(1) + '%">').join("") + "<col style=\"width:28px\"></colgroup>" : "")
+        + "<thead><tr>" + cols.map((c) => "<th>" + esc(c) + "</th>").join("") + '<th></th></tr></thead><tbody></tbody></table><button type="button" class="addrow" data-addrow="' + k + '">＋ 줄 추가</button>';
+    }
+    const tall = it && it.tall;
+    return (f.multiline || tall) ? '<textarea data-k="' + k + '"' + ph + "></textarea>" : '<input type="text" data-k="' + k + '"' + ph + ">";
+  }
+  function sheetHtml(L, done) {
+    const cols = L.cols.map((c) => "minmax(0," + c + "fr)").join(" ");
+    const rows = L.rows.map((r) => (r.gap ? r.min + "px" : "minmax(" + Math.max(r.min, 20) + "px,auto)")).join(" ");
+    let h = '<div class="sheet-wrap"><div class="sheet" style="grid-template-columns:' + cols + ";grid-template-rows:" + rows + '">';
+    for (const it of L.items) {
+      let st = "grid-column:" + (it.c[0] + 1) + "/" + (it.c[1] + 1) + ";grid-row:" + (it.r[0] + 1) + "/" + (it.r[1] + 1);
+      if (it.bg && /^#[0-9a-f]{6}$/i.test(it.bg)) st += ";background:" + it.bg;
+      st = ' style="' + st + '"';
+      if (it.t === "l") h += '<div class="cl lab"' + st + ">" + esc(it.text) + "</div>";
+      else if (it.t === "e") h += '<div class="cl"' + st + "></div>";
+      else if (it.t === "x") h += '<div class="tx' + (it.big ? " big" : "") + '"' + st + ">" + esc(it.text) + "</div>";
+      else if (it.t === "c") {
+        h += '<div class="cl flow"' + st + ">" + (it.flow || []).map((z) => {
+          if (z.text !== undefined) return '<span class="fw">' + esc(z.text) + "</span>";
+          const f = byKey(z.k); if (!f || done.has(f.key)) return "";
+          done.add(f.key);
+          return '<span class="fi" data-f="' + esc(f.key) + '"' + siAttr(f) + ">" + cellControl(f, null, true) + req(f) + "</span>";
+        }).join("") + "</div>";
+      } else if (it.t === "f") {
+        const f = byKey(it.k); if (!f || done.has(f.key)) continue;
+        done.add(f.key);
+        if (f.type === "title") { h += '<div class="tx ttl"' + st + ">" + esc(f.value || f.label) + "</div>"; continue; }
+        const tall = it.r[1] - it.r[0] > 1 || (L.rows[it.r[0]] && L.rows[it.r[0]].min >= 40);
+        const nest = (it.nest || []).map((nk) => { const g = byKey(nk); if (!g || done.has(g.key)) return ""; done.add(g.key); return '<div class="fi" data-f="' + esc(g.key) + '"' + siAttr(g) + ">" + cellControl(g, null, true) + req(g) + "</div>"; }).join("");
+        h += '<div class="cl fc t-' + f.type + '" data-f="' + esc(f.key) + '"' + siAttr(f) + st + ">" + cellControl(f, Object.assign({ tall }, it), false) + nest + req(f) + "</div>";
+      }
+    }
+    return h + "</div></div>";
+  }
   function render() {
     let html = "";
     if (F.closed) html += '<div class="status warn">이 양식은 입력이 닫혔습니다. 담당자에게 문의하세요.</div>';
+    if (LAYOUT.length) html += '<div class="modes"><button type="button" data-mode="sheet" class="' + (mode === "sheet" ? "on" : "") + '">📄 양식 모양</button><button type="button" data-mode="list" class="' + (mode === "list" ? "on" : "") + '">☰ 목록</button></div>';
     if (fields.some((f) => f.required)) html += '<p class="muted" style="margin:0 0 10px"><b class="req">*</b> 표시는 꼭 채워야 보낼 수 있습니다.</p>';
-    let page = null;
-    const multiPage = new Set(fields.map((x) => x.page)).size > 1;
-    for (let i = 0; i < fields.length; i++) {
-      const f = fields[i];
-      if (f.page !== page) { page = f.page; if (multiPage) html += '<div class="sec">' + (page + 1) + "쪽</div>"; }
+    if (mode === "sheet") html += '<p class="muted swipe">↔ 양식이 화면보다 넓으면 옆으로 밀어 보세요. 작은 화면에서는 ☰ 목록이 더 편합니다.</p>';
+    const pages = [...new Set(fields.map((x) => x.page))];
+    for (const p of pages) {
+      if (pages.length > 1) html += '<div class="sec">' + (p + 1) + "쪽</div>";
+      const L = mode === "sheet" ? LAYOUT.find((x) => x.page === p) : null;
+      const done = new Set();
+      if (L) {
+        html += sheetHtml(L, done);
+        const rest = fields.filter((f) => f.page === p && !done.has(f.key) && f.type !== "title");
+        if (rest.length) html += '<div class="sheet-rest">' + listHtml(rest) + "</div>";      // 칸에 못 놓은 항목
+      } else html += listHtml(fields.filter((f) => f.page === p));
+    }
+    if (def.gps) html += '<div class="f gps"><button type="button" class="btn ghost small" id="gpsBtn">📍 현재 위치 넣기</button><span id="gpsOut">위치 없음</span></div>';
+    form.className = mode === "sheet" ? "card sheet-mode" : "card";
+    form.innerHTML = html;
+    form.querySelectorAll("[data-addrow]").forEach((b) => b.addEventListener("click", () => addRow(b.dataset.addrow)));
+    fields.filter((f) => f.type === "table").forEach((f) => {
+      const t = form.querySelector('[data-table="' + CSS.escape(f.key) + '"]');
+      const n = t ? Math.max(1, Math.min(12, Number(t.dataset.rows) || 1)) : 1;
+      for (let i = 0; i < n; i++) addRow(f.key);
+    });
+    form.querySelectorAll("[data-photo]").forEach((inp) => inp.addEventListener("change", () => takePhoto(inp)));
+    form.querySelectorAll("[data-mode]").forEach((b) => b.addEventListener("click", () => switchMode(b.dataset.mode)));
+    const g = $("gpsBtn"); if (g) g.addEventListener("click", getGps);
+    showIf();
+  }
+  function switchMode(m) {
+    if (m === mode) return;
+    const values = collect();                        // 쓰던 값은 그대로 옮긴다
+    mode = m;
+    try { localStorage.setItem(MKEY, m); } catch (e) {}
+    render(); applyValues(values);
+  }
+  function applyValues(values) {
+    for (const f of fields) {
+      const v = values[f.key]; if (v === undefined) continue;
+      const k = CSS.escape(f.key);
+      if (f.type === "table") {
+        const tb = form.querySelector('[data-table="' + k + '"] tbody'); if (!tb || !Array.isArray(v) || !v.length) continue;
+        const want = Math.max(v.length, Number(form.querySelector('[data-table="' + k + '"]').dataset.rows) || 1);   // 종이의 빈 줄 수는 유지
+        tb.innerHTML = ""; for (let i = 0; i < want; i++) addRow(f.key);
+        tb.querySelectorAll("tr").forEach((tr, i) => { if (i < v.length) tr.querySelectorAll("input[data-col]").forEach((inp) => { const x = v[i][inp.dataset.col]; inp.value = x == null ? "" : x; }); });
+      } else if (f.type === "choice") {
+        const list = Array.isArray(v) ? v : (v ? [v] : []);
+        const opts = f.options || [];
+        const sel = form.querySelector('select[data-k="' + k + '"]');
+        const other = list.find((x) => !opts.includes(x));
+        if (sel) sel.value = other !== undefined && f.other ? OTHER : (list[0] || "");
+        form.querySelectorAll('[data-c="' + k + '"]').forEach((inp) => {
+          inp.checked = list.includes(inp.value) || (inp.value === OTHER && other !== undefined);
+          inp.dataset.on = inp.checked ? "1" : "";
+        });
+        const o = form.querySelector('[data-o="' + k + '"]');
+        if (o && other !== undefined) { o.value = other; o.hidden = false; }
+      } else {
+        const el = form.querySelector('[data-k="' + k + '"]'); if (!el) continue;
+        if (f.type === "check") el.checked = v === true;
+        else if (f.type === "datetime") el.value = String(v).replace(" ", "T");
+        else el.value = v;
+      }
+    }
+    for (const [k, url] of Object.entries(photos)) { const im = form.querySelector('img[data-prev="' + CSS.escape(k) + '"]'); if (im) im.src = url; }
+    showIf();
+  }
+  function listHtml(list) {
+    let html = "";
+    for (let i = 0; i < list.length; i++) {
+      const f = list[i];
       if (f.type === "title") { html += '<div class="sec ttl">' + esc(f.value || f.label) + "</div>"; continue; }
+      const fields = list;
       const k = esc(f.key), ph = f.hint ? ' placeholder="' + esc(f.hint) + '"' : "";
       if (f.type === "check" && f.group) {             // 이름 앞부분이 같은 연속 체크 → 한 무리의 단추
         const grp = [f];
@@ -434,13 +612,7 @@ const FORM_SCRIPT = String.raw`
       if (f.hint && (f.type === "choice" || f.type === "image")) inner += '<div class="hint">' + esc(f.hint) + "</div>";
       html += wrap(f, inner);
     }
-    if (def.gps) html += '<div class="f gps"><button type="button" class="btn ghost small" id="gpsBtn">📍 현재 위치 넣기</button><span id="gpsOut">위치 없음</span></div>';
-    form.innerHTML = html;
-    form.querySelectorAll("[data-addrow]").forEach((b) => b.addEventListener("click", () => addRow(b.dataset.addrow)));
-    fields.filter((f) => f.type === "table").forEach((f) => addRow(f.key));
-    form.querySelectorAll("[data-photo]").forEach((inp) => inp.addEventListener("change", () => takePhoto(inp)));
-    const g = $("gpsBtn"); if (g) g.addEventListener("click", getGps);
-    showIf();
+    return html;
   }
   function onChange(ev) {
     const t = ev.target;
@@ -449,7 +621,7 @@ const FORM_SCRIPT = String.raw`
       const o = form.querySelector('[data-o="' + CSS.escape(k) + '"]');
       if (o) { const on = !!form.querySelector('[data-c="' + CSS.escape(k) + '"][value="' + OTHER + '"]:checked') || (t.tagName === "SELECT" && t.value === OTHER); o.hidden = !on; if (on && ev.type === "change") o.focus(); }
     }
-    const box = t && t.closest ? t.closest(".f.missing") : null;
+    const box = t && t.closest ? t.closest("[data-f].missing") : null;      // 목록 모양 .f · 양식 모양 .cl/.fi
     if (box && filledOf(fields.find((x) => x.key === box.dataset.f), box)) box.classList.remove("missing");
     showIf();
   }

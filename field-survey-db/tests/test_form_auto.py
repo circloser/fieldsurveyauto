@@ -13,7 +13,9 @@ from fastapi.testclient import TestClient
 import app.main as app_main
 from core import form_auto, forms
 from core.pdf_reader import read_pdf
-from tests.test_forms import _Cloud, _phone_submit, cloud  # noqa: F401  (cloud 는 픽스처)
+from tests.test_forms import BOXES, _Cloud, _phone_submit, cloud  # noqa: F401  (cloud 는 픽스처)
+
+BOXES_NO_PDF = BOXES[:4]
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -204,6 +206,43 @@ def test_auto_analyze_publish_submit_export(cloud, blank):  # noqa: F811
     text = pg.get_text()
     for s in ("가온천", "2026-10-06", "홍길동", "흐림", "왜가리"):
         assert s in text, s
+
+
+def test_sheet_layout_matches_paper_grid(blank, auto):
+    """양식 모양 — 종이 칸 배치(라벨 칸·입력 칸·표 줄 수·열 너비·칸 밖 글 줄)를 격자로."""
+    from core.form_layout import build_layout
+    boxes = form_auto.enrich_light(forms.dedup_boxes(auto["boxes"]))
+    d = forms.build_definition("t", boxes)
+    lay = build_layout(str(blank), boxes, d)
+    assert len(lay) == 1
+    L = lay[0]
+    assert abs(sum(L["cols"]) - 100) < 0.5 and len(L["rows"]) >= 10
+    items = L["items"]
+    lab = {i["text"]: i for i in items if i["t"] == "l"}
+    fld = {i["k"]: i for i in items if i["t"] == "f"}
+    for name in ("조사지역", "조사일자", "조사자", "날씨", "조사 방법", "특이사항", "확인자"):
+        assert name in lab, name
+        assert lab[name].get("bg", "").startswith("#")                    # 라벨 칸 배경색 그대로
+    # 라벨 칸 바로 오른쪽이 입력 칸(같은 행, 열이 이어짐)
+    assert fld["조사지역"]["r"] == lab["조사지역"]["r"] and fld["조사지역"]["c"][0] == lab["조사지역"]["c"][1]
+    assert fld["조사 방법"]["c"][1] == fld["조사 방법_기타"]["c"][0]           # 선택지 칸 옆에 '기타' 적는 칸
+    assert fld["관찰 기록"]["rows"] == 5 and len(fld["관찰 기록"]["colw"]) == 4
+    assert fld["제목"]["c"] == [0, len(L["cols"])]                          # 제목은 표 폭 전체
+    texts = [i["text"] for i in items if i["t"] == "x"]
+    assert "관찰 기록" in texts and "현장 사진" in texts
+    assert set(fld) == {f["key"] for f in d["fields"]}                     # 모든 항목이 칸에 놓임
+    # 고르기 목록이 종이 네모(marks)에서 왔으면 휴대전화에서도 '도보 □' 모양
+    assert next(f for f in d["fields"] if f["key"] == "조사 방법")["inline"] is True
+
+
+def test_publish_attaches_layout_only_with_pdf(cloud):  # noqa: F811
+    d = _Cloud.forms
+    c = TestClient(app_main.app)
+    r = c.post("/api/forms/publish", json={"template": "시험양식"})
+    assert "layout" in d[r.json()["form"]["id"]]["definition"]
+    app_main._TEMPLATES.save("PDF없음2", BOXES_NO_PDF)
+    r = c.post("/api/forms/publish", json={"template": "PDF없음2"})
+    assert "layout" not in d[r.json()["form"]["id"]]["definition"]
 
 
 def test_auto_analyze_rejects_non_forms(cloud, tmp_path):  # noqa: F811
