@@ -10,14 +10,23 @@
   · 이 PC(data/): forms.json(양식 목록 + 입력 키·관리 키), forms/<id>/template.json(박스 스냅숏)·template.pdf·entries.json·photos/
   관리 키는 만든 PC에만 있다 — 링크를 아는 사람은 기록을 보낼 수만 있고 남의 기록을 볼 수 없다.
   템플릿을 나중에 고쳐도 이미 만든 양식은 만들 때의 박스(스냅숏)로 PDF 를 채운다.
+
+고쳐 보내기·삭제 요청 (휴대전화가 meta 에 실어 보냄)
+  · meta.replaces = 앞선 기록 id → 그 기록을 고친 새 기록(값은 통째로 새로). 앞선 기록은 '현재 기록'에서 빠진다
+  · meta.deleted = true + meta.replaces = id → 그 기록의 삭제 요청. 대상과 요청 자신이 '현재 기록'에서 빠진다
+  · meta.sender = 보낸 사람(조사자가 휴대전화에 한 번 적은 이름)
+  받은 기록은 entries.json 에 전부 남기고(이력), 엑셀·PDF·건수·실시간 표는 current_records() 의 '현재 기록'만 쓴다.
 서버 주소: 기본 web_access.WEB_HOME. 바꾸려면 환경변수 AUTODATA_FORMS_ORIGIN 또는 exe 옆 forms_config.txt(ORIGIN=, PUBLISH_KEY=).
 """
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
+import secrets
 import shutil
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -217,6 +226,21 @@ class CloudClient:
 
 # ---------------------------------------------------------------- 이 PC의 양식 목록·기록 보관
 
+# 쓰기를 한 번에 하나씩 — 5초 자동 가져오기와 '지금 가져오기'가 겹쳐도 같은 파일을 동시에 쓰지 않게(프로세스 전체).
+# 읽는 쪽도 같은 자물쇠를 잡으므로 바꿔치는 순간의 파일을 열다가 실패하지 않는다.
+_WRITE_LOCK = threading.RLock()
+_FORM_LOCKS: dict[str, threading.RLock] = {}      # 양식별 '가져오기·닫기·삭제' 자물쇠
+_FORM_LOCKS_GUARD = threading.Lock()
+# 윈도우에서 백신·검색 색인이 막 쓴 파일을 잠깐 잡으면 PermissionError — 이 간격(초)으로 다시 해 본다(합계 약 2초)
+_RETRY_SLEEPS = (0.05, 0.1, 0.15, 0.2, 0.25, 0.3, 0.4, 0.5)
+
+
+def _form_lock(form_id: str) -> threading.RLock:
+    """같은 양식의 가져오기(sync)·닫기·삭제를 차례로 — 겹친 가져오기가 같은 기록을 두 번 받거나, 지운 폴더를 되살리지 않게."""
+    with _FORM_LOCKS_GUARD:
+        return _FORM_LOCKS.setdefault(form_id, threading.RLock())
+
+
 class FormRegistry:
     """data/forms.json(목록) + data/forms/<id>/(스냅숏·기록·사진)."""
 
@@ -234,31 +258,37 @@ class FormRegistry:
             self._forms = []
 
     def _save(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        _atomic_write(self.path, json.dumps({"forms": self._forms}, ensure_ascii=False, indent=1))
+        with _WRITE_LOCK:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            _atomic_write(self.path, json.dumps({"forms": self._forms}, ensure_ascii=False, indent=1))
 
     def list(self) -> list[dict]:
-        return [dict(f) for f in self._forms]
+        with _WRITE_LOCK:
+            return [dict(f) for f in self._forms]
 
     def get(self, form_id: str) -> dict | None:
-        return next((dict(f) for f in self._forms if f["id"] == form_id), None)
+        with _WRITE_LOCK:
+            return next((dict(f) for f in self._forms if f["id"] == form_id), None)
 
     def add(self, form: dict) -> None:
-        self._forms.insert(0, dict(form))
-        self._save()
+        with _WRITE_LOCK:
+            self._forms.insert(0, dict(form))
+            self._save()
 
     def update(self, form_id: str, **changes) -> dict | None:
-        for f in self._forms:
-            if f["id"] == form_id:
-                f.update(changes)
-                self._save()
-                return dict(f)
+        with _WRITE_LOCK:
+            for f in self._forms:
+                if f["id"] == form_id:
+                    f.update(changes)
+                    self._save()
+                    return dict(f)
         return None
 
     def remove(self, form_id: str) -> None:
-        self._forms = [f for f in self._forms if f["id"] != form_id]
-        self._save()
-        shutil.rmtree(self.root / form_id, ignore_errors=True)
+        with _WRITE_LOCK:
+            self._forms = [f for f in self._forms if f["id"] != form_id]
+            self._save()
+            shutil.rmtree(self.root / form_id, ignore_errors=True)
 
     def folder(self, form_id: str) -> Path:
         p = self.root / form_id
@@ -274,18 +304,24 @@ class FormRegistry:
 
     def load_snapshot(self, form_id: str) -> dict:
         try:
-            return json.loads(self.snapshot_path(form_id).read_text(encoding="utf-8"))
+            return json.loads(_read_text(self.snapshot_path(form_id)))
         except (OSError, ValueError):
             return {}
 
     def load_entries(self, form_id: str) -> list[dict]:
-        try:
-            return json.loads((self.root / form_id / "entries.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return []
+        """받아 둔 기록 전부(이력 포함). 파일을 못 읽는 일시 오류는 FormsError — 빈 목록으로 착각해 덮어쓰지 않게."""
+        with _WRITE_LOCK:
+            try:
+                data = json.loads(_read_text(self.root / form_id / "entries.json"))
+            except FileNotFoundError:
+                return []
+            except ValueError as e:                    # 손상된 파일 — 빈 목록으로 보고 덮어쓰면 이력을 잃는다
+                raise FormsError(f"받아 둔 기록 파일(entries.json)을 읽지 못했습니다: {e}") from e
+            return data if isinstance(data, list) else []
 
     def save_entries(self, form_id: str, entries: list[dict]) -> None:
-        _atomic_write(self.folder(form_id) / "entries.json", json.dumps(entries, ensure_ascii=False, indent=1))
+        with _WRITE_LOCK:
+            _atomic_write(self.folder(form_id) / "entries.json", json.dumps(entries, ensure_ascii=False, indent=1))
 
     def photo_path(self, form_id: str, entry_id: str, field: str, mime: str = "image/jpeg") -> Path:
         d = self.folder(form_id) / "photos"
@@ -293,11 +329,38 @@ class FormRegistry:
         return d / f"{entry_id}__{_UNSAFE.sub('_', field)[:40]}{_EXT.get(mime, '.jpg')}"
 
 
-def _atomic_write(path: Path, text: str) -> None:
-    """임시 파일에 쓴 뒤 바꿔치기 — 화면이 5초마다 가져오는 동안 내보내기가 같은 파일을 읽어도 반쯤 쓰인 파일을 보지 않게."""
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, path)
+def _read_text(path: Path) -> str:
+    """파일 읽기 — 다른 프로그램이 잠깐 잡고 있으면(PermissionError) 조금씩 기다려 다시. 계속 안 되면 FormsError."""
+    for delay in (0.0, *_RETRY_SLEEPS):
+        if delay:
+            time.sleep(delay)
+        try:
+            return path.read_text(encoding="utf-8")
+        except PermissionError:
+            continue
+    raise FormsError(f"파일을 읽지 못했습니다({path.name}) — 다른 프로그램(백신 등)이 잡고 있는 것 같습니다. 잠시 뒤 다시 시도하세요.")
+
+
+def _atomic_write(path: Path, data: str | bytes) -> None:
+    """임시 파일에 쓴 뒤 바꿔치기 — 화면이 5초마다 가져오는 동안 내보내기가 같은 파일을 읽어도 반쯤 쓰인 파일을 보지 않게.
+    임시 파일 이름은 매번 다르게(겹친 쓰기가 같은 .tmp 를 건드리지 않게), PermissionError 는 잠깐 기다려 다시 한다."""
+    for delay in (0.0, *_RETRY_SLEEPS):
+        if delay:
+            time.sleep(delay)
+        tmp = path.with_name(f"{path.name}.{secrets.token_hex(4)}.tmp")
+        try:
+            if isinstance(data, bytes):
+                tmp.write_bytes(data)
+            else:
+                tmp.write_text(data, encoding="utf-8")
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+    raise FormsError(f"파일을 저장하지 못했습니다({path.name}) — 다른 프로그램(백신 등)이 잡고 있는 것 같습니다. 잠시 뒤 다시 시도하세요.")
 
 
 def public_dto(form: dict) -> dict:
@@ -359,65 +422,236 @@ def publish(registry: FormRegistry, client: CloudClient, name: str, boxes: list[
     return public_dto(form)
 
 
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _utc(iso) -> datetime | None:
+    try:
+        dt = datetime.fromisoformat(str(iso).strip().replace("Z", "+00:00"))
+    except (ValueError, TypeError):
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def _arrived_after(received: str, closed_at: str) -> bool:
+    a, b = _utc(received), _utc(closed_at)
+    return bool(a and b and a >= b)                    # 닫은 바로 그 순간(같은 밀리초)에 받은 것도 닫은 뒤로 본다
+
+
+def _meta(e: dict) -> dict:
+    return _clean_meta(e.get("meta"))
+
+
+def _clean_meta(m) -> dict:
+    """휴대전화가 보낸 meta — 쓰는 키는 형식을 맞춘다(형식이 틀린 값 하나로 가져오기·내보내기가 멈추지 않게).
+    gps 는 유한한 위도·경도가 있을 때만, sender·replaces 는 글자, deleted 는 True 일 때만, drop_photos 는 글자 목록."""
+    if not isinstance(m, dict):
+        return {}
+    out = {k: v for k, v in m.items() if k not in ("gps", "sender", "replaces", "deleted", "drop_photos")}
+    g = m.get("gps")
+    if isinstance(g, dict):
+        try:
+            lat, lon = float(g.get("lat")), float(g.get("lon"))
+        except (TypeError, ValueError):
+            lat = lon = float("nan")
+        if math.isfinite(lat) and math.isfinite(lon) and -90 <= lat <= 90 and -180 <= lon <= 180:
+            gg: dict = {"lat": lat, "lon": lon}
+            try:
+                acc = float(g.get("acc"))
+                if math.isfinite(acc) and acc >= 0:
+                    gg["acc"] = acc
+            except (TypeError, ValueError):
+                pass
+            if isinstance(g.get("t"), str):
+                gg["t"] = g["t"][:40]
+            out["gps"] = gg
+    if isinstance(m.get("sender"), str):
+        out["sender"] = m["sender"].strip()[:40]
+    if isinstance(m.get("replaces"), str):
+        out["replaces"] = m["replaces"][:64]
+    if m.get("deleted") is True:
+        out["deleted"] = True
+    if isinstance(m.get("drop_photos"), list):
+        out["drop_photos"] = [k for k in m["drop_photos"] if isinstance(k, str)][:20]
+    return out
+
+
+def _reaches(edge: dict[str, str], cur: str, goal: str) -> bool:
+    """고침 사슬을 cur 에서 거슬러 오르다 goal 을 만나는가(순환 검사)."""
+    seen: set[str] = set()
+    while cur and cur not in seen:
+        if cur == goal:
+            return True
+        seen.add(cur)
+        cur = edge.get(cur, "")
+    return False
+
+
+def current_records(entries: list[dict]) -> tuple[list[dict], dict]:
+    """받은 기록 전부(이력) → '현재 기록'과 건수 요약. 엑셀·PDF·건수·실시간 표는 이것만 쓴다.
+
+    · 다른 기록을 고친 기록(meta.replaces)이 오면 고쳐진 앞선 기록은 빠진다. A→B→C 면 C 만 남는다.
+    · 삭제 요청(meta.deleted=true + meta.replaces=대상 id)은 대상과 요청 자신이 함께 빠진다.
+      대상이 이미 다른 기록으로 고쳐졌다면 그 고친 기록은 남는다(모르는 새 값을 함부로 지우지 않는다).
+    · 사진: 고친 기록이 다시 보내지 않은 사진 칸은 앞선 기록(사슬을 거슬러)의 사진을 쓴다(meta.drop_photos 에 적은 칸은 빼고).
+      위치(meta.gps)가 없으면 앞선 기록의 위치를, 기록일시(created)는 처음 기록의 시각을 쓴다(고친 시각은 corrected_at).
+    · 다른 기기(client_id 가 다름)가 보낸 고침·삭제 요청은 무시한다.
+    · 받은 순서와 상관없이 같은 결과(대상이 요청보다 늦게 도착해도 됨). 서로를 가리키는 순환이면 그 고침은 무시해 둘 다 남긴다.
+    현재 기록은 복사본이다 — photos 는 위 대체를 반영한 {칸: 상대 경로}, photo_src 는 {칸: 그 사진을 가진 기록 id},
+    corrected 는 고쳐 보낸 기록인지. 이 PC 의 entries.json 은 그대로 둔다.
+    요약: received 받은 전체 수, count 현재 기록 수, corrected 고쳐 보낸 현재 기록 수, deleted 삭제 요청 수,
+    late 닫은 뒤에 도착한 현재 기록 수.
+    """
+    by_id = {e["id"]: e for e in entries if e.get("id")}
+    edge: dict[str, str] = {}
+    for e in entries:
+        t = _meta(e).get("replaces")
+        if isinstance(t, str) and e.get("id") and t != e["id"] and _ENTRY_ID.match(t):
+            a, b = str(e.get("client_id") or ""), str((by_id.get(t) or {}).get("client_id") or "")
+            if b and a != b:
+                continue                               # 다른 기기(또는 기기 표시가 없는 요청)는 그 기록을 고치거나 지울 수 없다
+            edge[e["id"]] = t
+    for eid in [k for k, t in edge.items() if _reaches(edge, t, k)]:
+        del edge[eid]
+    # 같은 기록을 두 번 고쳤으면(이력이 지워진 기기에서 다시 고침 등) 나중에 받은 것만 — 앞선 고침은 지난 판으로 숨긴다
+    order = {e.get("id"): i for i, e in enumerate(entries)}
+    latest: dict[str, str] = {}
+    for src, t in edge.items():
+        if t not in latest or order.get(src, -1) > order.get(latest[t], -1):
+            latest[t] = src
+    stale = {src for src, t in edge.items() if latest.get(t) != src}
+    hidden = set(edge.values()) | stale                # 고쳐졌거나 삭제 요청을 받은 기록, 지난 판의 고침
+    deletions = 0
+    for e in entries:
+        if _meta(e).get("deleted") is True:
+            deletions += 1
+            hidden.add(e.get("id"))                    # 삭제 요청 자신
+    out: list[dict] = []
+    for e in entries:
+        eid = e.get("id")
+        if eid in hidden:
+            continue
+        photos = dict(e.get("photos") or {})
+        src = {k: eid for k, v in photos.items() if v}
+        meta = dict(_meta(e))
+        dp = meta.get("drop_photos")                   # 휴대전화가 보낸 값 — 목록이 아니면 무시(가져오기가 멈추지 않게)
+        drop = {k for k in dp if isinstance(k, str)} if isinstance(dp, list) else set()
+        root = e
+        seen, cur = {eid}, eid
+        while cur in edge:
+            cur = edge[cur]
+            if cur in seen or cur not in by_id:
+                break
+            seen.add(cur)
+            root = by_id[cur]
+            for k, v in (root.get("photos") or {}).items():
+                if v and not photos.get(k) and k not in drop:
+                    photos[k] = v
+                    src[k] = cur
+            if not meta.get("gps") and _meta(root).get("gps"):
+                meta["gps"] = _meta(root)["gps"]
+        rec = {**e, "meta": meta, "photos": photos, "photo_src": src, "corrected": eid in edge}
+        if root is not e and root.get("created"):
+            rec["corrected_at"] = e.get("created")
+            rec["created"] = root["created"]
+        out.append(rec)
+    summary = {"received": len(entries), "count": len(out), "deleted": deletions,
+               "corrected": sum(1 for r in out if r["corrected"]), "late": sum(1 for r in out if r.get("late"))}
+    return out, summary
+
+
 def sync(registry: FormRegistry, client: CloudClient, form_id: str) -> dict:
-    """아직 안 받은 기록(seq > last_seq)과 그 사진을 받아 이 PC에 보탠다. 반환: 새 기록 수·전체 수·닫힘 여부."""
-    form = registry.get(form_id)
-    if not form:
-        raise FormsError("없는 양식입니다.")
-    entries = registry.load_entries(form_id)
-    known = {e["id"] for e in entries}
-    last = int(form.get("last_seq") or 0)
-    new = 0
-    closed = bool(form.get("closed"))
-    while True:
-        r = client.entries(form_id, form["admin_key"], since=last)
-        closed = bool(r.get("closed"))
-        batch = r.get("entries") or []
-        for e in batch:
-            last = max(last, int(e.get("seq") or 0))
-            if e.get("id") in known or not _ENTRY_ID.match(str(e.get("id") or "")):
-                continue
-            rec = {"seq": int(e.get("seq") or 0), "id": e["id"], "created": str(e.get("created") or ""),
-                   "received": str(e.get("received") or ""), "client_id": str(e.get("client_id") or ""),
-                   "values": e.get("values") if isinstance(e.get("values"), dict) else {},
-                   "meta": e.get("meta") if isinstance(e.get("meta"), dict) else {}, "photos": {}}
-            for p in e.get("photos") or []:
-                field = str(p.get("field") or "")
-                try:
-                    ct, data = client.photo(form_id, form["admin_key"], e["id"], field)
+    """아직 안 받은 기록(seq > last_seq)과 그 사진을 받아 이 PC에 보탠다(이력은 전부 보관).
+
+    반환: new 새 기록(고쳐 보낸 것 포함, 삭제 요청 제외)·corrections 그중 고쳐 보낸 수·deletions 새 삭제 요청·
+    late 닫은 뒤에 도착한 것·total 현재 기록 수·received 받은 전체 수·closed 닫힘 여부.
+    같은 양식의 가져오기는 차례로 — 자동 새로고침과 '지금 가져오기'가 겹쳐도 기록이 두 번 쌓이지 않는다.
+    """
+    with _form_lock(form_id):
+        form = registry.get(form_id)
+        if not form:
+            raise FormsError("없는 양식입니다.")
+        entries = registry.load_entries(form_id)
+        known = {e["id"] for e in entries}
+        last = int(form.get("last_seq") or 0)
+        closed = bool(form.get("closed"))
+        closed_at = str(form.get("closed_at") or "")
+        added: list[dict] = []
+        while True:
+            r = client.entries(form_id, form["admin_key"], since=last)
+            closed = bool(r.get("closed"))
+            if not closed:
+                closed_at = ""
+            elif r.get("closed_at"):
+                closed_at = str(r["closed_at"])          # 웹이 적어 둔 닫은 시각(이 PC 시계보다 정확)
+            batch = r.get("entries") or []
+            for e in batch:
+                last = max(last, int(e.get("seq") or 0))
+                if e.get("id") in known or not _ENTRY_ID.match(str(e.get("id") or "")):
+                    continue
+                rec = {"seq": int(e.get("seq") or 0), "id": e["id"], "created": str(e.get("created") or ""),
+                       "received": str(e.get("received") or ""), "client_id": str(e.get("client_id") or ""),
+                       "values": e.get("values") if isinstance(e.get("values"), dict) else {},
+                       "meta": e.get("meta") if isinstance(e.get("meta"), dict) else {}, "photos": {}}
+                if closed and _arrived_after(rec["received"], closed_at):
+                    rec["late"] = True                   # 닫기 전에 써 둔 기록이 신호가 잡힌 뒤 도착
+                for p in e.get("photos") or []:
+                    field = str(p.get("field") or "")
+                    try:
+                        ct, data = client.photo(form_id, form["admin_key"], e["id"], field)
+                    except FormsError:
+                        rec["photos"][field] = ""        # 사진만 못 받음 — 기록은 보관
+                        continue
                     path = registry.photo_path(form_id, e["id"], field, p.get("mime") or ct)
-                    path.write_bytes(data)
+                    _atomic_write(path, data)            # 쓰기 실패는 가져오기 전체를 실패로 — 다음에 처음부터 다시 받는다
                     rec["photos"][field] = "photos/" + path.name
-                except FormsError:
-                    rec["photos"][field] = ""          # 사진만 못 받음 — 기록은 보관
-            entries.append(rec)
-            known.add(e["id"])
-            new += 1
-        if len(batch) < PAGE:
-            break
-    if new:
-        entries.sort(key=lambda z: z.get("seq", 0))
-        registry.save_entries(form_id, entries)
-    registry.update(form_id, last_seq=last, count=len(entries), closed=closed,
-                    synced=time.strftime("%Y-%m-%dT%H:%M:%S"))
-    return {"new": new, "total": len(entries), "closed": closed}
+                entries.append(rec)
+                known.add(e["id"])
+                added.append(rec)
+            if len(batch) < PAGE:
+                break
+        if added:
+            entries.sort(key=lambda z: z.get("seq", 0))
+            registry.save_entries(form_id, entries)
+        _, s = current_records(entries)
+        registry.update(form_id, last_seq=last, count=s["count"], received=s["received"], corrected=s["corrected"],
+                        deleted=s["deleted"], late=s["late"], closed=closed, closed_at=closed_at,
+                        synced=time.strftime("%Y-%m-%dT%H:%M:%S"))
+    n_del = sum(1 for x in added if _meta(x).get("deleted") is True)
+    n_fix = sum(1 for x in added if _meta(x).get("replaces") and _meta(x).get("deleted") is not True)
+    return {"new": len(added) - n_del, "corrections": n_fix, "deletions": n_del,
+            "late": sum(1 for x in added if x.get("late")),
+            "total": s["count"], "received": s["received"], "closed": closed}
 
 
 def set_closed(registry: FormRegistry, client: CloudClient, form_id: str, closed: bool) -> dict:
-    form = registry.get(form_id)
-    if not form:
-        raise FormsError("없는 양식입니다.")
-    client.set_closed(form_id, form["admin_key"], closed)
-    return public_dto(registry.update(form_id, closed=closed) or form)
+    with _form_lock(form_id):
+        form = registry.get(form_id)
+        if not form:
+            raise FormsError("없는 양식입니다.")
+        if not closed and form.get("closed"):
+            try:       # 다시 열면 웹이 닫은 시각을 지우므로, 닫혀 있는 동안 늦게 온 기록은 먼저 '닫은 뒤 도착'으로 받아 둔다
+                sync(registry, client, form_id)
+            except FormsError:
+                pass
+            form = registry.get(form_id) or form
+        client.set_closed(form_id, form["admin_key"], closed)
+        # 닫은 시각 — 웹이 정한 값은 다음 가져오기 때 받아 오고, 그 전까지는 이 PC 시계로
+        at = (form.get("closed_at") if form.get("closed") and form.get("closed_at") else _utc_now()) if closed else ""
+        return public_dto(registry.update(form_id, closed=closed, closed_at=at) or form)
 
 
 def delete(registry: FormRegistry, client: CloudClient, form_id: str) -> None:
     """웹의 양식·기록을 지우고 이 PC의 보관 폴더도 지운다(내보낸 엑셀·PDF 는 output 에 남음)."""
-    form = registry.get(form_id)
-    if not form:
-        raise FormsError("없는 양식입니다.")
-    client.delete(form_id, form["admin_key"])
-    registry.remove(form_id)
+    with _form_lock(form_id):          # 가져오는 중이면 끝나길 기다린다 — 지운 폴더에 기록이 되살아나지 않게
+        form = registry.get(form_id)
+        if not form:
+            raise FormsError("없는 양식입니다.")
+        client.delete(form_id, form["admin_key"])
+        registry.remove(form_id)
+    with _FORM_LOCKS_GUARD:
+        _FORM_LOCKS.pop(form_id, None)
 
 
 # ---------------------------------------------------------------- 내보내기
@@ -444,22 +678,25 @@ def _photo_file(registry: FormRegistry, form_id: str, entry: dict, field: str) -
 
 def entry_rows(registry: FormRegistry, form_id: str, definition: dict,
                entries: list[dict]) -> tuple[list[str], list[dict], list[str]]:
-    """기록 → 엑셀 행. 표(여러 행) 값은 일괄 처리와 같은 방식으로 줄마다 한 행으로 펼친다."""
+    """기록 → 엑셀 행. 표(여러 행) 값은 일괄 처리와 같은 방식으로 줄마다 한 행으로 펼친다.
+    entries 는 current_records() 가 준 '현재 기록'이어야 한다(고쳐진·삭제된 기록이 행으로 나가지 않게)."""
     from core.table_rows import TABLE_MARK, explode_rows
     from core.template.writer import IMG_PREFIX
 
     gps = bool(definition.get("gps"))
     base = ["기록일시"] + (["위도", "경도", "위치오차m"] if gps else [])
-    fields = base + [f["key"] for f in definition.get("fields", [])]
+    # '보낸 사람'은 맨 끝 — 예전 엑셀의 열 자리(매크로·수식)가 밀리지 않게
+    fields = base + [f["key"] for f in definition.get("fields", [])] + ["보낸 사람"]
     num_fields = ["위도", "경도", "위치오차m"] if gps else []
     num_fields += [f["key"] for f in definition.get("fields", []) if f.get("type") == "number"]
     out_fields: list[str] = []
     rows: list[dict] = []
     for e in entries:
         values = e.get("values") or {}
-        row: dict = {"_파일명": f"기록 {e.get('seq', '')}", "기록일시": local_time(e.get("created", ""))}
+        row: dict = {"_파일명": f"기록 {e.get('seq', '')}", "기록일시": local_time(e.get("created", "")),
+                     "보낸 사람": _text(_meta(e).get("sender"))[:40]}
         if gps:
-            g = (e.get("meta") or {}).get("gps") or {}
+            g = _meta(e).get("gps") or {}
             row["위도"] = "" if g.get("lat") is None else str(g["lat"])
             row["경도"] = "" if g.get("lon") is None else str(g["lon"])
             row["위치오차m"] = "" if g.get("acc") is None else str(g["acc"])
@@ -511,7 +748,7 @@ def export_excel(registry: FormRegistry, form_id: str, out_path: str | Path) -> 
     if not form:
         raise FormsError("없는 양식입니다.")
     definition = form.get("definition") or registry.load_snapshot(form_id).get("definition") or {}
-    entries = registry.load_entries(form_id)
+    entries, _ = current_records(registry.load_entries(form_id))       # 고쳐진·삭제된 기록은 빼고
     fields, rows, nums = entry_rows(registry, form_id, definition, entries)
     write_bundle_excel([{"label": form.get("title") or "디지털입력", "fields": fields, "rows": rows,
                          "num_fields": nums}], str(out_path), first_col="기록")
@@ -530,9 +767,13 @@ def export_pdf(registry: FormRegistry, form_id: str, out_path: str | Path, entry
                          "템플릿 디자이너에서 양식 PDF 를 연 채로 템플릿을 저장한 뒤 양식을 다시 만드세요. (엑셀은 됩니다)")
     snap = registry.load_snapshot(form_id)
     boxes = snap.get("boxes") or []
-    entries = registry.load_entries(form_id)
+    received = registry.load_entries(form_id)
+    entries, _ = current_records(received)                             # 고쳐진·삭제된 기록은 빼고
     if entry_id:
-        entries = [e for e in entries if e.get("id") == entry_id]
+        picked = [e for e in entries if e.get("id") == entry_id]
+        if not picked and any(e.get("id") == entry_id for e in received):
+            raise FormsError("그 기록은 고쳐서 다시 보냈거나 삭제 요청을 받아 현재 기록이 아닙니다.")
+        entries = picked
     if not entries:
         raise FormsError("아직 받은 기록이 없습니다.")
     return fill_pdf(str(tpl_pdf), boxes, entries, str(out_path),

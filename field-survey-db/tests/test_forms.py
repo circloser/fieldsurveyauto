@@ -1,7 +1,8 @@
 """데이터 입력 관리 — 템플릿 → 디지털 입력 양식 → 기록 가져오기 → 엑셀·현장조사표 PDF.
 
 오토다타 웹(worker/index.js 의 Durable Object)은 여기서 같은 규칙의 가짜 서버로 대신한다
-(양식 만들기 → 입력 키/관리 키, 기록 보내기 → seq, since 뒤의 기록만, 사진 따로, 닫기·삭제).
+(양식 만들기 → 입력 키/관리 키, 기록 보내기 → seq, since 뒤의 기록만, 사진 따로, 닫기·삭제,
+ 닫힌 양식은 '닫기 전에 쓴 기록(created ≤ 닫은 시각 + 1분)'을 닫은 뒤 7일까지 받음, meta.* 는 그대로 보관).
 """
 from __future__ import annotations
 
@@ -9,12 +10,15 @@ import base64
 import http.server
 import io
 import json
+import os
 import re
 import secrets
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -27,11 +31,25 @@ from core.template.store import TemplateStore
 ORIGIN_RE = re.compile(r"^http://127\.0\.0\.1:\d+$")
 
 
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _iso(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _ts(s: str) -> datetime:
+    return datetime.fromisoformat(str(s).replace("Z", "+00:00"))
+
+
 class _Cloud(http.server.BaseHTTPRequestHandler):
     forms: dict = {}
     publish_key = ""
     port = 0
     put_status = None          # 쪽 그림 올리기 실패 흉내(404 = 예전 웹, 500 = 끊김)
+    delay = 0.0                # 기록·사진 내려받기를 느리게(가져오기 두 개가 겹치게)
+    expose_closed_at = True    # 기록 목록에 닫은 시각을 실어 주는 웹인가(False = 예전 웹)
 
     def log_message(self, *a):  # noqa: D401
         pass
@@ -68,7 +86,7 @@ class _Cloud(http.server.BaseHTTPRequestHandler):
             fid = "t" + secrets.token_hex(4)
             wk, ak = secrets.token_hex(8), secrets.token_hex(16)
             self.forms[fid] = {"definition": d["definition"], "write_key": wk, "admin_key": ak,
-                               "closed": False, "entries": [], "photos": {}}
+                               "closed": False, "closed_at": "", "entries": [], "photos": {}}
             return self._json(201, {"id": fid, "write_key": wk, "admin_key": ak,
                                     "share_url": f"http://127.0.0.1:{self.port}/f/{fid}?k={wk}"})
         m = re.match(r"^/api/forms/([a-z0-9]+)/(entries|close|open)$", u.path)
@@ -78,26 +96,40 @@ class _Cloud(http.server.BaseHTTPRequestHandler):
         if m.group(2) == "entries":
             if (q.get("k") or [""])[0] != f["write_key"]:
                 return self._json(403, {"error": "링크의 키가 맞지 않습니다."})
-            if f["closed"]:
-                return self._json(409, {"error": "입력이 닫힌 양식입니다."})
             e = self._body()
+            if f["closed"]:
+                # 닫기 전에 써 둔 기록은 닫은 뒤 7일까지 받는다(기기 시계 1분 오차 허용) — worker/index.js submit 과 같은 규칙
+                try:
+                    at, made = _ts(f.get("closed_at") or ""), _ts(e.get("created") or "")
+                    ok = made <= at + timedelta(minutes=1) and _now() - at <= timedelta(days=7)
+                except ValueError:
+                    ok = False
+                if not ok:
+                    return self._json(409, {"error": "입력이 닫힌 양식입니다."})
             dup = next((x for x in f["entries"] if x["id"] == e["id"]), None)
             if dup:
                 return self._json(200, {"ok": True, "seq": dup["seq"], "duplicate": True})
             seq = len(f["entries"]) + 1
             photos = []
+            if len(e.get("photos") or {}) > 8:         # 사진은 기록마다 8장까지(예전엔 조용히 잘랐으나 이제 413)
+                return self._json(413, {"error": "사진은 기록 하나에 8장까지 보낼 수 있습니다."})
             for field, data_url in (e.get("photos") or {}).items():
                 mm = re.match(r"^data:(image/\w+);base64,(.+)$", data_url)
                 raw = base64.b64decode(mm.group(2))
                 f["photos"][(e["id"], field)] = (mm.group(1), raw)
                 photos.append({"field": field, "mime": mm.group(1), "size": len(raw)})
-            f["entries"].append({"seq": seq, "id": e["id"], "created": e.get("created"), "received": "2026-09-22T00:00:00Z",
+            f["entries"].append({"seq": seq, "id": e["id"], "created": e.get("created"), "received": _iso(_now()),
                                  "client_id": e.get("client_id"), "values": e.get("values") or {},
                                  "meta": e.get("meta") or {}, "photos": photos})
             return self._json(201, {"ok": True, "seq": seq})
         if self.headers.get("x-admin-key") != f["admin_key"]:
             return self._json(403, {"error": "관리 키가 맞지 않습니다."})
-        f["closed"] = m.group(2) == "close"
+        closing = m.group(2) == "close"
+        if closing and not f["closed"]:
+            f["closed_at"] = _iso(_now())
+        if not closing:
+            f["closed_at"] = ""
+        f["closed"] = closing
         return self._json(200, {"ok": True, "closed": f["closed"]})
 
     def do_GET(self):  # noqa: N802
@@ -112,8 +144,12 @@ class _Cloud(http.server.BaseHTTPRequestHandler):
                 return self._json(403, {"error": "관리 키가 맞지 않습니다."})
             since = int((q.get("since") or ["0"])[0])
             ents = [e for e in f["entries"] if e["seq"] > since]
+            if self.delay:
+                time.sleep(self.delay)
             return self._json(200, {"entries": ents, "total": len(f["entries"]),
-                                    "last_seq": len(f["entries"]), "closed": f["closed"], "definition": f["definition"]})
+                                    "last_seq": len(f["entries"]), "closed": f["closed"],
+                                    "closed_at": (f.get("closed_at") or None) if self.expose_closed_at else None,
+                                    "definition": f["definition"]})
         m = re.match(r"^/api/forms/([a-z0-9]+)/photos/([^/]+)/(.+)$", u.path)
         if m:
             f = self._form(m.group(1))
@@ -210,9 +246,9 @@ def _make_template_pdf(path: Path) -> None:
     doc.close()
 
 
-def _jpeg() -> bytes:
+def _jpeg(color=(40, 130, 210)) -> bytes:
     from PIL import Image
-    im = Image.new("RGB", (320, 240), (40, 130, 210))
+    im = Image.new("RGB", (320, 240), color)
     buf = io.BytesIO()
     im.save(buf, "JPEG", quality=75)
     return buf.getvalue()
@@ -222,6 +258,8 @@ def _jpeg() -> bytes:
 def cloud(tmp_path, monkeypatch):
     _Cloud.forms = {}
     _Cloud.publish_key = ""
+    _Cloud.delay = 0.0
+    _Cloud.expose_closed_at = True
     httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Cloud)
     _Cloud.port = httpd.server_address[1]
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
@@ -358,8 +396,8 @@ def test_publish_sync_export_roundtrip(cloud):
     wb = load_workbook(io.BytesIO(r.content))
     ws = wb.worksheets[0]
     headers = [ws.cell(row=1, column=i).value for i in range(1, ws.max_column + 1)]
-    assert headers == ["기록", "기록일시", "위도", "경도", "위치오차m", "P1_제목", "조사지역", "개체수", "야간조사",
-                       "현장사진", "시각", "행동", "비고"]
+    assert headers == ["기록", "기록일시", "위도", "경도", "위치오차m", "P1_제목", "조사지역", "개체수",
+                       "야간조사", "현장사진", "시각", "행동", "비고", "보낸 사람"]      # 보낸 사람은 맨 끝(예전 열 자리 유지)
     rows = [[ws.cell(row=r_, column=i).value for i in range(1, ws.max_column + 1)] for r_ in range(2, ws.max_row + 1)]
     assert len(rows) == 3                                        # 기록 1 = 표 2줄, 기록 2 = 1줄
     col = {h: i for i, h in enumerate(headers)}
@@ -394,12 +432,13 @@ def test_publish_sync_export_roundtrip(cloud):
     assert dark(pdf[0], 302, 132, 320, 150) > 20                 # 기록 1(체크): √ 가 그려짐
     assert dark(pdf[0], 152, 102, 398, 120) > 50                 # 값 '남동유수지'는 보인다
 
-    # 6. 입력 닫기 → 현장에서 더 못 보냄 → 다시 열기
+    # 6. 입력 닫기 → 닫은 뒤에 쓴 새 기록은 못 보냄 → 다시 열기
     r = c.post(f"/api/forms/{fid}/close")
     assert r.status_code == 200 and r.json()["form"]["closed"] is True
-    assert _phone_submit(origin, fid, wk, dict(e2, id="entry0000000003"))[0] == 409
+    after = dict(e2, id="entry0000000003", created=_iso(_now() + timedelta(hours=1)))
+    assert _phone_submit(origin, fid, wk, after)[0] == 409
     assert c.post(f"/api/forms/{fid}/open").json()["form"]["closed"] is False
-    assert _phone_submit(origin, fid, wk, dict(e2, id="entry0000000003"))[0] == 201
+    assert _phone_submit(origin, fid, wk, after)[0] == 201
 
     # 7. 삭제 → 웹·이 PC 모두 비움
     r = c.post(f"/api/forms/{fid}/delete")
@@ -429,3 +468,383 @@ def test_cloud_errors_are_readable(cloud, monkeypatch):
     monkeypatch.setenv("AUTODATA_FORMS_ORIGIN", "http://127.0.0.1:1")    # 아무도 없는 포트
     r = c.post("/api/forms/publish", json={"template": "시험양식"})
     assert r.status_code == 502 and "연결할 수 없습니다" in r.json()["error"]
+
+
+# ---------------------------------------------------------------- 고쳐 보내기 · 삭제 요청 · 보낸 사람 · 닫은 뒤 도착 · 동시 쓰기
+
+def _publish(c, gps=False):
+    r = c.post("/api/forms/publish", json={"template": "시험양식", "title": "고침 시험", "gps": gps})
+    assert r.status_code == 200, r.text
+    form = r.json()["form"]
+    return form["id"], form["write_key"]
+
+
+def _entry(i, **kw):
+    """휴대전화가 보내는 기록 하나(i 가 클수록 나중에 쓴 것)."""
+    e = {"id": f"entry{i:010d}", "client_id": "phoneA", "created": _iso(_now() - timedelta(minutes=60 - i)),
+         "values": {"조사지역": f"지역{i}", "개체수": i, "야간조사": False, "관찰표": []}, "photos": {}, "meta": {}}
+    e.update(kw)
+    return e
+
+
+def _fix(i, old, **kw):
+    """old(기록 id) 를 고쳐 보내는 기록."""
+    meta = {"replaces": old, **kw.pop("meta", {})}
+    return _entry(i, meta=meta, **kw)
+
+
+def _data_url(raw: bytes) -> str:
+    return "data:image/jpeg;base64," + base64.b64encode(raw).decode()
+
+
+def _excel(c, fid):
+    from openpyxl import load_workbook
+    r = c.get(f"/api/forms/{fid}/excel")
+    assert r.status_code == 200, r.text
+    ws = load_workbook(io.BytesIO(r.content)).worksheets[0]
+    headers = [ws.cell(row=1, column=i).value for i in range(1, ws.max_column + 1)]
+    rows = [dict(zip(headers, [ws.cell(row=r_, column=i).value for i in range(1, ws.max_column + 1)]))
+            for r_ in range(2, ws.max_row + 1)]
+    return headers, rows, ws
+
+
+def _rec(i, **kw):
+    """current_records 단위 시험용 — 받아 둔 기록 한 건."""
+    return {"seq": i, "id": f"entry{i:010d}", "values": {}, "photos": {}, "meta": kw.pop("meta", {}), **kw}
+
+
+def test_current_records_guards_phone_values_devices_and_double_corrections():
+    # 휴대전화가 보낸 meta 형식이 틀려도 멈추지 않는다 — 쓰는 키만 형식을 맞춘다
+    bad = [_rec(1, meta={"drop_photos": 1, "gps": "37,127", "sender": 5, "deleted": "yes"}),
+           _rec(2, meta={"gps": {"lat": "x", "lon": 127}}), _rec(3, meta=["x"]),
+           _rec(4, meta={"gps": {"lat": "37.5", "lon": 127.1, "acc": "nan"}, "drop_photos": {"a": 1}})]
+    cur, s = forms.current_records(bad)
+    assert s["count"] == 4 and [r["meta"].get("gps") for r in cur] == [None, None, None, {"lat": 37.5, "lon": 127.1}]
+    assert "sender" not in cur[0]["meta"] and "deleted" not in cur[0]["meta"]
+    # 다른 기기 — 기기 표시가 다르거나 비어 있으면 남의 기록을 고치거나 지울 수 없다
+    a = _rec(5); a["client_id"] = "phoneA"
+    other = _rec(6, meta={"replaces": a["id"], "deleted": True}); other["client_id"] = "phoneB"
+    blank = _rec(7, meta={"replaces": a["id"], "deleted": True}); blank["client_id"] = ""
+    mine = _rec(8, meta={"replaces": a["id"]}); mine["client_id"] = "phoneA"
+    assert [r["id"] for r in forms.current_records([a, other, blank])[0]] == [a["id"]]
+    assert [r["id"] for r in forms.current_records([a, other, blank, mine])[0]] == [mine["id"]]
+    # 같은 기록을 두 번 고치면 나중에 받은 것만 남는다
+    x = _rec(9)
+    f1, f2 = _rec(10, meta={"replaces": x["id"]}), _rec(11, meta={"replaces": x["id"]})
+    cur2, s2 = forms.current_records([x, f1, f2])
+    assert [r["id"] for r in cur2] == [f2["id"]] and s2["count"] == 1
+
+
+def test_excel_keeps_equals_text_as_text(tmp_path):
+    from openpyxl import load_workbook
+    from core.template.writer import write_bundle_excel, write_template_excel
+    out = tmp_path / "a.xlsx"
+    write_template_excel([{"_파일명": "a", "메모": "=1+1"}], ["메모"], str(out))
+    assert [(c.value, c.data_type) for c in load_workbook(out).active[2]][1] == ("=1+1", "s")
+    out2 = tmp_path / "b.xlsx"
+    write_bundle_excel([{"label": "시트", "fields": ["메모"], "rows": [{"_파일명": "b", "메모": "=SUM(A1)"}]}], str(out2))
+    assert load_workbook(out2).worksheets[0].cell(row=2, column=2).data_type == "s"
+
+
+def test_current_records_rules():
+    a, b, c_, d = (_rec(i) for i in (1, 2, 3, 4))
+    b["meta"] = {"replaces": a["id"]}
+    c_["meta"] = {"replaces": b["id"]}
+    cur, s = forms.current_records([a, b, c_, d])
+    assert [r["id"] for r in cur] == [c_["id"], d["id"]]                     # A→B→C 는 C 만
+    assert [r["corrected"] for r in cur] == [True, False]
+    assert s == {"received": 4, "count": 2, "deleted": 0, "corrected": 1, "late": 0}
+    # 받은 순서와 상관없다 — 고친 기록이 원본보다 먼저 와도(오프라인 재전송) 같은 결과
+    cur2, _ = forms.current_records([d, c_, b, a])
+    assert sorted(r["id"] for r in cur2) == sorted(r["id"] for r in cur)
+    # 삭제 요청 — 대상과 요청 자신이 빠지고, 요청이 대상보다 먼저 와도 같다
+    dele = _rec(5, meta={"replaces": d["id"], "deleted": True})
+    for order in ([a, b, c_, d, dele], [dele, d, c_, b, a]):
+        cur3, s3 = forms.current_records(order)
+        assert [r["id"] for r in cur3] == [c_["id"]] and s3["deleted"] == 1 and s3["received"] == 5
+    # 이미 다른 기록으로 고쳐진 기록에 대한 삭제 요청은 새 값을 지우지 않는다
+    old_del = _rec(6, meta={"replaces": a["id"], "deleted": True})
+    assert [r["id"] for r in forms.current_records([a, b, c_, d, old_del])[0]] == [c_["id"], d["id"]]
+    # 없는 기록을 고쳤다고 해도 기록은 남고 '고침' 표시, 자기 자신·순환·형식이 틀린 id 는 무시
+    lone = _rec(7, meta={"replaces": "entry9999999999"})
+    selfref = _rec(8, meta={"replaces": "entry0000000008"})
+    loop1, loop2 = _rec(9, meta={"replaces": "entry0000000010"}), _rec(10, meta={"replaces": "entry0000000009"})
+    odd = _rec(11, meta={"replaces": 123})
+    cur4, _ = forms.current_records([lone, selfref, loop1, loop2, odd])
+    assert [r["id"] for r in cur4] == [r["id"] for r in (lone, selfref, loop1, loop2, odd)]
+    assert [r["corrected"] for r in cur4] == [True, False, False, False, False]
+    # 예전 entries.json(meta 키 자체가 없음)도 그대로
+    old = [{"seq": 1, "id": "entry0000000001", "values": {"a": 1}}, {"seq": 2, "id": "entry0000000002"}]
+    cur5, s5 = forms.current_records(old)
+    assert [r["id"] for r in cur5] == ["entry0000000001", "entry0000000002"] and s5["count"] == 2
+    assert [r for r in cur5 if r["corrected"]] == []
+
+
+def test_correction_chain_in_sync_excel_and_counts(cloud):
+    c = TestClient(app_main.app)
+    origin, reg = cloud["origin"], cloud["registry"]
+    fid, wk = _publish(c)
+    a = _entry(1)
+    b = _fix(2, a["id"], values={**a["values"], "조사지역": "고침1"}, meta={"sender": "홍길동"})
+    c3 = _fix(3, b["id"], values={**a["values"], "조사지역": "고침2", "개체수": 33}, meta={"sender": "홍길동"})
+    d = _entry(4)
+    for e in (a, b, c3, d):
+        assert _phone_submit(origin, fid, wk, e)[0] == 201
+    r = c.post(f"/api/forms/{fid}/sync").json()
+    assert (r["new"], r["corrections"], r["deletions"], r["total"], r["received"]) == (4, 2, 0, 2, 4)
+    assert r["form"]["count"] == 2 and r["form"]["received"] == 4 and r["form"]["corrected"] == 1
+
+    d_ = c.get(f"/api/forms/{fid}/entries").json()                     # 실시간 표 = 현재 기록만
+    assert [e["id"] for e in d_["entries"]] == [c3["id"], d["id"]]
+    assert [e["corrected"] for e in d_["entries"]] == [True, False]
+    assert d_["entries"][0]["values"]["조사지역"] == "고침2"
+    assert d_["summary"] == {"received": 4, "count": 2, "deleted": 0, "corrected": 1, "late": 0}
+    assert c.get("/api/forms").json()["forms"][0]["count"] == 2
+    assert [e["id"] for e in reg.load_entries(fid)] == [a["id"], b["id"], c3["id"], d["id"]]   # 이력은 전부 남음
+
+    headers, rows, _ = _excel(c, fid)                                  # 엑셀 = 현재 기록만
+    assert [x["기록"] for x in rows] == ["기록 3", "기록 4"]
+    assert rows[0]["조사지역"] == "고침2" and rows[0]["개체수"] == 33 and rows[0]["보낸 사람"] == "홍길동"
+    import fitz                                                        # 현장조사표 PDF 도 두 벌
+    pdf = fitz.open(stream=c.get(f"/api/forms/{fid}/pdf").content, filetype="pdf")
+    assert pdf.page_count == 2 and "고침2" in pdf[0].get_text() and "지역4" in pdf[1].get_text()
+    assert "지역1" not in "".join(p.get_text() for p in pdf)
+
+    again = c.post(f"/api/forms/{fid}/sync").json()                    # 다시 가져와도 그대로
+    assert again["new"] == 0 and again["total"] == 2
+
+
+def test_deletion_request_hides_target_and_itself(cloud):
+    c = TestClient(app_main.app)
+    origin, reg = cloud["origin"], cloud["registry"]
+    fid, wk = _publish(c)
+    a, b, c3 = _entry(1), _entry(2), _entry(3)
+    gone = _entry(4, values={}, meta={"replaces": a["id"], "deleted": True, "sender": "홍길동"})
+    for e in (a, b, c3, gone):
+        assert _phone_submit(origin, fid, wk, e)[0] == 201
+    r = c.post(f"/api/forms/{fid}/sync").json()
+    assert (r["new"], r["deletions"], r["corrections"], r["total"], r["received"]) == (3, 1, 0, 2, 4)
+    assert r["form"]["count"] == 2 and r["form"]["deleted"] == 1
+    d = c.get(f"/api/forms/{fid}/entries").json()
+    assert [e["id"] for e in d["entries"]] == [b["id"], c3["id"]] and d["summary"]["deleted"] == 1
+    assert len(reg.load_entries(fid)) == 4                                # 삭제 요청도, 대상도 이력에 남음
+    _, rows, _ = _excel(c, fid)
+    assert [x["기록"] for x in rows] == ["기록 2", "기록 3"]
+    import fitz
+    assert fitz.open(stream=c.get(f"/api/forms/{fid}/pdf").content, filetype="pdf").page_count == 2
+    miss = c.get(f"/api/forms/{fid}/pdf", params={"entry": a["id"]})     # 지워진 기록 하나만 달라고 하면 이유를 알려 줌
+    assert miss.status_code == 502 and "현재 기록이 아닙니다" in miss.json()["error"]
+    assert fitz.open(stream=c.get(f"/api/forms/{fid}/pdf", params={"entry": b["id"]}).content,
+                     filetype="pdf").page_count == 1
+    # 나중에 남은 기록도 삭제 요청 → 아무것도 안 남음
+    for i, t in ((5, b), (6, c3)):
+        assert _phone_submit(origin, fid, wk, _entry(i, values={}, meta={"replaces": t["id"], "deleted": True}))[0] == 201
+    assert c.post(f"/api/forms/{fid}/sync").json()["total"] == 0
+    assert c.get(f"/api/forms/{fid}/entries").json()["entries"] == []
+    assert _excel(c, fid)[1] == []
+    assert "아직 받은 기록이 없습니다" in c.get(f"/api/forms/{fid}/pdf").json()["error"]
+
+
+def test_photo_falls_back_along_replace_chain(cloud):
+    c = TestClient(app_main.app)
+    origin, reg = cloud["origin"], cloud["registry"]
+    fid, wk = _publish(c)
+    jpg1, jpg2 = _jpeg((200, 40, 40)), _jpeg((40, 200, 40))
+    a = _entry(1, photos={"현장사진": _data_url(jpg1)})
+    b = _fix(2, a["id"])                                               # 사진을 다시 안 보냄 → A 의 사진
+    c3 = _fix(3, b["id"], photos={"현장사진": _data_url(jpg2)})        # 새 사진
+    d = _fix(4, c3["id"])                                              # 안 보냄 → 가장 가까운 앞선 사진 = C 의 것
+    e = _fix(5, d["id"], photos={})
+    for x in (a, b, c3, d, e):
+        assert _phone_submit(origin, fid, wk, x)[0] == 201
+    assert c.post(f"/api/forms/{fid}/sync").json()["total"] == 1
+    ent = c.get(f"/api/forms/{fid}/entries").json()["entries"]
+    assert len(ent) == 1 and ent[0]["id"] == e["id"]
+    url = ent[0]["photos"]["현장사진"]
+    assert url == f"/api/forms/{fid}/photo/{c3['id']}/현장사진"
+    assert c.get(url).content == jpg2
+    _, rows, ws = _excel(c, fid)
+    assert len(ws._images) == 1 and rows[0]["현장사진"] is None
+    import fitz
+    pdf = fitz.open(stream=c.get(f"/api/forms/{fid}/pdf").content, filetype="pdf")
+    assert pdf.page_count == 1 and len(pdf[0].get_images()) >= 1
+    # 고친 기록이 사진을 새로 보내지 않고 원본에만 있을 때는 원본까지 거슬러 올라간다
+    cur, _ = forms.current_records(reg.load_entries(fid)[:2])
+    assert len(cur) == 1 and cur[0]["id"] == b["id"] and cur[0]["photo_src"] == {"현장사진": a["id"]}
+    assert cur[0]["photos"]["현장사진"] == reg.load_entries(fid)[0]["photos"]["현장사진"]
+
+
+def test_sender_in_excel_live_table_and_pdf_footer(cloud):
+    c = TestClient(app_main.app)
+    origin = cloud["origin"]
+    fid, wk = _publish(c, gps=True)
+    long_name = "가" * 60
+    a = _entry(1, meta={"sender": "홍길동", "gps": {"lat": 37.4, "lon": 126.7, "acc": 8}})
+    b = _entry(2)                                                      # 보낸 사람 없음(예전 휴대전화)
+    c3 = _entry(3, meta={"sender": long_name})
+    for e in (a, b, c3):
+        assert _phone_submit(origin, fid, wk, e)[0] == 201
+    c.post(f"/api/forms/{fid}/sync")
+    headers, rows, _ = _excel(c, fid)
+    assert headers[:4] == ["기록", "기록일시", "위도", "경도"] and headers[-1] == "보낸 사람"
+    assert [x["보낸 사람"] for x in rows] == ["홍길동", None, "가" * 40]
+    ent = c.get(f"/api/forms/{fid}/entries").json()["entries"]
+    assert [e["meta"].get("sender") for e in ent] == ["홍길동", None, "가" * 40]       # 실시간 표도 40자로 자름(화면은 최근순으로 뒤집어 보인다)
+    import fitz
+    pdf = fitz.open(stream=c.get(f"/api/forms/{fid}/pdf").content, filetype="pdf")
+    t0, t1 = pdf[0].get_text(), pdf[1].get_text()
+    assert "보낸 사람 홍길동" in t0 and "37.4" in t0                  # 보낸 사람 뒤에 위치
+    assert "보낸 사람" not in t1
+
+
+def test_closed_form_takes_records_written_before_closing(cloud):
+    c = TestClient(app_main.app)
+    origin, reg = cloud["origin"], cloud["registry"]
+    fid, wk = _publish(c)
+    assert _phone_submit(origin, fid, wk, _entry(1))[0] == 201
+    assert c.post(f"/api/forms/{fid}/sync").json()["late"] == 0
+    time.sleep(0.01)                                                   # 받은 시각·닫은 시각이 같은 밀리초가 되지 않게
+    closed = c.post(f"/api/forms/{fid}/close").json()["form"]
+    assert closed["closed"] is True and closed["closed_at"]
+    at = _Cloud.forms[fid]["closed_at"]
+    old = _entry(2, created=_iso(_now() - timedelta(hours=2)))         # 닫기 전에 써 두고 신호가 없어 못 보낸 기록
+    new = _entry(3, created=_iso(_now() + timedelta(hours=2)))         # 닫은 뒤에 쓴 기록
+    assert _phone_submit(origin, fid, wk, old)[0] == 201
+    assert _phone_submit(origin, fid, wk, new)[0] == 409
+    _Cloud.forms[fid]["closed_at"] = _iso(_now() - timedelta(days=8))  # 닫은 지 7일이 지나면 그런 기록도 거절
+    assert _phone_submit(origin, fid, wk, _entry(4, created=_iso(_now() - timedelta(days=9))))[0] == 409
+    _Cloud.forms[fid]["closed_at"] = at
+
+    r = c.post(f"/api/forms/{fid}/sync").json()
+    assert r["new"] == 1 and r["late"] == 1 and r["closed"] is True
+    d = c.get(f"/api/forms/{fid}/entries").json()
+    assert [e.get("late") for e in d["entries"]] == [None, True]       # 처음 기록, 닫은 뒤에 늦게 도착한 기록
+    assert d["summary"]["late"] == 1 and d["form"]["late"] == 1 and d["form"]["closed_at"] == at   # 웹이 준 닫은 시각
+    assert c.get("/api/forms").json()["forms"][0]["late"] == 1
+
+    # 다시 열기 전에 닫혀 있는 동안 늦게 온 기록을 먼저 받아 '닫은 뒤 도착' 표시를 남긴다
+    assert c.post(f"/api/forms/{fid}/close").json()["form"]["closed_at"] == at       # 또 닫아도 닫은 시각은 그대로
+    assert _phone_submit(origin, fid, wk, _entry(5, created=_iso(_now() - timedelta(hours=1))))[0] == 201
+    reopened = c.post(f"/api/forms/{fid}/open").json()["form"]
+    assert reopened["closed"] is False and reopened["closed_at"] == ""
+    ents = {e["id"]: e for e in reg.load_entries(fid)}
+    assert ents["entry0000000005"].get("late") is True
+    assert _phone_submit(origin, fid, wk, _entry(6))[0] == 201          # 열린 뒤에 온 기록은 늦게 온 것이 아님
+    assert c.post(f"/api/forms/{fid}/sync").json()["late"] == 0
+
+
+def test_late_records_detected_with_local_clock_when_web_hides_closed_at(cloud):
+    _Cloud.expose_closed_at = False                                    # 닫은 시각을 안 알려 주는 예전 웹
+    c = TestClient(app_main.app)
+    origin = cloud["origin"]
+    fid, wk = _publish(c)
+    assert _phone_submit(origin, fid, wk, _entry(1))[0] == 201
+    time.sleep(0.01)                                                   # 받은 시각·닫은 시각이 같은 밀리초가 되지 않게
+    assert c.post(f"/api/forms/{fid}/close").json()["form"]["closed_at"]        # 이 PC 시계로 기록
+    time.sleep(0.01)
+    assert _phone_submit(origin, fid, wk, _entry(2, created=_iso(_now() - timedelta(hours=3))))[0] == 201
+    r = c.post(f"/api/forms/{fid}/sync").json()
+    assert r["new"] == 2 and r["late"] == 1
+
+
+def test_overlapping_syncs_do_not_fail_or_duplicate(cloud):
+    c = TestClient(app_main.app)
+    origin, reg = cloud["origin"], cloud["registry"]
+    fid, wk = _publish(c)
+    jpg = _jpeg()
+    for i in range(1, 7):
+        assert _phone_submit(origin, fid, wk, _entry(i, photos={"현장사진": _data_url(jpg)}))[0] == 201
+    _Cloud.delay = 0.15                      # 가져오기가 서로 겹치도록 서버를 느리게
+    gate = threading.Barrier(4)
+    results, errors = [], []
+
+    def run():
+        try:
+            gate.wait(timeout=10)
+            results.append(forms.sync(reg, forms.CloudClient(origin), fid))
+        except Exception as ex:  # noqa: BLE001
+            errors.append(repr(ex))
+    ts = [threading.Thread(target=run) for _ in range(4)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join(timeout=60)
+    assert not errors, errors
+    assert sorted(r["new"] for r in results) == [0, 0, 0, 6]           # 한 번만 받고 나머지는 이미 받은 것
+    ents = reg.load_entries(fid)
+    assert len(ents) == 6 and len({e["id"] for e in ents}) == 6
+    assert all(e["photos"]["현장사진"] for e in ents)
+    assert len(list((reg.root / fid / "photos").iterdir())) == 6
+    assert reg.get(fid)["count"] == 6 and reg.get(fid)["last_seq"] == 6
+    assert not list(reg.root.rglob("*.tmp")) and not list(reg.path.parent.glob("*.tmp"))
+    # 가져오는 중에 삭제가 와도 차례로 처리돼 지운 폴더가 되살아나지 않는다
+    assert _phone_submit(origin, fid, wk, _entry(7, photos={"현장사진": _data_url(jpg)}))[0] == 201
+    _Cloud.delay = 0.3
+    t = threading.Thread(target=lambda: results.append(forms.sync(reg, forms.CloudClient(origin), fid)))
+    t.start()
+    time.sleep(0.1)
+    forms.delete(reg, forms.CloudClient(origin), fid)
+    t.join(timeout=30)
+    assert not (reg.root / fid).exists() and reg.get(fid) is None
+
+
+def test_registry_writes_survive_contention_and_locked_files(tmp_path, monkeypatch):
+    reg = forms.FormRegistry(tmp_path / "forms.json", tmp_path / "forms")
+    reg.add({"id": "abcdef12", "title": "x"})
+    errors = []
+
+    def hammer(n):
+        try:
+            for i in range(25):
+                reg.update("abcdef12", count=n * 100 + i)
+                reg.save_entries("abcdef12", [{"id": f"entry{n:03d}{i:05d}"}])
+                assert reg.get("abcdef12") and isinstance(reg.load_entries("abcdef12"), list)
+        except Exception as ex:  # noqa: BLE001
+            errors.append(repr(ex))
+    ts = [threading.Thread(target=hammer, args=(n,)) for n in range(8)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join(timeout=60)
+    assert not errors, errors
+    assert json.loads((tmp_path / "forms.json").read_text(encoding="utf-8"))["forms"][0]["id"] == "abcdef12"
+    assert not list(tmp_path.rglob("*.tmp"))
+
+    # 자물쇠 없이 같은 파일에 동시에 써도(임시 파일 이름이 서로 다르므로) 실패하지 않는다
+    target = tmp_path / "same.json"
+    errors.clear()
+
+    def raw(n):
+        try:
+            for i in range(25):
+                forms._atomic_write(target, json.dumps({"n": n, "i": i}))
+        except Exception as ex:  # noqa: BLE001
+            errors.append(repr(ex))
+    ts = [threading.Thread(target=raw, args=(n,)) for n in range(8)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join(timeout=60)
+    assert not errors, errors
+    assert "n" in json.loads(target.read_text(encoding="utf-8")) and not list(tmp_path.glob("*.tmp"))
+
+    # 백신·색인이 파일을 잠깐 잡아 PermissionError 가 나도 몇 번 다시 해서 쓴다 — 계속 막히면 알아볼 수 있는 오류
+    real, calls = os.replace, {"n": 0}
+
+    def flaky(src, dst):
+        calls["n"] += 1
+        if calls["n"] <= 3:
+            raise PermissionError(13, "다른 프로세스가 사용 중")
+        return real(src, dst)
+    monkeypatch.setattr(forms, "_RETRY_SLEEPS", (0.01,) * 8)
+    monkeypatch.setattr(os, "replace", flaky)
+    forms._atomic_write(target, "복구")
+    assert target.read_text(encoding="utf-8") == "복구" and calls["n"] == 4 and not list(tmp_path.glob("*.tmp"))
+
+    def locked(src, dst):
+        raise PermissionError(13, "다른 프로세스가 사용 중")
+    monkeypatch.setattr(os, "replace", locked)
+    with pytest.raises(forms.FormsError, match="저장하지 못했습니다"):
+        forms._atomic_write(target, "실패")
+    monkeypatch.setattr(os, "replace", real)
+    assert target.read_text(encoding="utf-8") == "복구" and not list(tmp_path.glob("*.tmp"))   # 원래 내용 그대로

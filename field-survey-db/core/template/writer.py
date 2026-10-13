@@ -34,6 +34,14 @@ def _row_values(row: dict, fields: list[str], num_fields=None) -> list:
     return [row.get("_파일명", "")] + [excel_cell_value(row.get(f, ""), f in nums) for f in fields]
 
 
+def _append_row(ws, values: list) -> None:
+    """값 한 줄 넣기 — '='로 시작하는 글자(현장에서 적은 값)가 엑셀 수식으로 바뀌지 않게 글자 칸으로 둔다."""
+    ws.append(values)
+    for c in ws[ws.max_row]:
+        if c.data_type == "f":
+            c.data_type = "s"
+
+
 def _place_images(ws, row_idx: int, row: dict, fields: list[str],
                   col_offset: int = 2) -> None:
     """'이미지' 모드 값(__IMG__:경로)은 글자 대신 그림을 셀에 넣는다."""
@@ -103,7 +111,7 @@ def write_bundle_excel(groups: list[dict], out_path: str, num_fields=None,
         ws.freeze_panes = "A2"
         nums = g.get("num_fields") or num_fields
         for row in g["rows"]:
-            ws.append(_row_values(row, list(g["fields"]), nums))
+            _append_row(ws, _row_values(row, list(g["fields"]), nums))
             _place_images(ws, ws.max_row, row, list(g["fields"]))
             _mark_outliers(ws, ws.max_row, row, list(g["fields"]))
         for i, h in enumerate(headers, start=1):
@@ -145,7 +153,7 @@ def write_template_excel(rows: list[dict], fields: list[str], out_path: str,
     ws.freeze_panes = "A2"
 
     for row in rows:
-        ws.append(_row_values(row, fields, num_fields))
+        _append_row(ws, _row_values(row, fields, num_fields))
         _place_images(ws, ws.max_row, row, fields)
         _mark_outliers(ws, ws.max_row, row, fields)
 
@@ -163,7 +171,7 @@ def write_template_excel(rows: list[dict], fields: list[str], out_path: str,
             s.append(headers)
             _style_header(s, len(headers))
             for row in grows:
-                s.append(_row_values(row, fields, num_fields))
+                _append_row(s, _row_values(row, fields, num_fields))
                 _place_images(s, s.max_row, row, fields)
                 _mark_outliers(s, s.max_row, row, fields)
             for i, h in enumerate(headers, start=1):
@@ -182,12 +190,12 @@ def write_template_excel(rows: list[dict], fields: list[str], out_path: str,
                 c.fill = _HEADER_FILL
                 c.font = _HEADER_FONT
                 c.alignment = _CENTER
-            s.append(["파일명", row.get("_파일명", "")])
+            _append_row(s, ["파일명", row.get("_파일명", "")])
             flags = row.get("_이상치") or {}
             from core.numeric import excel_cell_value
             nums = set(num_fields or ())
             for f in fields:
-                s.append([f, excel_cell_value(row.get(f, ""), f in nums)])
+                _append_row(s, [f, excel_cell_value(row.get(f, ""), f in nums)])
                 if flags.get(f):
                     c = s.cell(row=s.max_row, column=2)
                     c.fill = _OUT_FILL

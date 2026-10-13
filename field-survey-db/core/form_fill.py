@@ -4,7 +4,7 @@
   · 글·숫자: 칸에 맞춰 글자 크기를 9→5pt 로 줄여 가며 넣고, 한 줄이면 세로 가운데. 그래도 넘치면 들어간 만큼만
   · 체크: 칸 가운데 √   · 사진: 칸 비율에 맞춰 축소 삽입
   · 표(여러 행): 양식의 칸 선을 찾아 머리글 아래 줄부터 채우고, 줄이 모자라면 남는 기록은 표 아래에 작은 글씨로 덧붙인다
-  · 각 기록의 첫 쪽 아래에 '오토다타 디지털 입력 · 기록 번호 · 기록 시각 · 위치' 를 작게 남긴다
+  · 각 기록의 첫 쪽 아래에 '오토다타 디지털 입력 · 기록 번호 · 기록 시각 · 보낸 사람 · 위치' 를 작게 남긴다
   · 템플릿의 양식 PDF 가 값이 인쇄된 '작성 예시'면 칸 안의 예시 값·√·사진을 흰색으로 덮고 쓴다(빈 양식이면 그대로)
 글꼴은 PyMuPDF 에 든 CJK(Droid Sans Fallback) — 한글·√ 모두 있어 따로 설치할 것이 없다. 저장할 때 쓴 글자만 남겨(subset) 파일을 작게 한다.
   · 체크 박스 안에 인쇄된 작은 네모(□)가 있으면 그 위에 √ 를 찍는다(라벨과 네모가 한 박스일 때)
@@ -266,8 +266,13 @@ def fill_pdf(template_pdf: str, boxes: list[dict], entries: list[dict], out_path
                     warnings.append(f"기록 {e.get('seq')} '{key}': 값이 길어 칸에 일부만 들어갔습니다.")
         if footer:
             g = ((e.get("meta") or {}).get("gps") or {}) if gps else {}
+            if not isinstance(g, dict):
+                g = {}                                   # 형식이 틀린 위치는 꼬리말에서 뺀다
             loc = f" · 위치 {g.get('lat')}, {g.get('lon')}" if g.get("lat") is not None else ""
-            _footer(out[start], font, f"오토다타 디지털 입력 · 기록 {e.get('seq')} · {local_time(e.get('created', ''))}{loc}")
+            who = str((e.get("meta") or {}).get("sender") or "").strip()[:40]      # 휴대전화에 적어 둔 보낸 사람
+            who = f" · 보낸 사람 {who}" if who else ""
+            _footer(out[start], font,
+                    f"오토다타 디지털 입력 · 기록 {e.get('seq')} · {local_time(e.get('created', ''))}{who}{loc}")
     try:
         out.subset_fonts()                     # CJK 글꼴 전체(3MB)가 아니라 쓴 글자만 넣는다(fontTools)
     except Exception:  # noqa: BLE001

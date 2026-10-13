@@ -81,7 +81,9 @@ async function analyze(file) {
     const fd = new FormData(); fd.append("file", file);
     AUTO = await api("/api/forms/auto/analyze", { method: "POST", body: fd });
     if (!$("titleInput").value.trim() && AUTO.title) $("titleInput").value = AUTO.title;
-    if ($("autoSkipReview").checked) { hideOverlay(); await autoPublish(); return; }
+    // 작성된·스캔 조사표는 칸 이름이 틀리기 쉬워 '검토 없이'를 골랐어도 검토 화면을 먼저 보여 준다
+    if ($("autoSkipReview").checked && !AUTO.filled_sample && !AUTO.scanned) { hideOverlay(); await autoPublish(); return; }
+    if ($("autoSkipReview").checked) $("autoMsg").textContent = "칸 이름을 확인해야 하는 조사표라 검토 화면을 먼저 보여 드립니다.";
     renderReview();
     $("autoReview").hidden = false; drop.hidden = true;
     $("autoReview").scrollIntoView({ behavior: "smooth", block: "start" });
@@ -98,6 +100,14 @@ function renderReview() {
   $("rvSummary").textContent = ` · 입력 항목 ${live.length}개 · 고르기 목록 ${nChoice}개 · 필수 ${nReq}개`
     + (AUTO.dropped && AUTO.dropped.length ? ` · 라벨 칸 ${AUTO.dropped.length}개 제외` : "");
   $("rvName").textContent = `템플릿 이름: ${AUTO.name}`;
+  // 작성된 조사표·스캔 조사표 — 칸 이름이 예시 값·글자 인식 때문에 틀릴 수 있다는 안내
+  const warn = [];
+  if (AUTO.scanned) warn.push("⚠ 스캔 조사표 — 칸 이름을 꼭 확인하세요(글자 인식으로 읽어 틀린 글자가 있을 수 있습니다). "
+    + "휴대전화 그림에 적힌 값이 그대로 보입니다. 빈 양식 PDF 를 올리면 더 정확합니다.");
+  else if (AUTO.filled_sample) warn.push(`⚠ 작성된 조사표로 보입니다(입력 칸 ${AUTO.filled_sample.of}개 중 ${AUTO.filled_sample.cells}개에 값이 있음) — `
+    + "빈 양식(한글에서 ‘PDF로 저장’)을 올리면 칸 이름이 더 정확합니다. 그대로 쓰려면 이름을 확인하세요.");
+  $("rvWarn").innerHTML = warn.map(esc).join("<br>");
+  $("rvWarn").hidden = !warn.length;
   // 쪽 그림 + 박스
   $("rvPages").innerHTML = AUTO.pages.map((p) => `<div class="rv-page" data-p="${p.page_no}"><img src="/api/pdf/page/${AUTO.doc_id}/${p.page_no}" alt="${p.page_no + 1}쪽"></div>`).join("");
   AUTO.boxes.forEach((b, i) => {
@@ -293,7 +303,9 @@ $("printQrBtn").addEventListener("click", () => {
 $("closeBtn").addEventListener("click", async () => {
   const f = current(); if (!f) return;
   const closing = !f.closed;
-  if (closing && !confirm("입력을 닫으면 조사자가 더 이상 기록을 보낼 수 없습니다(나중에 다시 열 수 있음). 닫을까요?")) return;
+  if (closing && !confirm("입력을 닫으면 새 기록을 받지 않습니다(나중에 다시 열 수 있음).\n"
+    + "다만 닫기 전에 휴대전화에 써 두고 신호가 없어 못 보낸 기록은, 신호가 잡히면 7일 안에 들어옵니다.\n"
+    + "조사자에게 ‘보내지 못한 기록’이 없는지 확인하세요.\n\n닫을까요?")) return;
   showOverlay(closing ? "입력을 닫는 중…" : "입력을 여는 중…");
   try {
     const d = await api(`/api/forms/${f.id}/${closing ? "close" : "open"}`, { method: "POST" });
@@ -333,11 +345,16 @@ async function refreshEntries(sync) {
       const r = await api(`/api/forms/${id}/sync`, { method: "POST" });
       const f = FORMS.find((x) => x.id === id);
       if (f) Object.assign(f, r.form);
-      $("syncMsg").textContent = `${nowText()} 가져옴 · 새 기록 ${r.new}건 · 전체 ${r.total}건` + (r.closed ? " · 입력 닫힘" : "");
+      // 새 기록 = 새로 온 기록(고쳐 보낸 것 포함, 삭제 요청은 따로) · 전체 = 고치고 지운 것을 반영한 현재 기록 수
+      $("syncMsg").textContent = `${nowText()} 가져옴 · 새 기록 ${r.new}건`
+        + (r.corrections ? `(고쳐 보낸 ${r.corrections}건 포함)` : "")
+        + (r.deletions ? ` · 삭제 요청 ${r.deletions}건` : "")
+        + (r.late ? ` · 닫은 뒤에 도착 ${r.late}건` : "")
+        + ` · 전체 ${r.total}건` + (r.closed ? " · 입력 닫힘" : "");
       if (f && f.count !== undefined) renderList();
     }
     const d = await api(`/api/forms/${id}/entries`);
-    if (SELECTED === id) renderEntries(d.form, d.entries || []);
+    if (SELECTED === id) renderEntries(d.form, d.entries || [], d.summary || {});
   } catch (e) {
     $("syncMsg").textContent = "가져오기 실패: " + e.message;
   } finally { SYNCING = false; }
@@ -360,15 +377,35 @@ function cellValue(f, e) {
   return esc(v == null ? "" : v);
 }
 
-function renderEntries(form, entries) {
+// 표 위 안내 — 고침·삭제 반영, 닫은 뒤 도착, 닫혀 있는 동안의 안내
+function entryNote(form, sm) {
+  const lines = [];
+  if (sm.corrected) lines.push(`고쳐 보낸 기록 ${sm.corrected}건은 최신 값만 보입니다(‘고침’ 표시). 앞선 값은 이 PC 에 이력으로 남고 엑셀·PDF 에는 나가지 않습니다.`);
+  if (sm.deleted) lines.push(`조사자가 삭제를 요청한 기록 ${sm.deleted}건을 반영해 표와 내보내기에서 뺐습니다(받은 원본은 이 PC 에 이력으로 남음).`);
+  if (sm.late) lines.push(`<b class="warn">닫은 뒤에 도착한 기록 ${sm.late}건</b> — 닫기 전에 휴대전화에 써 두었다가 신호가 잡혀 들어온 기록입니다(‘늦게 도착’ 표시). 이미 내려받은 엑셀·PDF 가 있으면 다시 내려받으세요.`);
+  if (form.closed) {
+    const t = Date.parse(form.closed_at || "");
+    const until = isNaN(t) ? "" : new Date(t + 7 * 86400000);
+    lines.push(`입력이 닫혀 있습니다. 닫기 전에 휴대전화에 써 두고 못 보낸 기록은 ${until ? `${until.getMonth() + 1}월 ${until.getDate()}일까지` : "닫은 뒤 7일 동안"} 계속 도착할 수 있습니다.`);
+  }
+  $("entryNote").innerHTML = lines.map((l) => `<div>${l}</div>`).join("");
+  $("entryNote").hidden = !lines.length;
+}
+
+function renderEntries(form, entries, summary) {
   const def = form.definition || { fields: [] };
   const fields = (def.fields || []).filter((f) => f.type !== "title");
   $("countPill").textContent = `${entries.length}건`;
-  const head = ["#", "기록 시각"].concat(def.gps ? ["위치"] : []).concat(fields.map((f) => f.label || f.key));
+  entryNote(form, summary || {});
+  const head = ["#", "기록 시각", "보낸 사람"].concat(def.gps ? ["위치"] : []).concat(fields.map((f) => f.label || f.key));
   const rows = entries.slice().sort((a, b) => (b.seq || 0) - (a.seq || 0)).map((e) => {
     const g = ((e.meta || {}).gps) || null;
-    const cells = [`<td>${e.seq}</td>`, `<td>${esc(e.created_local || e.created)}</td>`];
-    if (def.gps) cells.push(`<td>${g && g.lat != null ? `<a href="https://map.kakao.com/link/map/${g.lat},${g.lon}" target="_blank" rel="noopener">${g.lat}, ${g.lon}</a>` : ""}</td>`);
+    const badges = (e.corrected ? ` <span class="badge fix" title="앞선 기록을 고쳐서 다시 보낸 기록입니다">고침</span>` : "")
+      + (e.late ? ` <span class="badge late" title="입력을 닫은 뒤에 도착한 기록입니다(닫기 전에 써 둔 기록)">늦게 도착</span>` : "");
+    const cells = [`<td>${e.seq}${badges}</td>`, `<td>${esc(e.created_local || e.created)}</td>`,
+      `<td>${esc(String((e.meta || {}).sender || ""))}</td>`];
+    const lat = Number(g && g.lat), lon = Number(g && g.lon), okLoc = g && Number.isFinite(lat) && Number.isFinite(lon);   // 휴대전화가 보낸 값 — 숫자일 때만
+    if (def.gps) cells.push(`<td>${okLoc ? `<a href="https://map.kakao.com/link/map/${esc(String(lat))},${esc(String(lon))}" target="_blank" rel="noopener">${esc(String(lat))}, ${esc(String(lon))}</a>` : ""}</td>`);
     fields.forEach((f) => cells.push(`<td title="${esc(String((e.values || {})[f.key] ?? ""))}">${cellValue(f, e)}</td>`));
     return `<tr>${cells.join("")}</tr>`;
   });

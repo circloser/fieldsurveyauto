@@ -29,6 +29,11 @@
     .entry-scroll table.preview th:first-child, .entry-scroll table.preview td:first-child { position: sticky; left: 0; background: #fff; z-index: 2; box-shadow: 1px 0 0 #dfe5da; }
     .entry-scroll table.preview th:first-child { z-index: 3; }
     .entry-scroll td { max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .entry-note { margin: 0 0 8px; padding: 8px 10px; border-radius: 8px; background: #f6f8f3; font-size: 12.5px; color: var(--text-sub); line-height: 1.55; }
+    .entry-note b.warn { color: #7a5b00; background: #fff4d6; padding: 0 5px; border-radius: 4px; }
+    .badge { display: inline-block; font-size: 10.5px; line-height: 1.5; padding: 0 6px; border-radius: 999px; vertical-align: 1px; white-space: nowrap; font-weight: 600; }
+    .badge.fix { background: #e3efff; color: #1f5fae; }
+    .badge.late { background: #fff4d6; color: #7a5b00; }
     .thumb { width: 56px; height: 42px; object-fit: cover; border-radius: 4px; vertical-align: middle; border: 1px solid #dfe5da; }
     .form-state { font-size: 11px; padding: 2px 8px; border-radius: 999px; background: #eef7e5; color: #2f6e18; white-space: nowrap; }
     .form-state.closed { background: #fff4d6; color: #7a5b00; }
@@ -123,6 +128,7 @@
             <div><b id="rvTitle"></b> <span class="muted" id="rvSummary"></span></div>
             <div class="rv-legend muted">이름·유형·필수·선택지를 고칠 수 있습니다. 체크를 끄면 입력 양식에서 뺍니다(PDF 칸은 그대로).</div>
           </div>
+          <div id="rvWarn" hidden style="margin:0 0 10px;padding:8px 12px;border-radius:8px;background:#fff4d6;color:#7a5b00;font-size:13px;line-height:1.55"></div>
           <div class="rv-body">
             <div class="rv-pages" id="rvPages"></div>
             <div class="rv-list"><table class="rv-table" id="rvTable"></table></div>
@@ -176,18 +182,19 @@
 
       <div class="step-card" id="entriesCard" hidden>
         <h2>3. 실시간 기록 <span class="pill" id="countPill">0건</span></h2>
-        <p class="desc">현장에서 보낸 기록이 몇 초 안에 이 표에 나타납니다(이 화면이 열려 있는 동안 5초마다 가져옵니다). 사진은 작은 그림을 누르면 크게 열립니다.</p>
+        <p class="desc">현장에서 보낸 기록이 몇 초 안에 이 표에 나타납니다(이 화면이 열려 있는 동안 5초마다 가져옵니다). 사진은 작은 그림을 누르면 크게 열립니다. 조사자가 <b>고쳐 보낸</b> 기록은 최신 값만(‘고침’ 표시), <b>삭제를 요청한</b> 기록은 표에서 빠집니다 — 받은 원본은 이 PC 에 이력으로 남습니다.</p>
         <div class="sync-row">
           <button class="mini-btn" id="syncBtn">🔄 지금 가져오기</button>
           <label class="chk-row"><input type="checkbox" id="autoChk" checked /> 자동 새로고침</label>
           <span class="muted" id="syncMsg" style="margin:0"></span>
         </div>
+        <div class="entry-note" id="entryNote" hidden></div>
         <div class="entry-scroll"><table class="preview" id="entryTable"></table></div>
       </div>
 
       <div class="step-card" id="exportCard" hidden>
         <h2>4. 내보내기</h2>
-        <p class="desc">받아 둔 기록을 <b>엑셀</b>(표 기록은 줄마다 한 행, 사진은 그림으로, 숫자는 수로) 또는 <b>현장조사표 PDF</b>(기록마다 양식 한 벌씩 채움)로 만듭니다. 파일은 data/output 에도 남습니다.</p>
+        <p class="desc">받아 둔 기록을 <b>엑셀</b>(표 기록은 줄마다 한 행, 사진은 그림으로, 숫자는 수로) 또는 <b>현장조사표 PDF</b>(기록마다 양식 한 벌씩 채움)로 만듭니다. 고쳐 보낸 기록은 최신 값만, 삭제를 요청한 기록은 빼고 내보냅니다. 파일은 data/output 에도 남습니다.</p>
         <div class="export-row">
           <a class="btn btn-download" id="excelBtn" href="#">📊 엑셀 내려받기</a>
           <a class="btn outline" id="pdfBtn" href="#">📄 현장조사표 PDF 내려받기</a>

@@ -226,15 +226,16 @@ def page_cells(pdf_path: str, page_no: int, page: PdfPage | None = None) -> list
         return []
 
 
-_CHECK_MARKS = _re.compile(r"^[□■☐☑▣◼◻\s]+")
+_CHECK_MARKS = _re.compile(r"^(?:[□■☐☑▣◼◻\s]|\[(?=[가-힣]))+")      # 스캔 글자 인식은 □ 를 '[' 로 읽기도 한다
 
 
-def _cell_kind(text: str) -> str:
-    """칸 글자의 성격 — empty / check(□■ 머리글) / label(짧은 한글 항목명) / value."""
+def _cell_kind(text: str, ocr: bool = False) -> str:
+    """칸 글자의 성격 — empty / check(□■ 머리글) / label(짧은 한글 항목명) / value.
+    ocr=True(스캔 쪽)면 글자 인식이 □ 를 '[' '口' 'ㅁ' 로 읽은 '[알' 도 체크 머리글."""
     t = (text or "").strip()
     if not t:
         return "empty"
-    if _re.match(r"^[□■☐☑▣◼◻]", t):
+    if _re.match(r"^[□■☐☑▣◼◻]", t) or (ocr and _re.match(r"^[\[口ㅁ]\s*[가-힣]", t)):
         return "check"
     return "label" if _looks_like_label(t) else "value"
 
@@ -261,6 +262,51 @@ def _numberish(text: str) -> bool:
     from core.numeric import first_number_text
     t = (text or "").strip()
     return not t or bool(first_number_text(t))
+
+
+def _long_label(text: str) -> bool:
+    """조금 긴 라벨('이해관계자 의견 청취 및 기타 사항', '용수 직접 활용 (웅덩이, 펌프)') — 숫자·체크·안내 기호가 없는 한글."""
+    t = normalize(text or "")
+    return (bool(t) and len(t.replace(" ", "")) <= 24 and bool(_LABELISH.search(t))
+            and not _re.search(r"[\d※:：√■□+=.]", t))
+
+
+_UNITS = r"㎡|㎥|㎝|㎜|㎞|cm2|m2|m3|cm|mm|km|m/s|m|kg|g|ha|℃|°C|°|%"
+# 이름에 섞인 예시 값 — '8.5m' '1m' '5220730' '27.0㎜)' '35°17′' '2024.05.09'
+_VALUE_TOKEN = _re.compile(rf"^(\d+[.,]\d+\S*|\d+({_UNITS})\)?|\d{{3,}}\S*|\d+[°˚′'][\d′'″\".°˚]*|"
+                           rf"\d{{2,4}}[.\-/]\d{{1,2}}([.\-/]\d{{1,2}})?\.?)$", _re.I)
+_UNIT_HINT = _re.compile(rf"\(\s*[\d.]*\s*({_UNITS})\s*\)", _re.I)
+
+
+def _clean_name(text: str) -> str:
+    """이름에서 작성 예시 값 떼기 — '(보코드) 5220730' → '보코드', '유폭 8.5m' → '유폭', '(15 cm)' → '(cm)'."""
+    t = _UNIT_HINT.sub(lambda m: f"({m.group(1)})", normalize(text or ""))
+    t = _re.sub(r"\s+([,·])", r"\1", t)                     # '시 ,군,구' → '시,군,구'
+    toks = [w for w in t.split(" ") if w and not _VALUE_TOKEN.match(w)]
+    if len(toks) > 1 and _re.fullmatch(rf"({_UNITS})", toks[-1], _re.I):
+        toks[-1] = f"({toks[-1]})"                           # '거리(좌측)   m' → '거리(좌측) (m)'
+    t = " ".join(toks).strip()
+    m = _re.fullmatch(r"[(（]([가-힣][가-힣\s]*)[)）]", t)          # '(보코드)' 처럼 괄호만 남은 이름
+    return m.group(1).strip() if m else t
+
+
+def _unit_only(name: str) -> str | None:
+    """글자 없이 단위·괄호·숫자만인 이름('( cm) ( cm)' '(15 cm) 1 2')이면 그 단위('' = 단위도 없음), 아니면 None."""
+    t = _clean_name(name)
+    rest = _UNIT_HINT.sub("", t)
+    if _LABELISH.search(rest) or _re.search(r"[A-Za-z]", rest):
+        return None
+    m = _UNIT_HINT.search(t)
+    return m.group(1) if m else ""
+
+
+def _plain_label(text: str) -> str:
+    """이웃 칸 글자를 이름으로 쓸 때 — 체크 표시·'(순서: )' 같은 적는 괄호·예시 값을 뗀다."""
+    t = _header_text(text)
+    t = _re.sub(r"[(（][^)）]*[:：][^)）]*[)）]?", " ", t)
+    t = _re.sub(r"[(（]\s*[)）]", " ", t)
+    t = _clean_name(t)
+    return t if _LABELISH.search(t) and len(t) <= 20 else ""
 
 
 def suggest_cells_maximal(pdf_path: str, page_no: int, page: PdfPage | None = None) -> list[dict]:
@@ -300,19 +346,24 @@ def suggest_cells_maximal(pdf_path: str, page_no: int, page: PdfPage | None = No
                 best, by = d, d.y1
         return best
 
-    kind = {id(c): _cell_kind(c.text) for c in cells}
+    ocr = bool(page is not None and getattr(page, "needs_ocr", False))
+    kind = {id(c): _cell_kind(c.text, ocr) for c in cells}
     heights = sorted(c.y1 - c.y0 for c in cells)
     row_h = heights[len(heights) // 4]
     boxes: list[dict] = []
     seen: set[tuple] = set()
     handled: set[int] = set()
+    valued: set[int] = set()        # 값 칸으로 쓴 칸 — 작성 예시의 값이 이웃 칸의 이름이 되지 않게
+    headers: set[int] = set()       # 열 머리글로 쓴 칸 — 오른쪽 칸의 '왼쪽 라벨'로 쓰지 않는다
+    multi: set[int] = set()         # 여러 줄을 묶는 라벨(①) — 바로 아래 칸의 열 머리글이 되기도 한다(균열 → '없음' 두 줄)
 
     def add(x0, y0, x1, y1, field, mode="text", anchor=None):
         key = (round(x0), round(y0))
         if key in seen:
             return
         seen.add(key)
-        boxes.append({"field": field.strip()[:20] or "칸", "page": page_no,
+        clean = _clean_name(field) or field.strip()           # '유폭 8.5m' → '유폭'(작성 예시 값 떼기 — 작성 예시일 때만 씀, 끝에서)
+        boxes.append({"field": normalize(field).strip()[:20] or "칸", "_clean": clean.strip()[:20] or "칸", "page": page_no,
                       "x0": round(x0, 1), "y0": round(y0, 1), "x1": round(x1, 1), "y1": round(y1, 1),
                       "mode": mode, "use_anchor": False, "suggested": True, "from_cell": True,
                       "anchor": anchor})
@@ -324,6 +375,7 @@ def suggest_cells_maximal(pdf_path: str, page_no: int, page: PdfPage | None = No
         rights = [d for d in cells if d is not c and abs(d.x0 - c.x1) < 4 and _voverlap(c, d)]
         if len(rights) >= 2 and all(d.y1 - d.y0 < (c.y1 - c.y0) * 0.7 for d in rights):
             handled.add(id(c))
+            multi.add(id(c))
 
     rows: list[list[Cell]] = []
     for c in sorted(cells, key=lambda c: (c.y0, c.x0)):
@@ -346,7 +398,13 @@ def suggest_cells_maximal(pdf_path: str, page_no: int, page: PdfPage | None = No
         heads = hdr[1:]
         if sum(kind[id(h)] in ("check", "label") for h in heads) < 0.8 * len(heads):
             continue
+        # 아래 줄이 '라벨|값|라벨|값'(시작 시각 | 09:00 | 종료 시각 | 11:30)이면 머리글 아래 값 줄이 아니라 라벨·값 짝 줄
+        if (all(kind[id(h)] == "label" for h in heads)
+                and all((kind[id(c)] == "label") == (j % 2 == 0) for j, c in enumerate(val))):
+            continue
         handled.update(id(c) for c in hdr + val)
+        valued.update(id(v) for v in val[1:])
+        headers.update(id(h) for h in heads)
         corner, rowlab = _tidy_name(hdr[0].text), _tidy_name(val[0].text)
         numeric = looks_numeric_field(rowlab) and all(_numberish(v.text) for v in val[1:])
         for h, v in zip(heads, val[1:]):
@@ -355,6 +413,83 @@ def suggest_cells_maximal(pdf_path: str, page_no: int, page: PdfPage | None = No
             add(v.x0, v.y0, v.x1, v.y1, f"{rowlab}_{_header_name(h.text)}",
                 "number" if numeric else "text", {"label": _header_text(h.text), "relation": "below"})
 
+    # ②-가 열 머리글 칸들 + 바로 아래 값 칸들(칸 경계가 같음, 줄 라벨 없음) — 값 칸은 머리글 이름.
+    #   보 길이 | 보 마루폭 | …        시,도 | 시,군,구 | …        균열 → 없음 / 누수 → 미확인·확인
+    #   10.5   | 6        | …        (값 줄)                      √ … (표시 칸 줄)
+    #   머리글끼리 '라벨|값'으로 짝짓지 않게, 머리글과 그 위 묶음 머리글(균열·세굴…)은 박스를 만들지 않는다.
+    #   작성 예시에서 값 줄이 한글(경기도 | 용인시 | 마북동)이면 두 줄을 묶는 왼쪽 라벨(행정구역명)이 있을 때만.
+    def above(c: Cell):                 # 바로 위에 붙어 있고 c 를 가로로 감싸는 칸(가장 좁은 것)
+        best = None
+        for d in cells:
+            if d is not c and abs(d.y1 - c.y0) < 3 and d.x0 <= c.x0 + 2 and d.x1 >= c.x1 - 2:
+                if best is None or d.x1 - d.x0 < best.x1 - best.x0:
+                    best = d
+        return best
+
+    def right_of(c: Cell):
+        return next((d for d in cells if d is not c and abs(d.x0 - c.x1) < 3 and _voverlap(c, d)), None)
+
+    def headish(c: Cell) -> bool:
+        return kind[id(c)] in ("label", "check") or _long_label(c.text)
+
+    def header_runs(row: list) -> list[list]:
+        """줄의 칸마다 (값 칸, 바로 위 머리글) — 이웃한 짝끼리 묶음."""
+        runs: list[list] = [[]]
+        for v in row:
+            t = above(v)
+            if not (id(v) not in handled and t is not None and (id(t) not in handled or id(t) in multi) and headish(t)
+                    and abs(t.x0 - v.x0) < 3 and abs(t.x1 - v.x1) < 3):
+                runs.append([])
+                continue
+            if runs[-1] and abs(runs[-1][-1][0].x1 - v.x0) >= 3:
+                runs.append([])
+            runs[-1].append((v, t))
+        return [r for r in runs if len(r) >= 2]
+
+    for row in rows:
+        for run in header_runs(row):
+            vs, ts = {id(v) for v, _ in run}, {id(t) for _, t in run}
+            lab = left_of(run[0][1])
+            grouped = (lab is not None and kind[id(lab)] == "label" and abs(lab.y0 - run[0][1].y0) < 3
+                       and abs(lab.y1 - run[0][0].y1) < 3)        # 머리글 줄·값 줄을 함께 묶는 왼쪽 라벨
+            segs: list[list] = [[]]
+            for v, t in run:
+                rt, rv = right_of(t), right_of(v)
+                # 오른쪽 칸(이 묶음 밖)의 라벨이면 머리글이 아니다 — '구조물(보) 명칭 | (값)'
+                pairs_right = ((rt is not None and id(rt) not in ts and kind[id(rt)] in ("empty", "value"))
+                               or (rv is not None and id(rv) not in vs and kind[id(v)] == "label"
+                                   and kind[id(rv)] in ("empty", "value")))
+                if not pairs_right and (kind[id(v)] in ("empty", "value") or grouped):
+                    segs[-1].append((v, t))
+                else:
+                    segs.append([])
+            for good in (s for s in segs if len(s) >= 2):
+                x0, x1 = good[0][0].x0, good[-1][0].x1
+                lab0 = left_of(good[0][1])      # 머리글 줄 왼쪽의 라벨(세로로 긴 줄 라벨 '시가화 면적비' 등) — 박스 없음
+                if lab0 is not None and kind[id(lab0)] == "label" and id(lab0) not in handled:
+                    handled.add(id(lab0))
+                    headers.add(id(lab0))
+                for v, t in good:
+                    raw = _header_name(t.text) if kind[id(t)] == "check" else t.text
+                    name = _plain_label(raw) or _tidy_name(raw)          # '□ 경사형 (순서: 1 )' → '경사형'
+                    p = above(t)                # 묶음 머리글(균열 → 없음) — 이름 앞에
+                    if (p is not None and kind[id(p)] == "label" and p.x1 - p.x0 > t.x1 - t.x0 + 3
+                            and p.x1 - p.x0 <= 4 * (t.x1 - t.x0)):
+                        name = f"{_tidy_name(p.text)}_{name}"
+                    unit = _unit_only(v.text) if (v.text or "").strip() else None
+                    if unit:                    # 값 칸에 '( cm)' 같은 단위 안내만 — 이름에 단위
+                        name = f"{name} ({unit})"
+                    mode = "number" if looks_numeric_field(name) and _numberish(v.text) else "text"
+                    add(v.x0, v.y0, v.x1, v.y1, name, mode, {"label": _header_text(t.text), "relation": "below"})
+                    handled.update((id(v), id(t)))
+                    valued.add(id(v))
+                    headers.add(id(t))
+                    while (p is not None and kind[id(p)] in ("label", "check") and p.x0 >= x0 - 3 and p.x1 <= x1 + 3
+                           and not (p.x0 <= x0 + 3 and p.x1 >= x1 - 3) and id(p) not in handled):
+                        handled.add(id(p))      # 이 묶음 안의 위 머리글(균열·세굴·퇴적)도 라벨 — 박스 없음
+                        headers.add(id(p))
+                        p = above(p)
+
     # ③ 줄마다 왼쪽부터 '라벨 칸 | 값 칸' 짝 — 값 칸에 라벨 이름, 라벨 칸은 박스 없음
     for row in rows:
         rest = [c for c in row if id(c) not in handled]
@@ -362,10 +497,15 @@ def suggest_cells_maximal(pdf_path: str, page_no: int, page: PdfPage | None = No
         while i < len(rest):
             c = rest[i]
             v = rest[i + 1] if i + 1 < len(rest) else None
-            if (kind[id(c)] == "label" and v is not None and kind[id(v)] != "check"
+            # 조금 긴 라벨('이해관계자 의견 청취 및 기타 사항')은 오른쪽이 빈칸·값 칸이고 라벨보다 넓을 때만
+            longlab = (v is not None and _long_label(c.text) and kind[id(v)] in ("empty", "value")
+                       and v.x1 - v.x0 >= c.x1 - c.x0)
+            if ((kind[id(c)] == "label" or longlab) and v is not None and kind[id(v)] != "check"
                     and abs(v.x0 - c.x1) < 4 and _voverlap(c, v)):
                 name = _tidy_name(c.text)
                 handled.update((id(c), id(v)))
+                if kind[id(v)] != "label":      # 라벨처럼 보이는 칸(선박 | 기타)은 값이라 단정하지 않는다
+                    valued.add(id(v))
                 mode = "number" if looks_numeric_field(name) and _numberish(v.text) else "text"
                 add(v.x0, v.y0, v.x1, v.y1, name, mode, {"label": c.text.strip(), "relation": "right"})
                 i += 2
@@ -407,17 +547,31 @@ def suggest_cells_maximal(pdf_path: str, page_no: int, page: PdfPage | None = No
             add(c.x0, max(w.y1 for w in first) + 1, c.x1, c.y1, name)
 
     # ⑤ 나머지 칸 — 예전처럼 왼쪽/위 라벨 이름
+    #   (값 칸으로 쓴 칸의 글자 = 작성 예시 값, 열 머리글 = 아래 칸의 이름은 왼쪽 라벨로 쓰지 않는다.
+    #    위 칸은 이 칸을 대부분 덮을 만큼 넓을 때만 — 여러 칸 아래에 걸친 빈 줄이 엉뚱한 이름을 받지 않게)
     for c in cells:
         if id(c) in handled:
             continue
         left, top = left_of(c), top_of(c)
+        if left is not None and (id(left) in valued or id(left) in headers):
+            left = None
+        if top is not None and (id(top) in valued or (top.x1 - top.x0) < 0.5 * (c.x1 - c.x0)):
+            top = None
         label, rel = "", "right"
         if left is not None and _looks_like_label(left.text):
             label, rel = left.text.strip(), "right"
         elif top is not None and _looks_like_label(top.text):
             label, rel = top.text.strip(), "below"
         # 내용이 없는 칸도 박스로 만든다(다른 양식에선 채워질 수 있음).
-        field = (label or c.text or "칸").strip()[:20]
+        raw = normalize(label or c.text or "")
+        field = _clean_name(raw) or "칸"
+        unit = _unit_only(field) if not label else None
+        if unit is not None:            # '( cm) ( cm)' 처럼 단위·괄호만 — 이웃 칸 이름 + 단위
+            near = next((n for n in (_plain_label(d.text) for d in (left_of(c), top_of(c)) if d is not None) if n), "")
+            field = (f"{near} ({unit})" if unit else near) if near else (field if unit else "칸")
+            raw = field
+        field = field.strip()[:20] or "칸"
+        raw = raw.strip()[:20] or field
         key = (round(c.x0), round(c.y0))
         if key in seen:
             continue
@@ -427,13 +581,20 @@ def suggest_cells_maximal(pdf_path: str, page_no: int, page: PdfPage | None = No
         from core.numeric import looks_numeric_field
         mode = "number" if (label and looks_numeric_field(label)) else "text"
         box = {
-            "field": field, "page": page_no,
+            "field": raw, "_clean": field, "page": page_no,
             "x0": round(c.x0, 1), "y0": round(c.y0, 1),
             "x1": round(c.x1, 1), "y1": round(c.y1, 1),
             "mode": mode, "use_anchor": False, "suggested": True, "from_cell": True,
             "anchor": {"label": label, "relation": rel} if label else None,
         }
         boxes.append(box)
+    # 이름에서 예시 값 떼기('유폭 8.5m' → '유폭')는 작성 예시 양식일 때만 — 빈 양식의 '토양온도(10cm)' '수심 0.5m' 는 그대로
+    filled = [c for c in cells if id(c) in valued and (c.text or "").strip() and _unit_only(c.text) is None]
+    is_sample = len(filled) >= 3 and len(filled) >= 0.3 * max(1, len(valued))
+    for b in boxes:
+        clean = b.pop("_clean", None)
+        if is_sample and clean:
+            b["field"] = clean
     for n, b in enumerate(sorted(boxes, key=lambda z: (z["y0"], z["x0"])), start=1):
         b["order"] = n
     return boxes

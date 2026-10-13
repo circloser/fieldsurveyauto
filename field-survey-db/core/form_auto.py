@@ -6,6 +6,10 @@
   · 고르기 목록 — 칸 안에 '도보 □ 차량 □ …'(그려진 네모) 또는 '□맑음 □흐림'(글자 네모)이 있으면 선택지가 있는
     항목 하나로 묶는다. 네모 자리(marks)를 기억해 두었다가 PDF 를 채울 때 고른 선택지의 네모에 √ 를 찍는다.
     줄 끝의 '기타 [____]' 는 선택지 '기타' + '기타를 고르면 보이는 적기 칸'이 된다.
+  · √ 표시 칸 고르기 — 우리 현장조사표에 흔한 '선택지 이름 칸 + √ 적는 빈칸'도 하나로 묶는다(marks = √ 칸).
+      콘크리트 [ ] 돌 [√] 복합 [ ]  (한 줄에 번갈아)        없음(단절) | 월류 | 가동보(열림 | 닫힘)  (머리글 + 아래 √ 줄)
+    겹친 머리글(균열 → 없음 / 누수(미확인·확인))은 위 머리글마다 하나씩, 선택지는 '누수-확인'.
+    작성 예시에서 한 무리에 √ 가 둘 이상이면 여러 개 고르기.
   · 라벨 칸 걸러내기 — 다른 항목의 라벨이 인쇄된 칸, 자기 이름이 인쇄된 칸(값을 적는 칸이 아님)은 뺀다.
   · 이름 없는 큰 빈칸은 사진, 작은 빈칸은 입력에서 뺀다(skip, 검토 화면에서 다시 넣을 수 있음).
   · 유형 — 일자·날짜 → 날짜, 시각 → 시각, 일시 → 날짜와 시각, 단위 괄호 '(m)' → 단위 표시,
@@ -163,7 +167,12 @@ def _option_marks(page, squares: list[tuple]) -> list[dict]:
                 continue
             rest, picked = nxt[0].text.strip(), [nxt[0]]
         rest = re.split(f"[{SQUARE_GLYPHS}]", rest)[0].strip()
-        if not rest:
+        if not re.search(r"[가-힣A-Za-z0-9]", rest):         # '(좌안 □/ 우안 □)' — 네모 뒤가 부호뿐이면 앞 낱말이 선택지
+            prev = sorted((z for z in words if z is not w and _same_line(z.cy, w.cy, side) and 0 <= w.x0 - z.x1 < 12
+                           and not _GLYPH_RE.match(z.text)), key=lambda z: -z.x1)
+            rest = prev[0].text.strip("()[]/,·: ") if prev else ""
+            picked = [prev[0]] if prev else []
+        if not re.search(r"[가-힣A-Za-z0-9]", rest):
             continue
         marks.append({"label": rest, "x0": round(w.x0, 1), "y0": round(w.y0, 1), "x1": round(w.x0 + side, 1),
                       "y1": round(w.y1, 1), "glyph": True, "_words": [w] + picked})   # 글자 네모 — PDF 에서 덮지 않는다
@@ -215,12 +224,21 @@ def detect_choices(pdf_path: str, page, cells: list | None = None) -> list[dict]
         used = {id(w) for m in ms for w in m["_words"]}
         # 이름: 왼쪽 라벨 칸 → 같은 칸 안 첫 선택지 앞의 라벨 글자 → 없으면 '선택'
         label = ""
-        if c is not None:
-            lefts = [d for d in cells if d is not c and abs(d.x1 - c.x0) < 4
-                     and min(d.y1, c.y1) - max(d.y0, c.y0) > 0.5 * min(d.y1 - d.y0, c.y1 - c.y0)]
+        first = ms[0]
+        home = c if c is not None else cell_of(first)       # 선택지마다 칸이 따로면 첫 선택지 칸의 왼쪽 라벨 칸(성장단계)
+        if c is not None:                                   # 같은 칸 안 첫 선택지 앞의 라벨('측면 (좌안 □/ 우안 □)')이 먼저
+            fx = min([first["x0"]] + [w.x0 for w in first["_words"]])
+            inner = sorted((w for w in page.words if id(w) not in used and _same_line(w.cy, (first["y0"] + first["y1"]) / 2, 10)
+                            and w.x1 <= fx + 1 and w.x0 >= c.x0 - 1), key=lambda w: w.x0)
+            txt = " ".join(w.text for w in inner).strip().rstrip("(:：").strip()
+            if inner and _labelish(txt):
+                label = txt
+                used.update(id(w) for w in inner)
+        if home is not None and not label:
+            lefts = [d for d in cells if d is not home and abs(d.x1 - home.x0) < 4
+                     and min(d.y1, home.y1) - max(d.y0, home.y0) > 0.5 * min(d.y1 - d.y0, home.y1 - home.y0)]
             if lefts and _labelish(max(lefts, key=lambda d: d.x1).text):
                 label = re.sub(r"\s+", " ", max(lefts, key=lambda d: d.x1).text).strip()
-        first = ms[0]
         if not label:
             fx = min([first["x0"]] + [w.x0 for w in first["_words"]])
             before = sorted((w for w in page.words if id(w) not in used and _same_line(w.cy, (first["y0"] + first["y1"]) / 2, 10)
@@ -231,6 +249,12 @@ def detect_choices(pdf_path: str, page, cells: list | None = None) -> list[dict]
                 if c is None:
                     region["x0"] = min(region["x0"], before[0].x0 - 2)
             used.update(id(w) for w in before)
+        if not label and c is None and home is not None:   # 무리 전체 위의 구역 제목 줄('형태별 물리·수리적 현황 ※ …')
+            ups = [d for d in cells if abs(d.y1 - home.y0) < 3 and d.x0 <= home.x0 + 2
+                   and d.x1 >= max(m["x1"] for m in ms) - 2]
+            head = _title_name(str(min(ups, key=lambda d: d.x1 - d.x0).text).split("※")[0]) if ups else ""
+            if _optionish(head):
+                label = head
         # 줄 끝의 '기타 [____]' — 네모 없는 마지막 라벨 + 오른쪽 적는 칸
         other, other_rect = "", None
         last = ms[-1]
@@ -260,6 +284,196 @@ def detect_choices(pdf_path: str, page, cells: list | None = None) -> list[dict]
                     "marks": [{k: m[k] for k in ("label", "x0", "y0", "x1", "y1", "glyph") if k in m} for m in ms]
                              + ([other_mark] if other_mark else []),
                     "other": other, "other_rect": other_rect, "page": page.page_no})
+    return out
+
+
+# ---------------------------------------------------------------- √ 표시 칸 고르기(선택지 이름 칸 + √ 적는 칸)
+
+_MARK_CH = "√✓✔vVoO○●■☑▣◼◉"
+_MARK_ONLY = re.compile(f"^[\\s{_MARK_CH}]*$")
+# 빈 양식(√ 가 없음)에서 머리글 + 빈칸 줄을 고르기로 볼 낱말 — 없으면 값 적는 표(시,도 | 시,군,구 …)로 둔다
+_OPTION_HINT = re.compile(r"(없음|있음|^유$|^무$|기타|해당\s*없음|미확인|확인|양호|불량|보통|^예$|아니오|열림|닫힘|단절)")
+
+
+def _ctext(c) -> str:
+    return re.sub(r"\s+", " ", str(getattr(c, "text", "") or "")).strip()
+
+
+def _optionish(t: str) -> bool:
+    """선택지·머리글 이름 — 숫자·안내 기호 없는 짧은 한글."""
+    return (bool(t) and len(t.replace(" ", "")) <= 24 and bool(re.search(r"[가-힣]", t))
+            and not re.search(rf"[\d※:：+=.{_MARK_CH}□]", t))
+
+
+def _opt_name(parts: list) -> str:
+    """선택지 이름 — 겹친 머리글은 '누수-확인', 쉼표는 '·'(검토 화면이 쉼표로 선택지를 나눔)."""
+    s = "-".join(re.sub(r"\s+", " ", _ctext(p)) for p in parts)
+    return re.sub(r"\s*[,，、]\s*", "·", s).strip()[:40]
+
+
+def _title_name(t: str) -> str:
+    """구역 제목 칸 → 이름('인공 구조물 재질', 괄호 설명은 뗌)."""
+    t = re.sub(r"\s*[(（][^)）]*[)）]\s*", " ", _ctext_s(t))
+    return re.sub(r"\s+", " ", t).strip()[:30]
+
+
+def _ctext_s(t) -> str:
+    return re.sub(r"\s+", " ", str(t or "")).strip()
+
+
+def detect_cell_choices(page, cells: list) -> list[dict]:
+    """√ 적는 칸으로 된 고르기 목록 → detect_choices 와 같은 꼴 [{label, region, options, marks, multiple, page}].
+
+    · 머리글 + √ 줄: 줄의 연속한 칸마다 바로 위 머리글 칸(겹친 머리글은 위로 따라 올라감).
+      √ 칸은 비었거나 √·v·o·● 같은 표시만(작성 예시에 √ 가 있으면 짧은 덧말 칸 하나쯤은 허용).
+      빈 양식이면 머리글에 '없음·있음·기타…' 가 있거나 머리글이 겹쳐 있을 때만(값 적는 표와 구별), 수치형 머리글은 아님.
+    · 한 줄에 '이름 칸 | √ 칸' 이 번갈아 셋 이상(√ 가 있으면 둘 이상) — 빈 양식이면 위에 구역 제목 줄이 있을 때만."""
+    if not cells:
+        return []
+    from core.numeric import looks_numeric_field
+
+    def above(c):
+        best = None
+        for d in cells:
+            if d is not c and abs(d.y1 - c.y0) < 3 and d.x0 <= c.x0 + 2 and d.x1 >= c.x1 - 2:
+                if best is None or d.x1 - d.x0 < best.x1 - best.x0:
+                    best = d
+        return best
+
+    def left_of(c):
+        cand = [d for d in cells if d is not c and abs(d.x1 - c.x0) < 3 and d.y0 < c.y1 - 1 and d.y1 > c.y0 + 1]
+        return max(cand, key=lambda d: d.x1) if cand else None
+
+    def markish(c) -> bool:             # √ 적는 칸 — 작고(사진 칸 같은 큰 빈칸은 아님) 비었거나 표시만
+        return c.y1 - c.y0 <= 30 and c.x1 - c.x0 <= 130 and bool(_MARK_ONLY.match(_ctext(c)))
+
+    def marked(c) -> bool:
+        return bool(_ctext(c)) and markish(c)
+
+    rows: list[list] = []
+    for c in sorted(cells, key=lambda c: (c.y0, c.x0)):
+        if rows and abs(rows[-1][0].y0 - c.y0) < 3:
+            rows[-1].append(c)
+        else:
+            rows.append([c])
+    for r in rows:
+        r.sort(key=lambda c: c.x0)
+    used: set[int] = set()
+    out: list[dict] = []
+
+    def emit(label, items, chains, options):
+        """items: [(머리글, [√ 칸…])], chains: 선택지마다 머리글 칸들(위→아래)."""
+        if len(set(options)) < len(options) or not all(options):
+            return                                          # 같은 이름 선택지(기타 | 기타 | 기타) — 고르기 목록이 아니다
+        rects = [c for _, vs in items for c in vs] + [c for ch in chains for c in ch]
+        region = {"x0": min(c.x0 for c in rects), "y0": min(c.y0 for c in rects),
+                  "x1": max(c.x1 for c in rects), "y1": max(c.y1 for c in rects)}
+        marks = []
+        for (_, vs), opt in zip(items, options):
+            marks.append({"label": opt, "x0": round(min(v.x0 for v in vs), 1), "y0": round(min(v.y0 for v in vs), 1),
+                          "x1": round(max(v.x1 for v in vs), 1), "y1": round(max(v.y1 for v in vs), 1)})
+        used.update(id(c) for c in rects)
+        n_marked = sum(1 for _, vs in items if any(marked(v) for v in vs))
+        out.append({"label": label, "region": {k: round(v, 1) for k, v in region.items()},
+                    "options": [m["label"] for m in marks], "marks": marks, "other": "", "other_rect": None,
+                    "multiple": n_marked >= 2, "page": page.page_no})
+
+    # ① 머리글 + √ 줄
+    for row in rows:
+        runs: list[list] = [[]]
+        for v in row:
+            t = above(v)
+            if t is None or id(v) in used or not _optionish(_ctext(t)):
+                runs.append([])
+                continue
+            if runs[-1] and abs(runs[-1][-1][1][-1].x1 - v.x0) >= 3:
+                runs.append([])
+            if runs[-1] and runs[-1][-1][0] is t:
+                runs[-1][-1][1].append(v)                      # 머리글 하나 아래 둘로 나뉜 칸
+            else:
+                runs[-1].append((t, [v]))
+        for run in (r for r in runs if len(r) >= 2):
+            glyph = any(marked(v) for _, vs in run for v in vs)
+            plain = sum(1 for _, vs in run if all(markish(v) for v in vs))
+            segs: list[list] = [[]]
+            for t, vs in run:
+                note = " ".join(_ctext(v) for v in vs).strip()
+                # √ 칸에 적은 짧은 덧말('위, 아래') — √ 가 있는 무리이거나, 나머지 칸이 셋 이상 모두 비었을 때 하나만
+                if all(markish(v) for v in vs) or ((glyph or (plain >= 3 and plain == len(run) - 1))
+                                                     and len(note.replace(" ", "")) <= 12 and not re.search(r"\d", note)):
+                    segs[-1].append((t, vs))
+                else:
+                    segs.append([])
+            rx0, rx1 = min(v.x0 for v in run[0][1]), max(v.x1 for v in run[-1][1])
+            for seg in (s for s in segs if len(s) >= 2):
+                x0, x1 = min(v.x0 for v in seg[0][1]), max(v.x1 for v in seg[-1][1])
+                chains = []
+                for t, _ in seg:
+                    ch, p = [t], above(t)
+                    # 겹친 머리글을 따라 올라가되, 무리 전체에 걸친 칸(구역 제목 '인공 구조물 용도')에서는 멈춘다
+                    while (p is not None and _optionish(_ctext(p)) and p.x0 >= rx0 - 3 and p.x1 <= rx1 + 3
+                           and not (p.x0 <= rx0 + 3 and p.x1 >= rx1 - 3)):
+                        ch.insert(0, p)
+                        p = above(p)
+                    chains.append(ch)
+                tops = [t for t, _ in seg]
+                if not any(marked(v) for _, vs in seg for v in vs):
+                    if any(looks_numeric_field(_ctext(t)) for t in tops):
+                        continue                               # 보 길이 | 보 마루폭 … — 값 적는 표
+                    if not (any(_OPTION_HINT.search(_ctext(c)) for ch in chains for c in ch)
+                            or any(len(ch) >= 2 for ch in chains)):
+                        continue
+                heads: dict[int, list[int]] = {}
+                for i, ch in enumerate(chains):
+                    heads.setdefault(id(ch[0]), []).append(i)
+                if len(heads) >= 2 and all(len(ix) >= 2 for ix in heads.values()) and all(len(ch) >= 2 for ch in chains):
+                    for ix in heads.values():                  # 균열 | 세굴 | 퇴적 — 위 머리글마다 하나씩
+                        emit(_ctext(chains[ix[0]][0]), [seg[i] for i in ix], [chains[i] for i in ix],
+                             [_opt_name(chains[i][1:]) for i in ix])
+                    continue
+                top = chains[0][0]
+                lab = left_of(top)
+                label = ""
+                if (lab is not None and _optionish(_ctext(lab)) and lab.y0 <= top.y0 + 3
+                        and lab.y1 >= max(v.y1 for v in seg[0][1]) - 3):
+                    label = _ctext(lab)                        # 머리글·√ 줄을 함께 묶는 왼쪽 라벨(물 흐름)
+                else:
+                    sec = above(top)
+                    if sec is not None and sec.x0 <= x0 + 3 and sec.x1 >= x1 - 3 and _title_name(sec.text):
+                        label = _title_name(sec.text)          # 위 구역 제목 줄
+                emit(label or "선택", seg, chains, [_opt_name(ch) for ch in chains])
+
+    # ② 한 줄에 '이름 칸 | √ 칸' 번갈아
+    for row in rows:
+        seq = [c for c in row if id(c) not in used]
+        i = 0
+        while i < len(seq):
+            pairs, j = [], i
+            while j + 1 < len(seq):
+                lab_c, mk = seq[j], seq[j + 1]
+                t = _ctext(lab_c)
+                if not (_optionish(t) and len(t.replace(" ", "")) <= 10 and markish(mk)
+                        and abs(mk.x0 - lab_c.x1) < 3 and abs(mk.y0 - lab_c.y0) < 3 and abs(mk.y1 - lab_c.y1) < 3
+                        and mk.x1 - mk.x0 <= max(90.0, 1.6 * (lab_c.x1 - lab_c.x0))
+                        and (not pairs or abs(pairs[-1][1].x1 - lab_c.x0) < 3)):
+                    break
+                pairs.append((lab_c, mk))
+                j += 2
+            glyph = any(marked(mk) for _, mk in pairs)
+            if len(pairs) >= 2:
+                x0, x1 = pairs[0][0].x0, pairs[-1][1].x1
+                sec = above(pairs[0][0])
+                title = (_title_name(sec.text) if sec is not None and sec.x0 <= x0 + 3 and sec.x1 >= x1 - 3
+                         and _optionish(_title_name(sec.text)) else "")
+                prev = seq[i - 1] if i > 0 else None
+                lead = (_ctext(prev) if prev is not None and abs(prev.x1 - x0) < 3 and _labelish(_ctext(prev))
+                        and not markish(prev) else "")
+                if (len(pairs) >= 3 or glyph) and (glyph or title):
+                    emit(title or lead or "선택", [(lab_c, [mk]) for lab_c, mk in pairs], [[lab_c] for lab_c, _ in pairs],
+                         [_opt_name([lab_c]) for lab_c, _ in pairs])
+                    i = j
+                    continue
+            i += 1
     return out
 
 
@@ -351,13 +565,48 @@ def _caption_above(page, b: dict) -> str:
     return txt if _labelish(txt) else ""
 
 
+# 스캔 조사표 이름 교정에 쓰는 흔한 조사표 라벨(2음절 낱말은 여기 있는 것과 자모 하나만 다를 때만 고친다)
+_SCAN_LABELS = set("""
+날짜 날씨 비고 위도 경도 수심 유속 수온 탁도 하폭 유폭 포란 육추 이소 실패 지점 구간 시각 시간 기상 면적 길이 높이
+사진 설명 현황 전경 상류 하류 좌안 우안 조사일자 조사일시 조사기관 하천명 지점명 기상상태 위치추적기
+""".split())
+# 사전 낱말과 한 자모만 달라도 그 자체로 맞는 낱말 — 교정하지 않는다(시점→지점, 실태→실패, 비교→비고 방지)
+_SCAN_KEEP = set("""
+시점 종점 실태 비교 지도 기록 수량 수위 기온 수질 하상 제방 식생 토양 경사 방향 상태 종류 비율 위치 구분 번호 메모 기타
+결과 대상 목적 내용 장소 등급 개수 크기 형태 재질 용도 연결 관리 담당 시간대 기점 지역 지형 수종 수목 개체 성체 유체
+""".split())
+
+
+def _scan_name(name: str) -> str:
+    """스캔(OCR)으로 읽은 칸 이름 다듬기 — 네모를 '['로 읽은 것·짝 없는 괄호·영문 괄호를 떼고,
+    한 음절만 비슷하게 틀린 낱말(포관→포란, 농소종→동소종)을 core/ocr_fix 사전으로 고친다."""
+    from core import ocr_fix
+    t = re.sub(r"^[\[\]口ㅁ□■|]+\s*", "", str(name or "").strip())
+    t = re.sub(r"\s*\([A-Za-z]{3,}[A-Za-z .]*\)?\s*$", "", t)      # '[알 (Egg)' '(Juvenile )'
+    t = re.sub(r"\s*[)\]]+$", "", t) if t.count("(") < t.count(")") or t.endswith("]") else t
+    t = re.sub(r"\s+", " ", t).strip()
+    out = []
+    for tok in t.split(" "):                         # 그 자체로 맞는 흔한 낱말(시점·실태·비교)은 비슷한 사전 낱말로 바꾸지 않는다
+        if tok in _SCAN_KEEP:
+            out.append(tok)
+            continue
+        try:
+            out.append(ocr_fix.correct(tok, labels=_SCAN_LABELS, dict_path=ocr_fix.default_dict_path()))
+        except Exception:  # noqa: BLE001
+            out.append(tok)
+    t = " ".join(out)
+    return t or str(name or "")
+
+
 def auto_form(boxes: list[dict], doc, pdf_path: str) -> dict:
-    """자동 제안 박스 + 문서 → {boxes, title, choices, dropped} — 휴대전화 입력 양식으로 다듬은 박스."""
+    """자동 제안 박스 + 문서 → {boxes, title, choices, dropped, filled_sample, scanned} — 휴대전화 입력 양식으로 다듬은 박스."""
     boxes = copy.deepcopy(boxes)
     pages = {p.page_no: p for p in doc.pages}
     title = ""
     for b in boxes:
         page = pages.get(int(b.get("page", 0)))
+        if page is not None and getattr(page, "needs_ocr", False) and b.get("mode") != "title":
+            b["field"] = _scan_name(b.get("field"))               # 스캔 쪽: OCR 오타 이름 교정(앵커는 그대로 — 다른 스캔도 같게 읽음)
         if b.get("mode") == "title":
             t = printed_text(page, b)
             if t:
@@ -368,13 +617,28 @@ def auto_form(boxes: list[dict], doc, pdf_path: str) -> dict:
             if cap:
                 b["field"] = cap
                 b.setdefault("form", {})["label"] = cap
-    # ① 고르기 목록
+    # ① 고르기 목록 — 그려진 네모·글자 네모, 그다음 √ 적는 칸(앞의 것과 겹치면 뺀다)
     choices: list[dict] = []
     for p in doc.pages:
+        scan = bool(getattr(p, "needs_ocr", False))     # 스캔 쪽은 √ 가 글자가 아니라 그림 — √ 칸 고르기는 찾지 않는다
+        cells = None
+        if not scan:
+            try:
+                from core.pdf_pipeline import page_cells
+                cells = page_cells(pdf_path, p.page_no, p)
+            except Exception:  # noqa: BLE001
+                cells = []
         try:
-            choices.extend(detect_choices(pdf_path, p))
+            got = detect_choices(pdf_path, p, cells)
         except Exception:  # noqa: BLE001
-            continue
+            got = []
+        try:
+            more = [] if scan else [g for g in detect_cell_choices(p, cells)
+                    if not any(_center_in({"x0": m["x0"], "y0": m["y0"], "x1": m["x1"], "y1": m["y1"]}, h["region"])
+                               for h in got for m in g["marks"])]
+        except Exception:  # noqa: BLE001
+            more = []
+        choices.extend(got + more)
     group_labels: set[str] = set()
     new_boxes: list[dict] = []
     pairs: list[tuple] = []          # (고르기 박스, '기타 내용' 박스의 new_boxes 위치) — 이름을 유일하게 한 뒤 show_if 를 다시 잇는다
@@ -390,7 +654,7 @@ def auto_form(boxes: list[dict], doc, pdf_path: str) -> dict:
         nb = {"field": label, "page": g["page"], **reg, "mode": "text", "use_anchor": False, "suggested": True,
               "anchor": {"label": label, "relation": "right"} if g["label"] else None,
               "form": {"type": "choice", "label": label, "options": g["options"], "marks": g["marks"],
-                       "multiple": False, "required": False}}
+                       "multiple": bool(g.get("multiple")), "required": False}}
         if g["other"]:
             nb["form"]["other_option"] = g["other"]
         new_boxes.append(nb)
@@ -406,8 +670,10 @@ def auto_form(boxes: list[dict], doc, pdf_path: str) -> dict:
     labels = {_n((b.get("anchor") or {}).get("label")) for b in boxes if (b.get("anchor") or {}).get("label")}
     labels |= group_labels
     labels.discard("")
+    names = _static_names(boxes + new_boxes)
     dropped: list[str] = []
     kept: list[dict] = []
+    filled, candidates = 0, 0
     for b in boxes:
         mode = b.get("mode") or "text"
         page = pages.get(int(b.get("page", 0)))
@@ -416,6 +682,18 @@ def auto_form(boxes: list[dict], doc, pdf_path: str) -> dict:
             dropped.append(f"{b.get('field')} ({txt})")
             continue
         name = re.sub(r"^P\d+_", "", str(b.get("field") or "")).strip()
+        if mode in ("text", "number", "bold") and (
+                name.startswith("※")                                   # '※ 보길이(…) 측정' 안내·그림 칸
+                or (not b.get("anchor") and txt and len(_n(name)) >= 4 and not re.search(r"\d", txt)
+                    and _n(txt).startswith(_n(name)))):                 # 이름이 제 글자인 구역 제목 줄('인공 구조물 상태 (…)')
+            b.setdefault("form", {})["skip"] = True                    # 입력 칸이 아님(검토 화면에서 다시 넣을 수 있음)
+        elif mode in ("text", "number", "bold") and name not in _UNNAMED and page is not None:
+            if not txt and _holds_photo(pdf_path, b):                 # 이름 있는 칸에 사진이 들어 있음(작성 예시) = 사진 칸
+                b["mode"] = "image"
+                b.setdefault("form", {})["label"] = name
+            else:
+                candidates += 1                                       # 작성 예시인가 — 값 칸에 값 같은 글자가 있는가
+                filled += _has_value_words(page, b, names)
         if mode in ("text", "number", "bold") and name in _UNNAMED and not txt:
             w, h = float(b["x1"]) - float(b["x0"]), float(b["y1"]) - float(b["y0"])
             if w >= 80 and h >= 80 and page is not None:          # 이름 없는 큰 빈칸 = 사진 칸
@@ -427,6 +705,12 @@ def auto_form(boxes: list[dict], doc, pdf_path: str) -> dict:
         b["_printed"] = txt
         kept.append(b)
     boxes = kept + new_boxes
+    # 작성 예시면 이름에 섞인 예시 값을 뗀다('(보코드) 5220730' → '보코드', '유폭 8.5m' → '유폭') — 빈 양식의 '수심 0.5m' 는 그대로
+    if filled >= 3 and filled >= 0.3 * candidates:
+        from core.pdf_pipeline import _clean_name
+        for b in boxes:
+            if b.get("mode") != "title":
+                b["field"] = _clean_name(str(b.get("field") or "")) or b.get("field")
     # ③ 유형·필수
     for b in boxes:
         infer_field(b, b.pop("_printed", ""))
@@ -445,7 +729,52 @@ def auto_form(boxes: list[dict], doc, pdf_path: str) -> dict:
     for choice_box, idx in pairs:
         new_boxes[idx]["form"]["show_if"]["field"] = choice_box["field"]
     ensure_required(boxes)
-    return {"boxes": boxes, "title": title, "choices": len(choices), "dropped": dropped}
+    # 작성된 조사표(값 칸 여럿에 값) — 검토 화면이 '빈 양식을 올리면 더 정확' 안내를 띄운다
+    sample = {"cells": filled, "of": candidates} if filled >= 3 and filled >= 0.3 * candidates else None
+    scanned = bool(doc.pages) and sum(1 for p in doc.pages if getattr(p, "needs_ocr", False)) * 2 >= len(doc.pages)
+    return {"boxes": boxes, "title": title, "choices": len(choices), "dropped": dropped,
+            "filled_sample": sample, "scanned": scanned}
+
+
+def _holds_photo(pdf_path: str, b: dict) -> bool:
+    """큰 칸 안에 사진(삽입 그림)이 대부분 들어 있는가."""
+    x0, y0, x1, y1 = (float(b[k]) for k in ("x0", "y0", "x1", "y1"))
+    if x1 - x0 < 80 or y1 - y0 < 60:
+        return False
+    try:
+        from core.photos import page_photos
+        photos = page_photos(pdf_path, int(b.get("page", 0)))
+    except Exception:  # noqa: BLE001
+        return False
+    for px0, py0, px1, py1 in photos:
+        area = max(0.0, px1 - px0) * max(0.0, py1 - py0)
+        inter = max(0.0, min(x1, px1) - max(x0, px0)) * max(0.0, min(y1, py1) - max(y0, py0))
+        if area > 0 and inter >= 0.6 * area and area >= 0.3 * (x1 - x0) * (y1 - y0):
+            return True
+    return False
+
+
+def _static_names(boxes: list[dict]) -> set[str]:
+    from core.form_view import static_names
+    return static_names(boxes)
+
+
+def _has_value_words(page, b: dict, names: set[str]) -> bool:
+    """박스 안에 작성 예시 값 같은 낱말이 있는가 — 휴대전화 그림에서 덮는 규칙(form_view)과 같은 기준."""
+    from core.form_view import _value_chars, _word_roles
+    ws = sorted((w for w in page.words if _inside(w, b, pad=0.0)), key=lambda w: (round(w.cy / 4), w.x0))
+    lines: list[list[dict]] = []
+    for w in ws:
+        d = {"text": str(w.text or "").strip(), "gray": False}
+        if not d["text"]:
+            continue
+        if lines and abs(lines[-1][-1]["cy"] - w.cy) < 4:
+            lines[-1].append(dict(d, cy=w.cy))
+        else:
+            lines.append([dict(d, cy=w.cy)])
+    opts = {_n(o) for o in ((b.get("form") or {}).get("options") or [])}
+    return any(r == "value" or (r == "part" and _value_chars(w["text"]))
+               for ln in lines for w, r in zip(ln, _word_roles(ln, names, opts)))
 
 
 # ---------------------------------------------------------------- 양식 정의(휴대전화 페이지)로 옮길 값

@@ -515,6 +515,8 @@ def forms_auto_analyze(file: UploadFile) -> JSONResponse:
         "name": _unique_tpl_name(f"{title} · 디지털 입력"),
         "pages": [{"page_no": p.page_no, "width": p.width, "height": p.height} for p in doc.pages],
         "boxes": r["boxes"], "choices": r["choices"], "dropped": r["dropped"],
+        # 작성된 조사표·스캔 조사표면 검토 화면이 '칸 이름을 확인하세요' 안내를 띄운다
+        "filled_sample": r.get("filled_sample"), "scanned": bool(r.get("scanned")),
     })
 
 
@@ -571,15 +573,20 @@ def forms_sync(form_id: str) -> JSONResponse:
 
 @app.get("/api/forms/{form_id}/entries")
 def forms_entries(form_id: str) -> JSONResponse:
-    """이 PC에 받아 둔 기록(사진은 주소로)."""
+    """이 PC에 받아 둔 '현재 기록'(고쳐진·삭제된 기록은 빼고, 사진은 주소로) + 건수 요약(summary)."""
     form = _form_or_404(form_id)
     if not form:
         return JSONResponse({"error": "없는 양식입니다."}, status_code=404)
+    try:
+        current, summary = forms.current_records(_FORMS.load_entries(form_id))
+    except forms.FormsError as e:
+        return _forms_err(e)
     out = []
-    for e in _FORMS.load_entries(form_id):
-        photos = {k: f"/api/forms/{form_id}/photo/{e['id']}/{k}" for k, v in (e.get("photos") or {}).items() if v}
+    for e in current:
+        src = e.pop("photo_src", {})        # 고쳐 보낸 기록이 다시 안 보낸 사진은 앞선 기록의 것 — 그 기록 id 로 주소를 만든다
+        photos = {k: f"/api/forms/{form_id}/photo/{src.get(k, e['id'])}/{k}" for k, v in (e.get("photos") or {}).items() if v}
         out.append({**e, "photos": photos, "created_local": forms.local_time(e.get("created", ""))})
-    return JSONResponse({"form": forms.public_dto(form), "entries": out})
+    return JSONResponse({"form": forms.public_dto(form), "entries": out, "summary": summary})
 
 
 @app.get("/api/forms/{form_id}/photo/{entry_id}/{field}")
@@ -587,7 +594,10 @@ def forms_photo(form_id: str, entry_id: str, field: str):
     form = _form_or_404(form_id)
     if not form:
         return JSONResponse({"error": "없는 양식입니다."}, status_code=404)
-    entry = next((e for e in _FORMS.load_entries(form_id) if e.get("id") == entry_id), None)
+    try:
+        entry = next((e for e in _FORMS.load_entries(form_id) if e.get("id") == entry_id), None)
+    except forms.FormsError as e:
+        return _forms_err(e)
     rel = ((entry or {}).get("photos") or {}).get(field)
     path = (_FORMS.root / form_id / rel) if rel else None
     if not path or not path.exists():

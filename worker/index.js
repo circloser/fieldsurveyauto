@@ -110,17 +110,22 @@ export class FormRoom extends DurableObject {
   submit(writeKey, entry) {
     if (!this.exists()) return { error: "없는 양식입니다.", status: 404 };
     if (!this._checkWrite(writeKey)) return { error: "링크의 키가 맞지 않습니다.", status: 403 };
-    if (this._meta("closed") === "1") return { error: "입력이 닫힌 양식입니다. 담당자에게 문의하세요.", status: 409 };
     const id = String(entry.id || "").slice(0, 64);
     if (!/^[A-Za-z0-9_-]{8,64}$/.test(id)) return { error: "기록 id 형식 오류", status: 400 };
     const dup = this.ctx.storage.sql.exec("SELECT seq FROM entries WHERE id = ?", id).toArray();
     if (dup.length) return { ok: true, seq: dup[0].seq, duplicate: true };
+    if (this._meta("closed") === "1") {
+      // 닫기 전에 기기에서 써 두고 신호가 없어 못 보낸 기록은 닫은 뒤 7일까지 받는다(기기 시계 1분 오차 허용)
+      const at = Date.parse(this._meta("closed_at") || ""), made = Date.parse(entry.created || "");
+      const before = at && made && made <= at + 60000 && Date.now() - at <= 7 * 86400000;
+      if (!before) return { error: "입력이 닫힌 양식입니다. 담당자에게 문의하세요.", status: 409 };
+    }
     const values = entry.values && typeof entry.values === "object" ? entry.values : {};
     const meta = entry.meta && typeof entry.meta === "object" ? entry.meta : {};
     const photos = entry.photos && typeof entry.photos === "object" ? entry.photos : {};
     const photoRows = [];
+    if (Object.keys(photos).length > MAX_PHOTOS) return { error: `사진은 기록 하나에 ${MAX_PHOTOS}장까지 보낼 수 있습니다.`, status: 413 };
     for (const [field, dataUrl] of Object.entries(photos)) {
-      if (photoRows.length >= MAX_PHOTOS) break;
       const dec = decodeDataUrl(dataUrl);
       if (!dec || dec.bytes.byteLength > MAX_PHOTO_BYTES) return { error: `사진(${field})이 너무 크거나 형식이 맞지 않습니다.`, status: 400 };
       photoRows.push([field, dec.mime, dec.bytes.buffer]);
@@ -152,6 +157,7 @@ export class FormRoom extends DurableObject {
     }
     const total = this.ctx.storage.sql.exec("SELECT COUNT(*) AS n, COALESCE(MAX(seq), 0) AS last FROM entries").one();
     return { entries, total: total.n, last_seq: total.last, closed: this._meta("closed") === "1",
+             closed_at: this._meta("closed_at") || null,
              definition: JSON.parse(this._meta("definition")), created: this._meta("created") };
   }
 
@@ -182,6 +188,8 @@ export class FormRoom extends DurableObject {
   setClosed(adminKey, closed) {
     if (!this.exists()) return { error: "없는 양식입니다.", status: 404 };
     if (!this._checkAdmin(adminKey)) return { error: "관리 키가 맞지 않습니다.", status: 403 };
+    if (closed && this._meta("closed") !== "1") this._setMeta("closed_at", new Date().toISOString());
+    if (!closed) this._setMeta("closed_at", "");
     this._setMeta("closed", closed ? "1" : "0");
     return { ok: true, closed: !!closed };
   }
@@ -203,6 +211,11 @@ export default {
     let m;
     try {
       if (path === "/api/forms" && request.method === "POST") return await createForm(request, env, url);
+      if (path === "/f/sw.js") {                // 신호 없는 현장에서도 양식을 다시 열게 — 입력 페이지·쪽 그림을 기기에 보관
+        return new Response(SW_SCRIPT, { headers: { "content-type": "text/javascript; charset=utf-8", "cache-control": "no-cache", "x-content-type-options": "nosniff" } });
+      }
+      if (path === "/f/icon.svg") return new Response(ICON_SVG, { headers: { "content-type": "image/svg+xml", "cache-control": "public, max-age=604800" } });
+      if ((m = /^\/f\/([a-z0-9]{6,32})\/manifest$/.exec(path))) return await formManifest(env, m[1], url);
       if ((m = /^\/f\/([a-z0-9]{6,32})\/?$/.exec(path))) return await formPage(env, m[1], url);
       if ((m = /^\/api\/forms\/([a-z0-9]{6,32})(?:\/(.*))?$/.exec(path))) return await formApi(request, env, m[1], m[2] || "", url);
     } catch (e) {
@@ -289,7 +302,7 @@ async function formPage(env, id, url) {
   const headers = {
     "content-type": "text/html; charset=utf-8",
     "cache-control": "no-store",
-    "content-security-policy": "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; form-action 'none'; base-uri 'none'",
+    "content-security-policy": "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; worker-src 'self'; child-src 'self'; manifest-src 'self'; form-action 'none'; base-uri 'none'",
     "x-content-type-options": "nosniff",
     "referrer-policy": "no-referrer",
   };
@@ -297,26 +310,106 @@ async function formPage(env, id, url) {
     return new Response(shellHtml("오토다타 입력 양식", `<div class="card"><h1>양식을 열 수 없습니다</h1><p>${escapeHtml(r.error)}</p><p class="muted">링크를 보낸 담당자에게 확인해 주세요.</p></div>`),
       { status: r.status || 400, headers });
   }
-  const payload = JSON.stringify({ id, key: url.searchParams.get("k"), definition: r.definition, closed: r.closed, pages: r.pages || [] }).replace(/</g, "\\u003c");
-  return new Response(shellHtml(r.definition.title || "오토다타 입력 양식", FORM_BODY, `window.__FORM__ = ${payload};` + FORM_SCRIPT, FORM_VIEW), { headers });
+  const key = url.searchParams.get("k") || "";
+  const payload = JSON.stringify({ id, key, definition: r.definition, closed: r.closed, pages: r.pages || [] }).replace(/</g, "\\u003c");
+  const head = `<link rel="manifest" href="/f/${id}/manifest?k=${encodeURIComponent(key)}"><meta name="theme-color" content="#1e2126">`;
+  return new Response(shellHtml(r.definition.title || "오토다타 입력 양식", FORM_BODY, `window.__FORM__ = ${payload};` + FORM_SCRIPT, FORM_VIEW, head), { headers });
 }
+
+/** 홈 화면에 추가(앱처럼 열기) — 이 양식 링크를 시작 주소로. 입력 키가 맞을 때만. */
+async function formManifest(env, id, url) {
+  const key = url.searchParams.get("k") || "";
+  const r = await env.FORMS.getByName(id).getPublic(key);
+  if (r.error) return bad(r.error, r.status);
+  const title = String(r.definition.title || "오토다타 입력").slice(0, 60);
+  return json({
+    id: `/f/${id}`, name: title, short_name: title.slice(0, 12), start_url: `/f/${id}?k=${encodeURIComponent(key)}`, scope: "/f/",
+    display: "standalone", background_color: "#e6e9e2", theme_color: "#1e2126", lang: "ko",
+    icons: [{ src: "/f/icon.svg", sizes: "any", type: "image/svg+xml", purpose: "any" }],
+  }, 200, { "content-type": "application/manifest+json; charset=utf-8" });
+}
+
+const ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#4e9f2f"/><text x="32" y="42" font-family="Arial,Helvetica,sans-serif" font-size="26" font-weight="700" fill="#fff" text-anchor="middle">AD</text></svg>`;
+
+// 서비스 워커(범위 /f/) — 입력 페이지는 '네트워크 먼저, 안 되면 보관본', 쪽 그림은 '보관본 먼저'.
+// 기록 보내기(POST)는 건드리지 않는다(보내지 못한 기록은 페이지가 기기 저장소의 대기열로 관리).
+const SW_SCRIPT = String.raw`
+const CACHE = "autodata-forms-v1";
+const OFFLINE = '<!DOCTYPE html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
+  + '<title>오토다타 입력 양식</title><body style="font-family:sans-serif;padding:24px;line-height:1.6;background:#f2f5ee">'
+  + '<h2>신호가 없어 양식을 열 수 없습니다</h2><p>이 양식은 아직 이 기기에 저장되지 않았습니다. 신호가 있는 곳에서 링크를 한 번 열어 두면, 그다음부터는 신호가 없어도 열립니다.</p>'
+  + '<p><button onclick="location.reload()" style="font-size:16px;padding:10px 16px">다시 시도</button></p></body></html>';
+self.addEventListener("install", () => self.skipWaiting());
+self.addEventListener("activate", (e) => e.waitUntil(self.clients.claim()));
+const isPage = (u) => /^\/f\/[a-z0-9]{6,32}\/?$/.test(u.pathname);
+const isImg = (u) => /^\/api\/forms\/[a-z0-9]{6,32}\/pages\/\d{1,3}$/.test(u.pathname);
+function late(ms) { return new Promise((_, rej) => setTimeout(() => rej(new Error("timeout")), ms)); }
+self.addEventListener("fetch", (e) => {
+  const req = e.request;
+  if (req.method !== "GET") return;
+  const u = new URL(req.url);
+  if (u.origin !== self.location.origin) return;
+  if (isPage(u)) {
+    // 새 판을 받으면 보관본을 바꾸고, 없는 양식·키가 틀린 링크(403·404)면 보관본을 지운다.
+    // 보관본이 있을 때만 6초를 기다리고, 없으면 신호가 약해도 끝까지 기다린다.
+    let copy = null;
+    const net = fetch(req).then((res) => { copy = res.ok ? res.clone() : null; return res; });
+    e.waitUntil(net.then(async (res) => {
+      const c = await caches.open(CACHE);
+      if (copy) await c.put(u.href, copy); else if (res.status === 403 || res.status === 404) await c.delete(u.href);
+    }).catch(() => {}));
+    e.respondWith((async () => {
+      const cached = await (await caches.open(CACHE)).match(u.href);
+      if (!cached) { try { return await net; } catch (err) { return new Response(OFFLINE, { status: 503, headers: { "content-type": "text/html; charset=utf-8" } }); } }
+      try { return await Promise.race([net, late(6000)]); } catch (err) { return cached; }
+    })());
+  } else if (isImg(u)) {
+    e.respondWith((async () => {
+      const c = await caches.open(CACHE);
+      const hit = await c.match(u.href);
+      if (hit) return hit;
+      const res = await fetch(req);
+      if (res.ok) await c.put(u.href, res.clone());
+      return res;
+    })());
+  }
+});
+self.addEventListener("message", (e) => {
+  const d = e.data || {};
+  if (d.type !== "cache" || !Array.isArray(d.urls)) return;
+  e.waitUntil((async () => {
+    const c = await caches.open(CACHE);
+    let ok = 0;
+    for (const raw of d.urls.slice(0, 40)) {
+      const href = new URL(raw, self.location.origin).href;
+      try {
+        if (await c.match(href)) { ok++; continue; }
+        const r = await fetch(href);
+        if (r.ok) { await c.put(href, r); ok++; }
+      } catch (x) {}
+    }
+    if (e.source) e.source.postMessage({ type: "cached", ok, total: d.urls.length });
+  })());
+});
+`;
 
 function escapeHtml(s) {
   return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 }
 
-function shellHtml(title, body, script = "", outside = "") {
+function shellHtml(title, body, script = "", outside = "", head = "") {
   return `<!DOCTYPE html>
 <html lang="ko">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
 <title>${escapeHtml(title)}</title>
+<link rel="icon" href="/f/icon.svg" type="image/svg+xml">${head}
 <style>
   :root { --ink:#1e2126; --line:#dfe5da; --muted:#6b7480; --green:#4e9f2f; --green-dark:#3f8425; --lime:#7dc242; --soft:#eef7e5; --warn:#fff4d6; --err:#ffe3e3; --pen:#173f9c; }
   * { box-sizing: border-box; }
   body { margin:0; background:#f2f5ee; color:var(--ink); font-family:-apple-system, "Malgun Gothic", "Apple SD Gothic Neo", "Noto Sans KR", sans-serif; font-size:16px; line-height:1.5; word-break:keep-all; }
-  .band { background:#1e2126; color:#fff; padding:14px 16px calc(14px + env(safe-area-inset-top)); position:sticky; top:0; z-index:5; }
+  .band { background:#1e2126; color:#fff; padding:calc(14px + env(safe-area-inset-top)) 16px 14px; position:sticky; top:0; z-index:5; }
   .band h1 { font-size:17px; margin:0; font-weight:700; }
   .band .tag { font-size:12px; color:#aeb6ad; margin-top:2px; }
   .wrap { max-width:640px; margin:0 auto; padding:12px 12px 120px; }
@@ -345,15 +438,21 @@ function shellHtml(title, body, script = "", outside = "") {
   table.tbl th, table.tbl td { border:1px solid var(--line); padding:4px; vertical-align:top; }
   table.tbl th { background:#f6f8f3; font-weight:600; text-align:left; font-size:12px; }
   table.tbl input { padding:8px; border-radius:6px; }
-  .row-x { border:none; background:none; color:#c92a2a; font-size:16px; cursor:pointer; }
+  .row-x { border:none; background:none; color:#c92a2a; font-size:20px; min-width:40px; min-height:40px; cursor:pointer; touch-action:manipulation; }
   .bar { position:fixed; left:0; right:0; bottom:0; background:#fff; border-top:1px solid var(--line); padding:10px 12px calc(10px + env(safe-area-inset-bottom)); display:flex; gap:8px; align-items:center; z-index:5; }
   .bar .btn { flex:1; }
   .status { font-size:13px; padding:8px 10px; border-radius:10px; margin:0 0 10px; }
   .status.ok { background:var(--soft); color:#2f6e18; }
   .status.warn { background:var(--warn); color:#7a5b00; }
   .status.err { background:var(--err); color:#b42323; }
-  .hist { font-size:13px; list-style:none; padding:0; margin:0; }
-  .hist li { padding:6px 0; border-bottom:1px solid var(--line); display:flex; justify-content:space-between; gap:8px; }
+  .hist { font-size:14px; list-style:none; padding:0; margin:0; }
+  .hist li { padding:8px 0; border-bottom:1px solid var(--line); display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; }
+  .hist .muted { margin-left:4px; }
+  .hbtns { display:flex; gap:6px; flex-wrap:wrap; }
+  .hsend { font-size:14px; margin:0 0 8px; display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+  .hfail { background:var(--err); color:#b42323; border-radius:10px; padding:10px 12px; margin:0 0 8px; font-size:14px; display:flex; flex-direction:column; gap:6px; }
+  .hwait { background:var(--warn); color:#7a5b00; border-radius:10px; padding:10px 12px; margin:0 0 8px; font-size:14px; }
+  .tact { margin-left:10px; border:1px solid currentColor; background:#fff; color:inherit; border-radius:8px; padding:6px 10px; font:inherit; font-weight:700; cursor:pointer; }
   .gps { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
   .gps span { font-size:13px; color:var(--muted); }
   .req { color:#c92a2a; font-weight:700; margin-left:2px; }
@@ -384,7 +483,11 @@ function shellHtml(title, body, script = "", outside = "") {
   .vtitle { flex:1; min-width:0; font-weight:700; font-size:15px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   .vprog { font-size:12px; color:#cfd6cc; white-space:nowrap; font-variant-numeric:tabular-nums; }
   .vprog b { color:#ff9b9b; font-weight:700; }
-  .vtb { flex:none; border:1px solid #4a5058; background:#2b3036; color:#fff; border-radius:8px; padding:6px 9px; font:inherit; font-size:13px; line-height:1.2; cursor:pointer; white-space:nowrap; }
+  .vtb { flex:none; min-height:40px; border:1px solid #4a5058; background:#2b3036; color:#fff; border-radius:9px; padding:8px 11px; font:inherit; font-size:14px; line-height:1.2; cursor:pointer; white-space:nowrap; touch-action:manipulation; }
+  .vtb.alert { background:#c92a2a; border-color:#ff8787; }
+  @media (max-width: 380px) { .vtitle { display:none; } .vprog { flex:1; } }
+  .vnet { flex:none; font-size:12px; font-weight:700; color:#1e2126; background:#ffd43b; border-radius:6px; padding:3px 7px; white-space:nowrap; }
+  #vapp button { touch-action:manipulation; }
   .vview { position:relative; flex:1; min-height:0; overflow:hidden; touch-action:none; user-select:none; -webkit-user-select:none; -webkit-touch-callout:none; cursor:grab; }
   .vview.drag { cursor:grabbing; }
   .vstage { position:absolute; left:0; top:0; transform-origin:0 0; }
@@ -394,7 +497,7 @@ function shellHtml(title, body, script = "", outside = "") {
   .vpage img { position:absolute; left:0; top:0; width:100%; height:100%; pointer-events:none; -webkit-user-drag:none; user-select:none; }
   .vpno { position:absolute; left:2px; top:-24px; font-size:15px; color:#59615a; font-weight:700; }
   .vb { position:absolute; display:flex; align-items:center; padding:0 .22em; color:var(--pen); font-weight:600; line-height:1.15; overflow:hidden; white-space:nowrap; border-radius:2px;
-        background:rgba(56,132,255,.08); box-shadow:inset 0 0 0 1.5px rgba(56,120,220,.30); }
+        background:rgba(56,132,255,.08); box-shadow:inset 0 0 0 1.5px rgba(56,120,220,.45); }
   .vb.has { background:rgba(255,255,255,.9); box-shadow:inset 0 0 0 1.5px rgba(56,120,220,.16); }
   .vb.mk, .vb.mk.has, .vb.vtable { background:rgba(56,132,255,.05); }
   .vb.vtable { box-shadow:inset 0 0 0 1.5px rgba(56,120,220,.18); }
@@ -414,7 +517,7 @@ function shellHtml(title, body, script = "", outside = "") {
   .vmk.circle.on { border:3px solid var(--pen); border-radius:50%; }
   .vmore { position:absolute; right:3px; bottom:3px; background:var(--pen); color:#fff; font-size:15px; font-weight:700; padding:1px 7px; border-radius:8px; z-index:4; }
   .vzoom { position:absolute; right:10px; bottom:10px; display:flex; flex-direction:column; gap:6px; z-index:6; }
-  .vzoom button { width:42px; height:42px; border-radius:10px; border:1px solid #c9cfc4; background:rgba(255,255,255,.95); font-size:20px; color:var(--ink); cursor:pointer; box-shadow:0 1px 3px rgba(0,0,0,.15); touch-action:manipulation; }
+  .vzoom button { width:48px; height:48px; border-radius:10px; border:1px solid #c9cfc4; background:rgba(255,255,255,.95); font-size:20px; color:var(--ink); cursor:pointer; box-shadow:0 1px 3px rgba(0,0,0,.15); touch-action:manipulation; }
   .vhelp { position:absolute; left:10px; bottom:10px; right:66px; font-size:12.5px; color:#3d4540; background:rgba(255,255,255,.92); padding:6px 10px; border-radius:8px; pointer-events:none; z-index:5; }
   .vtoast { position:absolute; left:50%; top:10px; transform:translateX(-50%); width:max-content; max-width:92%; padding:8px 12px; border-radius:10px; font-size:14px; z-index:7; box-shadow:0 2px 10px rgba(0,0,0,.18); }
   .vtoast.ok { background:#eef7e5; color:#2f6e18; } .vtoast.warn { background:#fff4d6; color:#7a5b00; } .vtoast.err { background:#ffe3e3; color:#b42323; }
@@ -424,8 +527,8 @@ function shellHtml(title, body, script = "", outside = "") {
   .vmid { flex:1; min-width:0; display:flex; flex-direction:column; gap:6px; }
   .vlabel { font-size:15px; display:flex; align-items:baseline; gap:6px; flex-wrap:wrap; line-height:1.3; }
   .vlabel b { font-weight:700; }
-  .vpos { font-size:12px; color:var(--muted); font-variant-numeric:tabular-nums; }
-  .vhint { font-size:12px; color:var(--muted); }
+  .vpos { font-size:13px; color:var(--muted); font-variant-numeric:tabular-nums; }
+  .vhint { font-size:13px; color:var(--muted); }
   .vctl input[type=text], .vctl input[type=number], .vctl textarea, .vctl input[type=date], .vctl input[type=time], .vctl input[type=datetime-local] { font-size:17px; padding:9px 11px; }
   .vctl textarea { min-height:0; resize:none; }
   .vrow { display:flex; gap:6px; align-items:center; }
@@ -449,9 +552,21 @@ function shellHtml(title, body, script = "", outside = "") {
   .vdrawer[hidden] { display:none; }
   .vdr-in { background:#fff; width:100%; max-height:70%; overflow:auto; border-radius:14px 14px 0 0; padding:12px 14px calc(14px + env(safe-area-inset-bottom)); }
   .vdr-h { display:flex; justify-content:space-between; align-items:center; margin:0 0 8px; }
+  .vtop, .vpanel, .vbar { padding-left:max(10px, env(safe-area-inset-left)); padding-right:max(10px, env(safe-area-inset-right)); }
   @media (min-width: 900px) {
     .vpanel { padding-left:max(12px, calc(50% - 440px)); padding-right:max(12px, calc(50% - 440px)); }
     .vbar { padding-left:max(12px, calc(50% - 440px)); padding-right:max(12px, calc(50% - 440px)); }
+  }
+  /* 휴대전화 가로 — 그림은 왼쪽, 입력 창은 오른쪽(세로로 쌓으면 자판이 열릴 때 그림 자리가 없다) */
+  @media (orientation: landscape) and (max-height: 540px) {
+    #vapp { display:grid; grid-template-columns:minmax(0, 1fr) min(380px, 46vw); grid-template-rows:auto minmax(0, 1fr) auto; }
+    #vapp[hidden] { display:none; }
+    .vtop { grid-column:1 / -1; }
+    .vview { grid-column:1; grid-row:2 / 4; }
+    .vpanel { grid-column:2; grid-row:2; border-top:none; border-left:1px solid var(--line); box-shadow:none; overflow:auto; padding-left:6px; }
+    .vbar { grid-column:2; grid-row:3; border-left:1px solid var(--line); padding-left:8px; }
+    body.kbd .vtop { display:none; }
+    .vnav { min-height:56px; }
   }
 </style>
 </head>
@@ -470,7 +585,7 @@ const FORM_BODY = `
 <form id="form" class="card" autocomplete="off"></form>
 <div class="card">
   <div class="sec" style="margin-top:0">보낸 기록</div>
-  <ul id="hist" class="hist muted"><li>아직 없음</li></ul>
+  <div id="hist"></div>
 </div>
 <div class="bar">
   <button class="btn ghost small" type="button" id="resetBtn">새로 쓰기</button>
@@ -483,6 +598,7 @@ const FORM_VIEW = `
   <div class="vtop">
     <div class="vtitle" id="vTitle"></div>
     <span class="vprog" id="vProg"></span>
+    <span class="vnet" id="vNet" hidden>신호 없음</span>
     <button type="button" class="vtb" id="vGps" hidden>📍 위치</button>
     <button type="button" class="vtb" id="vHistBtn">보낸 기록</button>
     <button type="button" class="vtb" id="vListBtn">☰ 목록</button>
@@ -519,7 +635,7 @@ const FORM_VIEW = `
     <button class="btn" type="button" id="vSend">기록 보내기</button>
   </div>
   <div class="vdrawer" id="vDrawer" hidden>
-    <div class="vdr-in"><div class="vdr-h"><b>보낸 기록</b><button type="button" class="vmini" id="vDrClose">닫기</button></div><ul id="vHist" class="hist muted"></ul></div>
+    <div class="vdr-in"><div class="vdr-h"><b>보낸 기록</b><button type="button" class="vmini" id="vDrClose">닫기</button></div><div id="vHist"></div></div>
   </div></div>`;
 
 const FORM_SCRIPT = String.raw`
@@ -542,10 +658,72 @@ const FORM_SCRIPT = String.raw`
   function today() { const d = new Date(); return d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate()); }
   function nowHM() { const d = new Date(); return pad(d.getHours()) + ":" + pad(d.getMinutes()); }
 
+  // ==================================================================== 기기 저장소
+  // 대기열·보내지 못한 기록·사진은 IndexedDB(수백 MB) — localStorage(약 5MB)는 사진 몇 장이면 찬다.
+  // IndexedDB 를 못 쓰는 브라우저(일부 앱 안 브라우저)는 localStorage 로(키 'autodata_' + k — 예전 대기열 키와 같다).
+  const IDB = (() => {
+    let dbp = null, worked = false;
+    function open() {
+      if (dbp) return dbp;
+      dbp = new Promise((res, rej) => {
+        if (!window.indexedDB) { rej(new Error("IndexedDB 없음")); return; }
+        const t = setTimeout(() => rej(new Error("기기 저장소가 응답하지 않습니다")), 5000);   // 열기가 멈추면 대기열이 멈추지 않게
+        const r = indexedDB.open("autodata", 1);
+        r.onupgradeneeded = () => r.result.createObjectStore("kv");
+        r.onsuccess = () => { clearTimeout(t); const db = r.result; db.onclose = () => { dbp = null; }; db.onversionchange = () => { db.close(); dbp = null; }; res(db); };
+        r.onerror = () => { clearTimeout(t); rej(r.error); };
+      });
+      dbp.catch(() => { dbp = null; });
+      return dbp;
+    }
+    async function tx(mode, fn, again) {
+      let db;
+      try { db = await open(); } catch (e) { throw Object.assign(e, { noIdb: !worked }); }
+      try {
+        const out = await new Promise((res, rej) => {
+          const t = db.transaction("kv", mode), req = fn(t.objectStore("kv"));
+          t.oncomplete = () => res(req ? req.result : undefined);
+          t.onerror = () => rej(t.error); t.onabort = () => rej(t.error || new Error("저장 취소"));
+        });
+        worked = true;
+        return out;
+      } catch (e) {
+        if (!again && e && e.name === "InvalidStateError") { dbp = null; return tx(mode, fn, true); }   // iOS: 연결이 끊긴 뒤 다시 열기
+        throw e;
+      }
+    }
+    return { get: (k) => tx("readonly", (st) => st.get(k)), set: (k, v) => tx("readwrite", (st) => st.put(v, k)), del: (k) => tx("readwrite", (st) => st.delete(k)) };
+  })();
+  const LS = (k) => "autodata_" + k;
+  const store = {
+    // IndexedDB 를 처음부터 못 쓰는 환경만 localStorage 로 대신한다. 쓰던 IndexedDB 가 잠깐 실패한 것이면 오류를 그대로 올려
+    // 부르는 쪽이 '빈 대기열'로 착각해 덮어쓰지 않게 한다.
+    async get(k, dflt) {
+      try { const v = await IDB.get(k); if (v !== undefined) return v; }
+      catch (e) { if (!e.noIdb) throw e; }
+      try { const s = localStorage.getItem(LS(k)); return s ? JSON.parse(s) : dflt; } catch (x) { return dflt; }
+    },
+    async list(k) {                                   // 목록 — IndexedDB 와 (쓰기 실패로 남은) localStorage 를 합친다
+      let a = [], b = [];
+      try { a = (await IDB.get(k)) || []; } catch (e) { if (!e.noIdb) throw e; }
+      try { b = JSON.parse(localStorage.getItem(LS(k)) || "[]"); } catch (x) {}
+      if (!b.length) return a;
+      const ids = new Set(a.map((x) => x.id));
+      return a.concat(b.filter((x) => !ids.has(x.id)));
+    },
+    async set(k, v, noLS) {                           // 저장했으면 true — 실패하면 부르는 쪽이 입력을 지우지 않는다. noLS: 사진처럼 큰 값은 localStorage 에 넣지 않는다
+      try { await IDB.set(k, v); try { localStorage.removeItem(LS(k)); } catch (x) {} return true; }
+      catch (e) { if (noLS) return false; try { localStorage.setItem(LS(k), JSON.stringify(v)); return true; } catch (x) { return false; } }
+    },
+    async del(k) { try { await IDB.del(k); } catch (e) {} try { localStorage.removeItem(LS(k)); } catch (x) {} },
+  };
+
   // ==================================================================== 값(두 화면 공통)
   // S.v[key]: 글·숫자·날짜는 문자열, 체크는 true/false, 고르기는 고른 선택지 배열, 표는 줄 배열(빈 줄 포함 — 종이의 줄 자리)
   // S.ot[key]: '직접 입력'을 골랐을 때 적은 글(고르지 않았으면 없음), S.photos[key]: 사진(dataURL)
-  const S = { v: {}, ot: {}, photos: {} };
+  // S.id: 이 기록의 id(쓰기 시작할 때 정해 임시 저장 — 다시 열어 보내도 서버가 같은 기록으로 안다), S.rep: 고쳐 보내는 원래 기록 id
+  // S.keep: 고칠 때 기기에 없는 원래 사진 칸(담당자 PC 가 원래 사진을 쓴다), S.drop: 고칠 때 지운 원래 사진 칸, S.orig: 원래 기록의 사진 칸
+  const S = { v: {}, ot: {}, photos: {}, id: null, rep: null, repT: "", keep: [], drop: [], orig: [] };
   let gps = null;
   const colsOf = (f) => (f.columns && f.columns.length ? f.columns : ["값"]);
   function tableArr(f) { if (!Array.isArray(S.v[f.key])) S.v[f.key] = []; return S.v[f.key]; }
@@ -576,30 +754,47 @@ const FORM_SCRIPT = String.raw`
     }
   }
   function filled(f) {
-    if (f.type === "image") return !!S.photos[f.key];
+    if (f.type === "image") return !!S.photos[f.key] || (!!S.rep && S.keep.includes(f.key));
+    if (f.type === "choice" && S.ot[f.key] !== undefined && !cellStr(S.ot[f.key])) return false;   // '직접 입력'을 골랐는데 비워 둠
     const v = valOf(f);
     return Array.isArray(v) ? v.length > 0 : (typeof v === "number" || v === true || !!v);
   }
-  function shown(f) {
+  function shown(f, depth) {                          // 조건 항목 — 조건을 건 항목이 숨어 있으면 이 항목도 숨긴다
     if (!f.show_if) return true;
     const b = byKey.get(f.show_if.field);
     if (!b) return true;
+    if ((depth || 0) < 5 && !shown(b, (depth || 0) + 1)) return false;
     const v = valOf(b);
     return Array.isArray(v) ? v.includes(f.show_if.value) : v === f.show_if.value;
   }
+  function hasContent() { return fields.some((f) => f.type !== "title" && filled(f)) || Object.keys(S.photos).length > 0; }
   function collect() {
     const values = {};
     for (const f of fields) if (f.type !== "title" && f.type !== "image" && shown(f)) values[f.key] = valOf(f);
     return values;
   }
-  // 쓰던 기록 임시 저장 — 화면이 꺼지거나 새로 고쳐도 이어 쓰기(사진은 크기 때문에 빼고)
+  // 쓰던 기록 임시 저장 — 화면이 꺼지거나 탭이 다시 열려도 이어 쓰기. 글·위치는 localStorage, 사진은 기기 저장소
   let draftT = null;
-  function saveDraft() { clearTimeout(draftT); draftT = setTimeout(() => { try { localStorage.setItem(DKEY, JSON.stringify({ v: S.v, ot: S.ot, t: Date.now() })); } catch (e) {} }, 300); }
+  function draftNow() {
+    clearTimeout(draftT);
+    try { localStorage.setItem(DKEY, JSON.stringify({ v: S.v, ot: S.ot, id: S.id, rep: S.rep, repT: S.repT, keep: S.keep, drop: S.drop, orig: S.orig, gps, t: Date.now() })); } catch (e) {}
+  }
+  function saveDraft() { if (!S.id) S.id = rid(16); clearTimeout(draftT); draftT = setTimeout(draftNow, 300); }
+  function savePhotos() { if (!S.id) S.id = rid(16); draftNow(); store.set("dp_" + F.id, { id: S.id, p: S.photos }, true); }
   function loadDraft() {
-    try { const d = JSON.parse(localStorage.getItem(DKEY) || "null"); if (d && d.v && typeof d.v === "object") { S.v = d.v; S.ot = d.ot || {}; return Object.keys(d.v).some((k) => { const f = byKey.get(k); return f && filled(f); }); } } catch (e) {}
+    try {
+      const d = JSON.parse(localStorage.getItem(DKEY) || "null");
+      if (d && d.v && typeof d.v === "object") {
+        S.v = d.v; S.ot = d.ot || {}; S.id = d.id || null; S.rep = d.rep || null; S.repT = d.repT || "";
+        S.keep = d.keep || []; S.drop = d.drop || []; S.orig = d.orig || [];
+        const any = !!S.rep || Object.keys(d.v).some((k) => { const f = byKey.get(k); return f && filled(f); });
+        if (d.gps && (any || Date.now() - (d.t || 0) < 3600000)) gps = d.gps;   // 쓴 것도 없이 오래된 위치는 다음 기록에 붙이지 않는다
+        return any;
+      }
+    } catch (e) {}
     return false;
   }
-  function clearDraft() { clearTimeout(draftT); try { localStorage.removeItem(DKEY); } catch (e) {} }
+  function clearDraft() { clearTimeout(draftT); try { localStorage.removeItem(DKEY); } catch (e) {} store.del("dp_" + F.id); }
 
   // ==================================================================== 화면 고르기
   // 조사표 그림이 쪽마다 다 올라와 있을 때만(예전 웹에서 만든 양식 등 그림이 빠진 양식은 목록 입력)
@@ -610,9 +805,15 @@ const FORM_SCRIPT = String.raw`
   let mode = viewOk ? "view" : "list";
   try { const m = localStorage.getItem(MKEY); if (viewOk && (m === "view" || m === "list")) mode = m; } catch (e) {}
 
-  function status(msg, kind, ms) {
-    if (mode === "view") return toast(msg, kind, ms);
+  function actBtn(act, after) {                       // 알림 안의 단추(되돌리기 등)
+    const b = document.createElement("button"); b.type = "button"; b.className = "tact"; b.textContent = act.label;
+    b.addEventListener("click", () => { after(); act.fn(); });
+    return b;
+  }
+  function status(msg, kind, ms, act) {
+    if (mode === "view") return toast(msg, kind, ms, act);
     const el = $("status"); if (!msg) { el.hidden = true; return; } el.hidden = false; el.className = "status " + (kind || "ok"); el.textContent = msg;
+    if (act) el.appendChild(actBtn(act, () => { el.hidden = true; }));
   }
 
   // ==================================================================== 목록 입력
@@ -659,7 +860,9 @@ const FORM_SCRIPT = String.raw`
       else if (f.type === "time") inner = labelHtml(f) + '<input type="time" data-k="' + k + '">';
       else if (f.type === "datetime") inner = labelHtml(f) + '<input type="datetime-local" data-k="' + k + '">';
       else if (f.type === "choice") inner = labelHtml(f, "gl") + (f.multiple ? '<div class="hint">여러 개 고를 수 있습니다</div>' : "") + choiceHtml(f);
-      else if (f.type === "image") inner = labelHtml(f) + '<div class="photo"><img data-prev="' + k + '" alt=""><label class="btn ghost small pbtn">📷 사진 찍기/고르기<input type="file" accept="image/*" capture="environment" data-photo="' + k + '" hidden></label></div>';
+      else if (f.type === "image") inner = labelHtml(f) + '<div class="photo"><img data-prev="' + k + '" alt="">'
+        + '<label class="btn ghost small pbtn">📷 촬영<input type="file" accept="image/*" capture="environment" data-photo="' + k + '" hidden></label>'
+        + '<label class="btn ghost small pbtn">🖼 앨범<input type="file" accept="image/*" data-photo="' + k + '" hidden></label></div>';
       else if (f.type === "table") {
         inner = labelHtml(f) + '<table class="tbl" data-table="' + k + '"><thead><tr>' + colsOf(f).map((c) => "<th>" + esc(c) + "</th>").join("") + '<th></th></tr></thead><tbody></tbody></table><button type="button" class="btn ghost small" data-addrow="' + k + '" style="margin-top:6px">＋ 줄 추가</button>';
       } else {
@@ -701,7 +904,7 @@ const FORM_SCRIPT = String.raw`
     tr.innerHTML = colsOf(f).map((c) => ct[c] === "number"
       ? '<td><input type="number" inputmode="decimal" step="any" data-col="' + esc(c) + '"></td>'
       : '<td><input type="text" data-col="' + esc(c) + '"></td>').join("") + '<td><button type="button" class="row-x" title="줄 삭제">✕</button></td>';
-    tr.querySelector(".row-x").addEventListener("click", () => { tr.remove(); readList(f); });
+    tr.querySelector(".row-x").addEventListener("click", () => undoable("줄을 지웠습니다.", key, () => { tr.remove(); readList(f); }));
     tb.appendChild(tr);
   }
   function fillList() {
@@ -876,6 +1079,7 @@ const FORM_SCRIPT = String.raw`
     } else if (f.type === "image") {
       E.box.textContent = "";
       if (S.photos[f.key]) { const im = document.createElement("img"); im.alt = ""; im.src = S.photos[f.key]; E.box.appendChild(im); }
+      else if (S.rep && S.keep.includes(f.key)) E.box.textContent = "원래 사진";
     } else if (f.type === "check") {
       if (E.sq) { E.sq.classList.toggle("on", valOf(f)); E.box.textContent = ""; }
       else E.box.textContent = valOf(f) ? "√" : "";
@@ -893,7 +1097,7 @@ const FORM_SCRIPT = String.raw`
   }
   function drawAll() { if (!V.built) return; for (const f of NAV) drawField(f); markCur(); progress(); }
   function progress() {
-    const live = NAV.filter(shown);
+    const live = NAV.filter((x) => shown(x));
     const done = live.filter(filled).length, need = live.filter((f) => f.required && f.type !== "check" && !filled(f)).length;
     $("vProg").innerHTML = done + "/" + live.length + (need ? " · <b>필수 " + need + "</b>" : "");
   }
@@ -936,11 +1140,13 @@ const FORM_SCRIPT = String.raw`
     if (f.type === "table" && it.cells && cur.row < it.cells.rows.length) { const ry = it.cells.rows[cur.row], cx = it.cells.cols[cur.col] || it.cells.cols[0]; r = [cx[0], ry[0], cx[1], ry[1]]; }
     return rectPx(P, r);
   }
-  function ensureVisible(anim, noZoom) {
+  // 칸이 작게 보이면 읽을 만큼 키운다 — ‹ › 로 옮길 때는 18px 미만이면 24px 로, 칸을 눌렀을 때는 14px 미만이면 22px 로
+  const NAV_MIN = 18, NAV_TO = 24, TAP_MIN = 14, TAP_TO = 22;
+  function ensureVisible(anim, noZoom, minPx, toPx) {
     const R = curRect(); if (!R) return;
-    const { w, h } = vsize(), m = 26;
-    if (!noZoom && (R.y1 - R.y0) * V.s < 9) {          // ‹ › 로 옮길 때 칸이 아주 작게 보이면(9px 미만) 칸 높이 16px 정도로 조금 키운다 — 확대는 손가락으로
-      V.s = clampS(16 / (R.y1 - R.y0));
+    const { w, h } = vsize(), m = 26, ch = R.y1 - R.y0;
+    if (!noZoom && ch * V.s < (minPx || NAV_MIN)) {
+      V.s = clampS(Math.min((toPx || NAV_TO) / ch, (w - 2 * m) / Math.max(1, R.x1 - R.x0)) || V.s);   // 칸 폭이 화면을 넘지 않게
       V.tx = w / 2 - ((R.x0 + R.x1) / 2) * V.s; V.ty = h / 2 - ((R.y0 + R.y1) / 2) * V.s;
     } else {
       const x0 = R.x0 * V.s + V.tx, x1 = R.x1 * V.s + V.tx, y0 = R.y0 * V.s + V.ty, y1 = R.y1 * V.s + V.ty;
@@ -1003,11 +1209,11 @@ const FORM_SCRIPT = String.raw`
   function tap(x, y) {
     const vs = vsize(), px = x - vs.left, py = y - vs.top, now = Date.now();
     if (lastTap && now - lastTap.t < 330 && Math.hypot(px - lastTap.x, py - lastTap.y) < 30) {   // 두 번 누르기 — 확대 ↔ 폭 맞춤
-      lastTap = null;
-      if (V.s < fitS() * 1.7) zoomAt(fitS() * 2.6, px, py, true); else fitWidth(true);
+      const s0 = lastTap.s0; lastTap = null;
+      if (s0 < fitS() * 1.7) zoomAt(fitS() * 2.6, px, py, true); else fitWidth(true);   // 첫 탭이 작은 칸을 확대했어도 그 전 배율로 판단
       return;
     }
-    lastTap = { t: now, x: px, y: py };
+    lastTap = { t: now, x: px, y: py, s0: V.s };
     // 지금 화면에 그려진 자리로 계산(이동 애니메이션 중에 눌러도 손가락 아래 칸이 골라지게)
     const sr = stage.getBoundingClientRect(), s = sr.width / BASE || V.s;
     pick((x - sr.left) / s, (y - sr.top) / s);
@@ -1025,10 +1231,20 @@ const FORM_SCRIPT = String.raw`
     if (!shown(f)) { const b = byKey.get(f.show_if.field); toast("'" + ((b && b.label) || f.show_if.field) + "'에서 '" + f.show_if.value + "'를 고르면 쓰는 칸입니다.", "warn"); return; }
     if (f.type === "check" && i === cur.i) { S.v[f.key] = !valOf(f); changed(f); showPanel(); return; }   // 체크 칸은 한 번 더 누르면 바로 √
     go(i, best.h.row || 0, best.h.col || 0, { focus: true, pan: false });
+    if (best.h.table) return;                         // 표 전체 테두리를 누른 경우는 그대로
+    ensureVisible(true, false, TAP_MIN, TAP_TO);      // 작은 칸을 눌렀으면 그 칸으로 확대(잘못 고른 줄을 바로 알아보게)
   }
   $("vZin").addEventListener("click", () => { const { w, h } = vsize(); zoomAt(V.s * 1.5, w / 2, h / 2, true); hideHelp(); });
   $("vZout").addEventListener("click", () => { const { w, h } = vsize(); zoomAt(V.s / 1.5, w / 2, h / 2, true); hideHelp(); });
-  $("vFit").addEventListener("click", () => { fitWidth(true); hideHelp(); });
+  function fitPage(anim) {                            // 지금 칸이 있는 쪽 전체가 한 화면에(태블릿·가로 화면)
+    const it = NAV[cur.i] && itemOf(NAV[cur.i]), P = (it && pageOf(it)) || V.pages[0]; if (!P) return;
+    const { w, h } = vsize(), s = clampS(Math.min(fitS(), (h - 20) / P.h));
+    V.s = s; V.tx = (w - BASE * s) / 2; V.ty = 10 - P.top * s; clampT(); apply(anim);
+  }
+  $("vFit").addEventListener("click", () => {        // ⤢ : 폭 맞춤 ↔ 쪽 전체
+    if (Math.abs(V.s - fitS()) < 0.01) fitPage(true); else fitWidth(true);
+    hideHelp();
+  });
 
   // ---- 이전 · 다음
   function visible(i, dir) { while (i >= 0 && i < NAV.length && !shown(NAV[i])) i += dir; return i; }
@@ -1096,12 +1312,12 @@ const FORM_SCRIPT = String.raw`
   function changed(f) {
     saveDraft();
     drawField(f);
-    for (const d of NAV) if (d.show_if && d.show_if.field === f.key) drawField(d);   // 조건 항목 보이기·숨기기
+    for (const d of NAV) if (d.show_if) drawField(d);   // 조건 항목 보이기·숨기기(조건이 이어진 항목까지)
     progress();
   }
   function showPanel(focus) {
     const f = NAV[cur.i]; if (!f) return;
-    const live = NAV.filter(shown), pos = live.indexOf(f) + 1;
+    const live = NAV.filter((x) => shown(x)), pos = live.indexOf(f) + 1;
     $("vName").textContent = f.type === "table" ? (f.label || f.key) + " · " + (cur.row + 1) + "줄 · " + colsOf(f)[cur.col] : (f.label || f.key);
     $("vPos").textContent = pos + "/" + live.length;
     $("vReq").hidden = !f.required || f.type === "check";
@@ -1117,7 +1333,7 @@ const FORM_SCRIPT = String.raw`
         + (cur.row + 1 >= paperRows(f) ? '<span class="vhint">종이 칸보다 많은 줄은 조사표 PDF 의 표 아래에 작게 적힙니다</span>' : "");
       tools.addEventListener("click", (e) => {
         const a = e.target.dataset && e.target.dataset.a;
-        if (a === "clr") { const rows = tableArr(f); if (rows[cur.row]) rows[cur.row] = {}; changed(f); showPanel(); }
+        if (a === "clr") undoable((cur.row + 1) + "줄을 지웠습니다.", f.key, () => { const rows = tableArr(f); if (rows[cur.row]) rows[cur.row] = {}; changed(f); showPanel(); });
         if (a === "out") { const j = visible(cur.i + 1, 1); if (j < NAV.length) enter(j, 1, false); }
       });
       dyn.appendChild(tools);
@@ -1152,11 +1368,20 @@ const FORM_SCRIPT = String.raw`
       if (S.ot[f.key] !== undefined) { show("vRowText"); el = $("vText"); el.value = S.ot[f.key]; el.placeholder = "직접 적기"; $("vUnitT").textContent = ""; }
     } else if (f.type === "image") {
       const w = document.createElement("div"); w.className = "vphoto";
-      w.innerHTML = (S.photos[f.key] ? '<img alt="">' : "") + '<label class="btn ghost small">📷 ' + (S.photos[f.key] ? "다시 찍기/고르기" : "사진 찍기/고르기") + '<input type="file" accept="image/*" capture="environment" hidden></label>'
-        + (S.photos[f.key] ? '<button type="button" class="vmini" data-a="del">지우기</button>' : "");
-      if (S.photos[f.key]) w.querySelector("img").src = S.photos[f.key];
-      w.querySelector("input").addEventListener("change", (e) => takePhoto(f.key, e.target));
-      const del = w.querySelector('[data-a="del"]'); if (del) del.addEventListener("click", () => { delete S.photos[f.key]; changed(f); showPanel(); });
+      const has = !!S.photos[f.key], kept = !has && !!S.rep && S.keep.includes(f.key);
+      w.innerHTML = (has ? '<img alt="">' : (kept ? '<span class="vhint">원래 사진을 그대로 씁니다</span>' : ""))
+        + '<label class="btn ghost small">📷 ' + (has || kept ? "다시 촬영" : "촬영") + '<input type="file" accept="image/*" capture="environment" hidden></label>'
+        + '<label class="btn ghost small">🖼 앨범<input type="file" accept="image/*" hidden></label>'
+        + (has || kept ? '<button type="button" class="vmini" data-a="del">지우기</button>' : "");
+      if (has) w.querySelector("img").src = S.photos[f.key];
+      w.querySelectorAll("input").forEach((inp) => inp.addEventListener("change", (e) => takePhoto(f.key, e.target)));
+      const del = w.querySelector('[data-a="del"]');
+      if (del) del.addEventListener("click", () => undoable("사진을 지웠습니다.", f.key, () => {
+        delete S.photos[f.key];
+        S.keep = S.keep.filter((k) => k !== f.key);
+        if (S.rep && S.orig.includes(f.key) && !S.drop.includes(f.key)) S.drop.push(f.key);   // 고칠 때 지운 원래 사진 — 담당자 PC 에서도 뺀다
+        savePhotos(); changed(f); showPanel();
+      }));
       dyn.appendChild(w);
     } else {
       const multi = !!f.multiline;
@@ -1195,11 +1420,12 @@ const FORM_SCRIPT = String.raw`
 
   // ---- 알림 · 보낸 기록 · 위치
   let toastT = null;
-  function toast(msg, kind, ms) {
+  function toast(msg, kind, ms, act) {
     const t = $("vToast"); clearTimeout(toastT);
     if (!msg) { t.hidden = true; return; }
     t.hidden = false; t.className = "vtoast " + (kind || "ok"); t.textContent = msg;
-    toastT = setTimeout(() => { t.hidden = true; }, ms || (kind === "err" ? 6000 : 3500));
+    if (act) t.appendChild(actBtn(act, () => { t.hidden = true; }));
+    toastT = setTimeout(() => { t.hidden = true; }, ms || (kind === "err" ? 9000 : 3500));
   }
   $("vHistBtn").addEventListener("click", () => { hist(); $("vDrawer").hidden = false; });
   $("vDrClose").addEventListener("click", () => { $("vDrawer").hidden = true; });
@@ -1215,6 +1441,7 @@ const FORM_SCRIPT = String.raw`
     if (Math.abs(window.innerWidth - lastW) > 60) { maxH = 0; lastW = window.innerWidth; }
     maxH = Math.max(maxH, h);
     const app = $("vapp"); app.style.height = h + "px"; app.style.top = (vv ? vv.offsetTop : 0) + "px";
+    if (vv && vv.scale > 1.05) return;                // 화면 전체를 손가락으로 확대한 것 — 자판으로 보지 않는다
     document.body.classList.toggle("kbd", h < maxH * 0.78);
   }
   if (window.visualViewport) { window.visualViewport.addEventListener("resize", fitVV); window.visualViewport.addEventListener("scroll", fitVV); }
@@ -1255,14 +1482,28 @@ const FORM_SCRIPT = String.raw`
   // ==================================================================== 사진 · 위치 · 보내기 · 대기열
   async function takePhoto(key, inp) {
     const file = inp.files && inp.files[0]; if (!file) return;
+    inp.value = "";
     try {
       S.photos[key] = await shrink(file, 1280, 0.8);
+      if (S.drop) S.drop = S.drop.filter((k) => k !== key);
+      savePhotos();
       const f = byKey.get(key);
       if (mode === "view") { changed(f); showPanel(); }
       else { const im = q('img[data-prev="' + CSS.escape(key) + '"]'); if (im) im.src = S.photos[key]; const box = qk("data-f", key); if (box) box.classList.remove("missing"); }
     } catch (e) { status("사진을 읽지 못했습니다: " + e.message, "err"); }
   }
-  function shrink(file, max, qq) {
+  async function shrink(file, max, qq) {              // 원본을 다 풀지 않고 처음부터 작게 푼다(오래된 휴대전화에서 탭이 죽지 않게)
+    if (window.createImageBitmap) {
+      try {
+        const probe = await createImageBitmap(file);
+        const s = Math.min(1, max / Math.max(probe.width, probe.height)), w = Math.round(probe.width * s), h = Math.round(probe.height * s);
+        probe.close && probe.close();
+        const bm = s < 1 ? await createImageBitmap(file, { resizeWidth: w, resizeHeight: h, resizeQuality: "high" }) : await createImageBitmap(file);
+        const c = document.createElement("canvas"); c.width = w; c.height = h;
+        c.getContext("2d").drawImage(bm, 0, 0, w, h); bm.close && bm.close();
+        return c.toDataURL("image/jpeg", qq);
+      } catch (e) { /* 아래 방법으로 */ }
+    }
     return new Promise((res, rej) => {
       const url = URL.createObjectURL(file); const im = new Image();
       im.onload = () => {
@@ -1274,55 +1515,204 @@ const FORM_SCRIPT = String.raw`
       im.onerror = () => rej(new Error("이미지 형식")); im.src = url;
     });
   }
+
+  // 위치 — 계곡·숲에서는 한 번에 안 잡히므로 90초까지 계속 받으며 가장 정확한 값을 쓴다.
+  // 새 기록으로 넘어가면(보내기·새로 쓰기) 받던 것을 멈춘다 — 앞 지점의 좌표가 다음 기록에 붙지 않게(gpsGen).
+  let gpsWatch = null, gpsStopT = null, gpsGen = 0;
   function gpsSay(t, kind) { const o = $("gpsOut"); if (o) o.textContent = t; if (mode === "view") toast(t, kind || "ok"); }
+  function gpsLabel() { $("vGps").textContent = gps ? "📍 ±" + gps.acc + "m" : "📍 위치"; }
+  function stopGps() { if (gpsWatch !== null && navigator.geolocation) navigator.geolocation.clearWatch(gpsWatch); gpsWatch = null; clearTimeout(gpsStopT); }
   function getGps() {
     if (!navigator.geolocation) { gpsSay("이 기기에서 위치를 쓸 수 없습니다", "err"); return; }
-    gpsSay("위치 찾는 중…", "warn");
-    navigator.geolocation.getCurrentPosition((p) => {
-      gps = { lat: +p.coords.latitude.toFixed(6), lon: +p.coords.longitude.toFixed(6), acc: Math.round(p.coords.accuracy || 0) };
-      gpsSay("📍 " + gps.lat + ", " + gps.lon + " (±" + gps.acc + "m)", "ok");
-      $("vGps").textContent = "📍 위치 ✓";
-    }, (e) => gpsSay("위치를 얻지 못했습니다(" + e.message + ")", "err"), { enableHighAccuracy: true, timeout: 15000 });
+    if (gpsWatch !== null) { gpsSay("위치를 찾는 중입니다 — 하늘이 트인 곳에서 잠시 기다리세요", "warn"); return; }
+    gpsSay("위치 찾는 중… 하늘이 트인 곳에서 잠시 기다리세요", "warn");
+    const t0 = Date.now(), gen = ++gpsGen; let best = null;
+    gpsWatch = navigator.geolocation.watchPosition((p) => {
+      if (gen !== gpsGen) return;
+      const acc = Math.round(p.coords.accuracy || 9999);
+      if (!best || acc < best.acc) {
+        best = { lat: +p.coords.latitude.toFixed(6), lon: +p.coords.longitude.toFixed(6), acc, t: new Date(p.timestamp || Date.now()).toISOString() };
+        gps = best; if (!S.id) S.id = rid(16); draftNow(); gpsLabel();
+        gpsSay("📍 " + gps.lat + ", " + gps.lon + " (±" + acc + "m)" + (acc > 30 ? " — 더 정확해지는 중…" : ""), acc > 30 ? "warn" : "ok");
+      }
+      if (acc <= 15 || Date.now() - t0 > 90000) stopGps();
+    }, (e) => { if (gen === gpsGen && !best) { stopGps(); gpsSay("위치를 얻지 못했습니다(" + e.message + ") — 다시 눌러 보세요", "err"); } },
+    { enableHighAccuracy: true, timeout: 90000, maximumAge: 30000 });
+    gpsStopT = setTimeout(stopGps, 95000);
   }
-  function loadQ() { try { return JSON.parse(localStorage.getItem(QKEY) || "[]"); } catch (e) { return []; } }
-  function saveQ(qq) { try { localStorage.setItem(QKEY, JSON.stringify(qq)); } catch (e) { status("기기 저장 공간이 부족해 대기열에 넣지 못했습니다.", "err"); } }
-  function hist(item) {
-    let h = []; try { h = JSON.parse(localStorage.getItem(HKEY) || "[]"); } catch (e) {}
-    if (item) { h.unshift(item); h = h.slice(0, 30); try { localStorage.setItem(HKEY, JSON.stringify(h)); } catch (e) {} }
-    const qq = loadQ();
-    const html = (qq.map((e) => '<li><span>⏳ ' + esc(ftime(e.created)) + " · 전송 대기</span><span>" + esc(e.summary || "") + "</span></li>").join("")
-      + h.map((x) => '<li><span>✅ ' + esc(x.t) + "</span><span>" + esc(x.s) + "</span></li>").join("")) || "<li>아직 없음</li>";
+
+  // ---- 대기열(보낼 기록)과 보내지 못한 기록
+  // 목록(작은 색인)과 기록 내용(사진 포함, 기록마다 한 키)을 따로 둔다 — 한 건 보낼 때마다 사진 전체를 다시 쓰지 않게.
+  //   qi_<양식>: [{id, created, summary, rep, del}] · fi_<양식>: [{id, created, summary, rep, del, reason, at}] · qe_<기록 id>: 기록
+  // 같은 기기의 다른 탭(설치한 앱 포함)과도 겹치지 않게 Web Locks, 없으면 이 탭 안에서만 차례로.
+  const QI = "qi_" + F.id, FI = "fi_" + F.id, SKEY = "autodata_sender";
+  let qlock = Promise.resolve();
+  function withQ(fn) {
+    if (navigator.locks && navigator.locks.request) return navigator.locks.request("autodata_q_" + F.id, fn);
+    const p = qlock.then(fn); qlock = p.catch(() => {}); return p;
+  }
+  const loadQ = () => store.list(QI);
+  const loadF = () => store.list(FI);
+  const head = (e) => ({ id: e.id, created: e.created, summary: e.summary || "", rep: (e.meta || {}).replaces || "", del: !!(e.meta || {}).deleted });
+  function addQ(entry) {
+    return withQ(async () => {
+      if (!(await store.set("qe_" + entry.id, entry))) return -1;
+      const qq = await loadQ();
+      if (!qq.some((x) => x.id === entry.id)) qq.push(head(entry));
+      return (await store.set(QI, qq)) ? qq.length : -1;
+    });
+  }
+  function dropQ(id) { return withQ(async () => { await store.set(QI, (await loadQ()).filter((x) => x.id !== id)); await store.del("qe_" + id); }); }
+  function failQ(h, reason) {                       // 서버가 받지 않는 기록 — 버리지 않고 '보내지 못한 기록'으로 옮긴다
+    return withQ(async () => {
+      const ff = await loadF();
+      if (!ff.some((x) => x.id === h.id)) ff.push(Object.assign({}, h, { reason, at: new Date().toISOString() }));
+      if (await store.set(FI, ff)) await store.set(QI, (await loadQ()).filter((x) => x.id !== h.id));
+    });
+  }
+  function retryFailed() {
+    return withQ(async () => {
+      const ff = await loadF(); if (!ff.length) return;
+      const qq = await loadQ(), ids = new Set(qq.map((x) => x.id));
+      for (const x of ff) if (!ids.has(x.id)) qq.push({ id: x.id, created: x.created, summary: x.summary, rep: x.rep, del: x.del });
+      if (await store.set(QI, qq)) await store.set(FI, []);
+    }).then(() => flush(true));
+  }
+  async function saveFailed() {                     // 기록을 파일로 — 담당자에게 따로 전할 수 있게
+    const ff = await loadF(), qq = await loadQ(), out = { failed: [], waiting: [] };
+    for (const x of ff) out.failed.push({ reason: x.reason, at: x.at, entry: await store.get("qe_" + x.id, null) });
+    for (const x of qq) out.waiting.push(await store.get("qe_" + x.id, null));
+    const data = Object.assign({ form: F.id, title: def.title || "", saved: new Date().toISOString() }, out);
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([JSON.stringify(data)], { type: "application/json" }));
+    a.download = "오토다타_보내지못한기록_" + today() + ".json";
+    document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 2000);
+  }
+  async function migrateQ() {                       // 예전 판(localStorage 에 기록을 통째로) 대기열 → 기기 저장소
+    let old = []; try { old = JSON.parse(localStorage.getItem("autodata_q_" + F.id) || "[]"); } catch (e) {}
+    if (!Array.isArray(old) || !old.length) return;
+    const qq = await loadQ();
+    for (const e of old) {
+      if (!e || !e.id || qq.some((x) => x.id === e.id)) continue;
+      if (!(await store.set("qe_" + e.id, e))) return;
+      qq.push(head(e));
+    }
+    if (await store.set(QI, qq)) { try { localStorage.removeItem("autodata_q_" + F.id); } catch (e) {} }
+  }
+
+  // ---- 보낸 기록(이 기기) — 고쳐 보내기·지우기 요청에 쓰도록 쓴 값(sv·sot)·위치·사진 칸도 남긴다. 사진은 최근 10건만
+  function histList() { try { return JSON.parse(localStorage.getItem(HKEY) || "[]"); } catch (e) { return []; } }
+  function histSave(h) {
+    h = h.slice(0, 30);
+    for (let keep = h.length; keep >= 0; keep -= 5) {   // 기기 공간이 모자라면 오래된 기록의 값부터 덜어 낸다(마지막엔 모두)
+      const hh = h.map((x, i) => (i >= keep ? Object.assign({}, x, { sv: undefined, sot: undefined }) : x));
+      try { localStorage.setItem(HKEY, JSON.stringify(hh)); return; } catch (e) {}
+    }
+  }
+  async function remember(e) {
+    const m = e.meta || {};
+    let h = histList().filter((x) => x.id !== e.id);
+    const item = { id: e.id, t: ftime(e.created), created: e.created, s: e.summary || "", sender: m.sender || "", rep: m.replaces || "", del: !!m.deleted,
+                   gps: m.gps || null, pk: Object.keys(e.photos || {}).concat(e._keep || []), sv: e._sv, sot: e._sot };
+    if (m.replaces) h = h.map((x) => (x.id === m.replaces ? Object.assign({}, x, m.deleted ? { deleted: true } : { fixed: e.id }) : x));
+    h.unshift(item);
+    if (e.photos && Object.keys(e.photos).length) await store.set("ph_" + e.id, e.photos, true);
+    for (const old of h.slice(10)) if (old.ph !== false) { store.del("ph_" + old.id); old.ph = false; }
+    histSave(h);
+  }
+  function sender() { try { return localStorage.getItem(SKEY) || ""; } catch (e) { return ""; } }
+  function askSender(force) {
+    let asked = false; try { asked = localStorage.getItem(SKEY) !== null; } catch (e) {}
+    if (asked && !force) return;
+    const v = prompt("보낸 사람 이름을 적어 주세요 — 기록에 함께 남아 담당자가 누가 보냈는지 압니다(비워 두어도 됩니다).", sender());
+    if (v === null) { if (!asked) { try { localStorage.setItem(SKEY, ""); } catch (e) {} } return; }
+    try { localStorage.setItem(SKEY, v.trim().slice(0, 40)); } catch (e) {}
+    hist();
+  }
+  async function pendingFor() {                     // 고침·지우기 요청이 아직 대기 중인 원래 기록 id → 다시 고치면 기록이 둘이 된다
+    const [qq, ff] = await Promise.all([loadQ(), loadF()]);
+    return new Set(qq.concat(ff).map((x) => x.rep).filter(Boolean));
+  }
+  async function hist() {
+    let qq = [], ff = [];
+    try { [qq, ff] = await Promise.all([loadQ(), loadF()]); } catch (e) {}
+    const pend = new Set(qq.concat(ff).map((x) => x.rep).filter(Boolean));
+    const h = histList();
+    let html = '<div class="hsend">보낸 사람: <b>' + (sender() ? esc(sender()) : "이름 없음") + '</b> <button type="button" class="vmini" data-act="who">바꾸기</button></div>';
+    if (ff.length) html += '<div class="hfail"><b>⚠ 보내지 못한 기록 ' + ff.length + "건</b><div>" + esc(ff[ff.length - 1].reason || "") + '</div><div class="hbtns"><button type="button" class="vmini" data-act="retry">다시 보내기</button><button type="button" class="vmini" data-act="save">파일로 저장</button></div></div>';
+    if (qq.length) html += '<div class="hwait">⏳ 전송 대기 ' + qq.length + '건 — 신호가 잡히면 자동으로 보냅니다 <button type="button" class="vmini" data-act="flush">지금 보내기</button></div>';
+    html += '<ul class="hist">' + (h.map((x) => {
+      const ic = x.del ? "🗑" : (x.rep ? "✏️" : "✅");
+      const st = x.del ? " · 지우기 요청" : (x.deleted ? " · 지우기 요청함" : (x.fixed ? " · 고침" : (pend.has(x.id) ? " · 고침·지우기 대기 중" : (x.rep ? " · 고친 기록" : ""))));
+      const tools = !x.del && !x.deleted && !x.fixed && !pend.has(x.id) && x.sv ? '<span class="hbtns"><button type="button" class="vmini" data-act="edit" data-id="' + esc(x.id) + '">고치기</button><button type="button" class="vmini" data-act="delreq" data-id="' + esc(x.id) + '">지우기 요청</button></span>' : "";
+      return "<li><span>" + ic + " " + esc(x.t) + " " + esc(x.s || "") + '<span class="muted">' + esc(st) + "</span></span>" + tools + "</li>";
+    }).join("") || '<li class="muted">아직 없음</li>') + "</ul>";
     $("hist").innerHTML = html; $("vHist").innerHTML = html;
-    $("vHistBtn").textContent = "보낸 기록" + (h.length + qq.length ? " " + (h.length + qq.length) : "") + (qq.length ? " ⏳" : "");
+    $("vHistBtn").textContent = "보낸 기록" + (h.length ? " " + h.length : "") + (qq.length ? " ⏳" + qq.length : "") + (ff.length ? " ⚠" + ff.length : "");
+    $("vHistBtn").classList.toggle("alert", ff.length > 0);
   }
+  function onHistClick(e) {
+    const b = e.target.closest && e.target.closest("[data-act]"); if (!b) return;
+    const a = b.dataset.act, x = histList().find((y) => y.id === b.dataset.id);
+    if (a === "who") askSender(true);
+    else if (a === "flush") flush(true);
+    else if (a === "retry") retryFailed();
+    else if (a === "save") saveFailed();
+    else if (a === "edit") startEdit(x);
+    else if (a === "delreq") askDelete(x);
+  }
+  $("hist").addEventListener("click", onHistClick); $("vHist").addEventListener("click", onHistClick);
   function summary(values) {
     const first = NAV.find((f) => f.type === "text" && values[f.key]);
     return first ? String(values[first.key]).slice(0, 20) : "";
   }
+
+  // ---- 보내기
   async function post(entry) {
-    const r = await fetch(API, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(entry) });
+    const body = {}; for (const k of ["id", "client_id", "created", "values", "photos", "meta"]) body[k] = entry[k];
+    const txt = JSON.stringify(body);
+    const ac = window.AbortController ? new AbortController() : null;
+    const tm = ac ? setTimeout(() => ac.abort(), Math.min(600000, 45000 + txt.length / 8)) : null;   // 사진이 많으면 오래 기다린다(약 8KB/초 기준, 최대 10분)
+    let r;
+    try { r = await fetch(API, { method: "POST", headers: { "content-type": "application/json" }, body: txt, signal: ac ? ac.signal : undefined }); }
+    finally { clearTimeout(tm); }
     let d = {}; try { d = await r.json(); } catch (e) {}
     if ([400, 403, 404, 409, 413].includes(r.status)) throw Object.assign(new Error(d.error || ("오류 " + r.status)), { fatal: true });
     if (!r.ok) throw new Error(d.error || ("오류 " + r.status));
+    if (!d.ok) throw new Error("서버 응답을 확인하지 못했습니다");   // 와이파이 로그인 화면 등
     return d;
   }
-  function dropQ(id) { saveQ(loadQ().filter((x) => x.id !== id)); }   // 보낸 기록만 빼기(그사이 대기열에 들어온 새 기록은 그대로)
+  async function deliver(entry) {                   // 보내 보고, 신호가 없으면 대기열 — {r: "sent"|"queued"|"fatal"|"nostore"}
+    try { const d = await post(entry); await remember(entry); return { r: "sent", dup: !!d.duplicate }; }
+    catch (err) {
+      if (err.fatal) return { r: "fatal", msg: err.message };
+      const n = await addQ(entry);
+      return n < 0 ? { r: "nostore" } : { r: "queued", n };
+    }
+  }
   let flushing = false;
-  async function flush() {
-    if (flushing || !loadQ().length) return;
+  async function flush(manual) {
+    if (flushing) return;
     flushing = true;
+    let sent = 0, bad = 0;
     try {
-      status("대기 중인 기록 " + loadQ().length + "건을 보내는 중…", "warn");
-      for (let q = loadQ(); q.length; q = loadQ()) {
-        const e = q[0];
-        try { await post(e); dropQ(e.id); hist({ t: ftime(e.created), s: e.summary || "" }); }
+      let qq = await loadQ();
+      if (!qq.length) { if (manual) status("보낼 기록이 없습니다.", "ok"); return; }
+      status("대기 중인 기록 " + qq.length + "건을 보내는 중…", "warn");
+      for (; qq.length; qq = await loadQ()) {
+        const h = qq[0], e = await store.get("qe_" + h.id, null);
+        if (!e) { await failQ(h, "기기에서 기록 내용을 찾지 못했습니다"); bad++; continue; }
+        try { await post(e); await remember(e); await dropQ(h.id); sent++; }
         catch (err) {
-          if (err.fatal) { dropQ(e.id); status("보낼 수 없는 기록을 버렸습니다: " + err.message, "err"); continue; }
-          status("인터넷이 연결되면 자동으로 보냅니다 (대기 " + loadQ().length + "건)", "warn"); hist(); return;
+          if (err.fatal) { await failQ(h, err.message); bad++; continue; }
+          status("신호가 잡히면 자동으로 보냅니다 (대기 " + qq.length + "건)", "warn"); return;
         }
       }
-      status("대기 중이던 기록을 모두 보냈습니다.", "ok"); hist();
-    } finally { flushing = false; }
+      if (bad) status("보냈습니다 " + sent + "건 · ⚠ 보내지 못한 기록 " + bad + "건 — '보낸 기록'에서 다시 보내거나 파일로 저장하세요.", "err", 12000);
+      else status("대기 중이던 기록 " + sent + "건을 모두 보냈습니다.", "ok");
+    } catch (e) {
+      status("기기 저장소를 읽지 못했습니다 — 잠시 뒤 다시 시도합니다.", "warn");
+    } finally { flushing = false; hist(); }
   }
   function validate() {
     const miss = NAV.filter((f) => f.required && f.type !== "check" && shown(f) && !filled(f));
@@ -1339,6 +1729,7 @@ const FORM_SCRIPT = String.raw`
     return miss;
   }
   let sending = false;
+  function busy(on) { sending = on; $("sendBtn").disabled = on || !!F.closed; $("vSend").disabled = on || !!F.closed; }
   async function send() {
     if (sending) return;
     if (F.closed) { status("입력이 닫힌 양식입니다. 담당자에게 문의하세요.", "err"); return; }
@@ -1348,34 +1739,151 @@ const FORM_SCRIPT = String.raw`
     const any = Object.values(values).some((v) => v === true || typeof v === "number" || (typeof v === "string" && v) || (Array.isArray(v) && v.length));
     const photos = {};
     for (const [k, v] of Object.entries(S.photos)) { const f = byKey.get(k); if (!f || shown(f)) photos[k] = v; }   // 숨은 조건 항목의 사진은 빼고
-    if (!any && !Object.keys(photos).length) { status("입력한 내용이 없습니다.", "warn"); return; }
-    const entry = { id: rid(16), client_id: clientId, created: new Date().toISOString(), values, photos, meta: gps ? { gps } : {}, summary: summary(values) };
-    sending = true; $("sendBtn").disabled = true; $("vSend").disabled = true;
+    const kept = (S.keep || []).filter((k) => !photos[k]);
+    if (!any && !Object.keys(photos).length && !kept.length) { status("입력한 내용이 없습니다.", "warn"); return; }
+    if (Object.keys(photos).length > 8) { status("사진은 기록 하나에 8장까지 보낼 수 있습니다.", "err"); return; }
+    if (def.gps && !gps && !S.rep && !confirm("위치를 넣지 않았습니다. 위치 없이 보낼까요?\n(취소를 누르면 지금 위치를 찾습니다)")) { getGps(); return; }
+    askSender(false);
+    const meta = {};
+    if (gps) meta.gps = gps;
+    if (sender()) meta.sender = sender();
+    if (S.rep) meta.replaces = S.rep;
+    if (S.rep && S.drop && S.drop.length) meta.drop_photos = S.drop.slice();   // 고칠 때 지운 원래 사진
+    const fixing = !!S.rep;
+    const entry = { id: S.id || rid(16), client_id: clientId, created: new Date().toISOString(), values, photos, meta, summary: summary(values),
+                    _sv: JSON.parse(JSON.stringify(S.v)), _sot: JSON.parse(JSON.stringify(S.ot)), _keep: kept };
+    busy(true);
     try {
-      await post(entry);
-      hist({ t: ftime(entry.created), s: entry.summary });
-      reset();
-      status("보냈습니다. 다음 기록을 쓰세요.", "ok");
-    } catch (err) {
-      if (err.fatal) status(err.message, "err");
-      else { const qq = loadQ(); qq.push(entry); saveQ(qq); reset(); hist(); status("인터넷이 없어 이 기기에 저장했습니다 — 연결되면 자동으로 보냅니다 (대기 " + qq.length + "건)", "warn"); }
-    } finally { sending = false; $("sendBtn").disabled = !!F.closed; $("vSend").disabled = !!F.closed; }
+      let d = await deliver(entry);
+      if (d.r === "sent" && d.dup) {                  // 앞서 보낸 같은 기록(탭이 닫히기 직전에 들어간 것)이 이미 있다 — 지금 값으로 고쳐 보낸다
+        const again = Object.assign({}, entry, { id: rid(16), meta: Object.assign({}, meta, { replaces: entry.id }) });
+        d = await deliver(again);
+      }
+      if (d.r === "sent") { reset(); status(fixing ? "고친 기록을 보냈습니다." : "보냈습니다. 다음 기록을 쓰세요.", "ok"); }
+      else if (d.r === "queued") { reset(); status("신호가 없어 이 기기에 저장했습니다 — 신호가 잡히면 자동으로 보냅니다 (대기 " + d.n + "건)", "warn"); }
+      else if (d.r === "nostore") alert("기기에 저장하지 못했습니다 — 입력한 내용은 지우지 않았습니다.\n사진 수를 줄이거나 신호가 있는 곳에서 다시 보내세요.");
+      else status(d.msg, "err");
+    } catch (e) {
+      status("보내지 못했습니다(" + e.message + ") — 입력한 내용은 그대로 있습니다.", "err");
+    } finally { busy(false); hist(); }
+  }
+  async function askDelete(x) {                     // 보낸 기록을 지워 달라는 요청 — 담당자 PC 에서 그 기록이 빠진다
+    if (!x) return;
+    if ((await pendingFor()).has(x.id)) { status("이 기록의 고침·지우기 요청이 아직 대기 중입니다 — 보내진 뒤에 다시 하세요.", "warn"); return; }
+    if (!confirm("이 기록을 지워 달라고 요청할까요?\n" + x.t + " " + (x.s || "") + "\n(담당자 PC에서 이 기록이 빠집니다)")) return;
+    askSender(false);
+    const meta = { replaces: x.id, deleted: true }; if (sender()) meta.sender = sender();
+    const entry = { id: rid(16), client_id: clientId, created: new Date().toISOString(), values: {}, photos: {}, meta, summary: "지우기 요청: " + (x.s || x.t) };
+    const d = await deliver(entry);
+    if (d.r === "sent") status("지우기 요청을 보냈습니다.", "ok");
+    else if (d.r === "queued") status("신호가 없어 지우기 요청을 기기에 저장했습니다 — 신호가 잡히면 보냅니다.", "warn");
+    else if (d.r === "nostore") status("기기에 저장하지 못했습니다 — 신호가 있는 곳에서 다시 요청하세요.", "err");
+    else status(d.msg, "err");
+    hist();
+  }
+  async function startEdit(x) {                     // 보낸 기록 고치기 — 그 기록의 값·위치·사진을 불러와 고친 뒤 '고쳐 보내기'
+    if (!x || !x.sv) return;
+    if ((await pendingFor()).has(x.id)) { status("이 기록의 고침·지우기 요청이 아직 대기 중입니다 — 보내진 뒤에 다시 고치세요.", "warn"); return; }
+    if (hasContent() && !confirm("지금 쓰던 내용을 지우고 보낸 기록을 고칠까요?")) return;
+    stopGps(); gpsGen++;
+    S.v = JSON.parse(JSON.stringify(x.sv)); S.ot = JSON.parse(JSON.stringify(x.sot || {})); S.photos = {};
+    S.id = rid(16); S.rep = x.id; S.repT = x.t + (x.s ? " " + x.s : ""); S.drop = [];
+    gps = x.gps || null;                            // 위치는 처음 기록 그대로(사무실에서 고쳐도 바뀌지 않게)
+    const ph = await store.get("ph_" + x.id, null);
+    if (ph && typeof ph === "object") S.photos = Object.assign({}, ph);
+    S.keep = (x.pk || []).filter((k) => !S.photos[k]);   // 기기에 없는 원래 사진 — 담당자 PC 가 원래 기록의 사진을 그대로 쓴다
+    S.orig = (x.pk || []).slice();
+    draftNow(); savePhotos();
+    $("vDrawer").hidden = true;
+    editLabels(); refreshAll(false);
+    if (def.gps) gpsLabel();
+    status("보낸 기록(" + S.repT + ")을 고치는 중 — 고친 뒤 '고쳐 보내기'를 누르세요." + (S.keep.length ? " 사진을 다시 찍지 않으면 원래 사진이 그대로 쓰입니다." : ""), "warn", 8000);
+  }
+  function editLabels() {
+    const t = S.rep ? "고쳐 보내기" : "기록 보내기", r = S.rep ? "고치기 취소" : "새로 쓰기";
+    $("sendBtn").textContent = t; $("vSend").textContent = t; $("resetBtn").textContent = r; $("vReset").textContent = r;
+  }
+  function refreshAll(keep) {
+    if (mode === "view") {
+      drawAll();
+      if (keep) showPanel(false);
+      else { go(Math.max(0, visible(0, 1)), 0, 0, { focus: false, pan: false }); V.s = fitS(); V.ty = 0; clampT(); apply(true); }   // 새 기록은 쪽 전체가 보이게
+    }
+    else { renderList(); if (!keep) window.scrollTo({ top: 0, behavior: "smooth" }); }
+  }
+  function undoable(msg, key, doIt) {               // 지우기 뒤 '되돌리기' — 지운 항목만 되돌린다(그사이 다른 칸에 쓴 값은 그대로)
+    const before = { v: JSON.parse(JSON.stringify(S.v[key] === undefined ? null : S.v[key])), had: key in S.photos, photo: S.photos[key], drop: (S.drop || []).slice() };
+    doIt();
+    status(msg, "ok", 7000, { label: "되돌리기", fn: () => {
+      if (before.v === null) delete S.v[key]; else S.v[key] = before.v;
+      if (before.had) S.photos[key] = before.photo;
+      S.drop = before.drop;
+      savePhotos(); refreshAll(true);
+    } });
   }
   function reset() {
-    S.v = {}; S.ot = {}; S.photos = {}; gps = null; clearDraft();
-    if (def.gps) $("vGps").textContent = "📍 위치";
-    if (mode === "view") { drawAll(); go(Math.max(0, visible(0, 1)), 0, 0, { focus: false }); }
-    else { renderList(); window.scrollTo({ top: 0, behavior: "smooth" }); }
+    stopGps(); gpsGen++;
+    S.v = {}; S.ot = {}; S.photos = {}; S.id = null; S.rep = null; S.repT = ""; S.keep = []; S.drop = []; S.orig = []; gps = null; clearDraft();
+    if (def.gps) gpsLabel();
+    editLabels(); refreshAll(false);
   }
-  function askReset() { if (confirm("입력한 내용을 지우고 새로 쓸까요?")) reset(); }
+  function askReset() {
+    if (S.rep) { if (confirm("고치기를 그만둘까요? (보낸 기록은 그대로 남습니다)")) reset(); return; }
+    if (!hasContent() || confirm("입력한 내용을 지우고 새로 쓸까요?")) reset();
+  }
   $("sendBtn").addEventListener("click", send); $("vSend").addEventListener("click", send);
   $("resetBtn").addEventListener("click", askReset); $("vReset").addEventListener("click", askReset);
-  window.addEventListener("online", flush);
 
-  const restored = loadDraft();
-  setMode(mode);
-  hist(); flush();
-  if (F.closed) { $("sendBtn").disabled = true; $("vSend").disabled = true; status("이 양식은 입력이 닫혔습니다. 담당자에게 문의하세요.", "warn", 8000); }
-  else if (restored) status("쓰던 기록을 불러왔습니다 — 이어서 쓰거나 '새로 쓰기'로 지우세요.", "ok", 5000);
+  // ---- 신호 · 기기 보관
+  function netBadge() {
+    const off = navigator.onLine === false;
+    $("vNet").hidden = !off;
+    if (off) status("신호 없음 — 쓰는 기록은 이 기기에 저장했다가 신호가 잡히면 보냅니다.", "warn", 5000);
+  }
+  window.addEventListener("online", () => { netBadge(); flush(); });
+  window.addEventListener("offline", netBadge);
+  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") flush(); else draftNow(); });
+  window.addEventListener("pagehide", draftNow);
+  setInterval(() => { if (navigator.onLine !== false) flush(); }, 60000);   // '신호는 잡히는데 데이터가 안 되던' 상태에서 풀렸을 때
+  function offlineSetup() {                         // 서비스 워커가 이 페이지와 쪽 그림을 기기에 보관 → 신호 없이도 링크가 열린다
+    if (!("serviceWorker" in navigator) || !window.isSecureContext) return;
+    const urls = [location.pathname + location.search];
+    if (VIEW) for (const p of VIEW.pages) urls.push("/api/forms/" + F.id + "/pages/" + p.page + "?" + KEYQ);
+    const OKEY = "autodata_off_" + F.id;
+    navigator.serviceWorker.addEventListener("message", (e) => {
+      const d = e.data || {};
+      if (d.type !== "cached" || d.ok !== d.total) return;
+      let first = true; try { first = !localStorage.getItem(OKEY); localStorage.setItem(OKEY, String(Date.now())); } catch (x) {}
+      if (first) status("이 양식을 기기에 저장했습니다 — 신호가 없는 곳에서도 이 링크로 다시 열 수 있습니다.", "ok", 6000);
+    });
+    navigator.serviceWorker.register("/f/sw.js", { scope: "/f/" }).then(() => navigator.serviceWorker.ready)
+      .then((reg) => { const w = navigator.serviceWorker.controller || reg.active; if (w) w.postMessage({ type: "cache", urls }); }).catch(() => {});
+    if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+  }
+  function inAppNotice() {                          // 카카오톡 등 앱 안 브라우저 — 기록이 그 앱 안에만 남을 수 있다
+    const ua = navigator.userAgent || "";
+    const kakao = /KAKAOTALK/i.test(ua);
+    if (!kakao && !/NAVER\(inapp|Line\/|Instagram|FBAN|FBAV|DaumApps|everytimeApp/i.test(ua)) return false;
+    const act = kakao ? { label: "다른 브라우저로 열기", fn: () => { location.href = "kakaotalk://web/openExternal?url=" + encodeURIComponent(location.href); } } : null;
+    status("앱 안의 브라우저로 열렸습니다 — 보내지 못한 기록이 이 앱 안에만 남을 수 있으니 크롬이나 사파리로 여세요.", "warn", 15000, act);
+    return true;
+  }
+
+  (async () => {
+    const restored = loadDraft();
+    setMode(mode);
+    editLabels();
+    if (def.gps) gpsLabel();
+    try { await withQ(migrateQ); } catch (e) {}
+    hist(); flush();
+    offlineSetup();
+    const dp = await store.get("dp_" + F.id, null);   // 쓰던 기록의 사진(그사이 새로 찍은 사진이 있으면 덮지 않는다)
+    if (dp && dp.id && dp.id === S.id && dp.p && Object.keys(dp.p).length && !Object.keys(S.photos).length) { S.photos = dp.p; refreshAll(true); }
+    if (inAppNotice()) return;
+    if (F.closed) { busy(false); status("이 양식은 입력이 닫혔습니다. 담당자에게 문의하세요.", "warn", 8000); }
+    else if (S.rep) status("보낸 기록(" + S.repT + ")을 고치던 중입니다 — 이어서 고치거나 '고치기 취소'를 누르세요.", "warn", 6000);
+    else if (restored) status("쓰던 기록을 불러왔습니다 — 이어서 쓰거나 '새로 쓰기'로 지우세요.", "ok", 5000);
+    if (navigator.onLine === false) netBadge();
+  })();
 })();
 `;

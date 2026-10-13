@@ -329,7 +329,10 @@ def shot_entry(s: Shooter, base: str) -> dict | None:
 
 def _phone_values(p, fid: str, values: dict) -> None:
     """휴대전화 화면에 값을 넣는다 — '쓰던 기록'(기기에 임시 저장)으로 넣고 다시 열면 화면이 그 값을 칸에 그린다."""
-    p.evaluate("([k, v]) => localStorage.setItem(k, JSON.stringify({v, ot: {}, t: Date.now()}))", ["autodata_d_" + fid, values])
+    # 화면을 떠날 때(새로 고침) 입력 페이지가 지금 상태를 임시 저장하므로, 그 뒤에 넣은 값으로 다시 덮어 둔다
+    p.evaluate("""([k, v]) => { const s = JSON.stringify({v, ot: {}, t: Date.now()}); localStorage.setItem(k, s);
+                                const put = () => localStorage.setItem(k, s);
+                                window.addEventListener('pagehide', put); document.addEventListener('visibilitychange', put); }""", ["autodata_d_" + fid, values])
     p.reload()
     p.wait_for_selector("#vapp:not([hidden])")
     p.wait_for_function("[...document.querySelectorAll('.vpage img')].every(i => i.complete && i.naturalWidth > 0)")
@@ -342,6 +345,7 @@ def shot_phone(pw, share: str, entry: dict):
         viewport={"width": 390, "height": 844}, device_scale_factor=2, is_mobile=True, has_touch=True, locale="ko-KR",
         bypass_csp=True)   # 입력 페이지의 CSP 가 Playwright 의 평가 스크립트를 막지 않게
     p = ctx.new_page()
+    p.on("dialog", lambda d: d.accept())   # 보낸 사람 이름(비워 둠) · '위치 없이 보낼까요?' → 예
     p.goto(share)
     p.wait_for_selector("#vapp:not([hidden])")
     fid = share.split("/f/")[1].split("?")[0]
