@@ -370,6 +370,31 @@ def shot_phone(pw, share: str, entry: dict):
     ctx.close()
 
 
+def shot_desk(pw, share: str, entry: dict):
+    """컴퓨터(큰 화면) '조사표에 바로 쓰기' — 조사표 그림의 칸에 바로 입력."""
+    ctx = pw.chromium.launch(channel=CHANNEL, headless=True).new_context(
+        viewport={"width": WIDTH, "height": 860}, device_scale_factor=1, locale="ko-KR", bypass_csp=True)
+    p = ctx.new_page()
+    p.on("dialog", lambda d: d.accept())
+    p.goto(share)
+    p.wait_for_selector("body.dmode #vapp:not([hidden])")
+    fid = share.split("/f/")[1].split("?")[0]
+    _phone_values(p, fid, {"조사지역": "가온천 하류 습지", "조사일자": "2026-04-15", "조사자": "홍길동", "날씨": "맑음",
+                           "시작시각": "09:10", "도보": True,
+                           "관찰기록": [{"종명": "중대백로", "개체수": "4", "행동": "채식"}, {"종명": "왜가리"}]})
+    p.wait_for_function("[...document.querySelectorAll('.dpage img')].every(i => i.complete && i.naturalWidth > 0)")
+    cell = p.locator(".dcellbox .dc").nth(5)          # 관찰 기록 2줄 · 개체수
+    cell.click()
+    p.keyboard.type("2")
+    p.evaluate("document.getElementById('vToast').hidden = true")
+    p.wait_for_timeout(300)
+    s = Shooter(p)
+    marks = [s.rect("#dView", -6), s.rect(".dcellbox:has(.dc:focus)", 3), s.rect("#dInfo", -2), s.rect("#dZoom", 3),
+             s.union(s.rect("#vHistBtn", 2), s.rect("#vModeBtn", 2), s.rect("#vListBtn", 2)), s.rect(".vbar", -2)]
+    s.shot("desk", marks)
+    ctx.close()
+
+
 def shot_entry_live(s: Shooter, base: str, form: dict):
     p = s.page
     p.goto(base + "/entry")
@@ -544,6 +569,7 @@ def main():
         made = shot_entry(s, base) if forms_ok else None
         if made:
             shot_phone(pw, made["share"], made["third"])
+            shot_desk(pw, made["share"], made["third"])
             shot_entry_live(s, base, made["form"])
             shot_filled_pdf(base, made["form"])
         shot_extract(s, base)

@@ -519,7 +519,7 @@ function shellHtml(title, body, script = "", outside = "", head = "") {
   .vzoom { position:absolute; right:10px; bottom:10px; display:flex; flex-direction:column; gap:6px; z-index:6; }
   .vzoom button { width:48px; height:48px; border-radius:10px; border:1px solid #c9cfc4; background:rgba(255,255,255,.95); font-size:20px; color:var(--ink); cursor:pointer; box-shadow:0 1px 3px rgba(0,0,0,.15); touch-action:manipulation; }
   .vhelp { position:absolute; left:10px; bottom:10px; right:66px; font-size:12.5px; color:#3d4540; background:rgba(255,255,255,.92); padding:6px 10px; border-radius:8px; pointer-events:none; z-index:5; }
-  .vtoast { position:absolute; left:50%; top:10px; transform:translateX(-50%); width:max-content; max-width:92%; padding:8px 12px; border-radius:10px; font-size:14px; z-index:7; box-shadow:0 2px 10px rgba(0,0,0,.18); }
+  .vtoast { position:absolute; left:50%; top:calc(60px + env(safe-area-inset-top)); transform:translateX(-50%); width:max-content; max-width:92%; padding:8px 12px; border-radius:10px; font-size:14px; z-index:7; box-shadow:0 2px 10px rgba(0,0,0,.18); }
   .vtoast.ok { background:#eef7e5; color:#2f6e18; } .vtoast.warn { background:#fff4d6; color:#7a5b00; } .vtoast.err { background:#ffe3e3; color:#b42323; }
   .vpanel { flex:none; display:flex; align-items:stretch; gap:6px; background:#fff; border-top:1px solid var(--line); padding:8px 6px; box-shadow:0 -2px 8px rgba(0,0,0,.06); }
   .vnav { flex:none; width:48px; border:1px solid var(--green); background:var(--soft); color:var(--green-dark); border-radius:12px; font-size:34px; line-height:1; font-weight:700; cursor:pointer; touch-action:manipulation; -webkit-tap-highlight-color:transparent; }
@@ -557,6 +557,59 @@ function shellHtml(title, body, script = "", outside = "", head = "") {
     .vpanel { padding-left:max(12px, calc(50% - 440px)); padding-right:max(12px, calc(50% - 440px)); }
     .vbar { padding-left:max(12px, calc(50% - 440px)); padding-right:max(12px, calc(50% - 440px)); }
   }
+  /* ---- 큰 화면(데스크톱): 조사표 칸에 바로 쓰기 ---- */
+  .dview, .dinfo, .dzoom { display:none; }
+  body.dmode .vview, body.dmode .vpanel { display:none; }
+  body.dmode .dview { display:block; position:relative; flex:1; min-height:0; overflow:auto; background:#e6e9e2; }
+  body.dmode .dinfo { display:flex; align-items:baseline; gap:8px; flex-wrap:wrap; padding:7px 18px; background:#fff; border-bottom:1px solid var(--line); font-size:15px; min-height:38px; flex:none; }
+  body.dmode .dzoom { display:flex; }
+  .dinfo .dkeys { margin-left:auto; font-size:12.5px; color:var(--muted); }
+  .dpages { --dw:1000px; display:flex; flex-direction:column; align-items:center; gap:36px; padding:30px 20px 96px; }
+  .dpage { position:relative; width:var(--dw); flex:none; background:#fff; box-shadow:0 1px 6px rgba(0,0,0,.22); }
+  .dpage > img { position:absolute; left:0; top:0; width:100%; height:100%; pointer-events:none; user-select:none; -webkit-user-drag:none; }
+  .dpno { position:absolute; left:0; top:-25px; font-size:14px; font-weight:700; color:#59615a; }
+  .dbox { position:absolute; }
+  .dbox > .dc { position:absolute; left:0; top:0; width:100%; height:100%; margin:0; border:none; border-radius:2px; padding:0 .25em; background:rgba(56,132,255,.07);
+    box-shadow:inset 0 0 0 1.5px rgba(56,120,220,.42); color:var(--pen); font:inherit; font-weight:600; line-height:1.15; outline:none; cursor:text; min-width:0; }
+  .dbox > textarea.dc { resize:none; padding-top:.12em; line-height:1.25; overflow:auto; }
+  .dbox > select.dc, .dbox > button.dc { cursor:pointer; text-align:left; }
+  .dbox > .dc:hover:not(:disabled) { background:rgba(56,132,255,.15); }
+  .dbox > .dc:focus { background:rgba(255,246,219,.97); box-shadow:inset 0 0 0 2px #f08c00, 0 0 0 3px rgba(240,140,0,.3); z-index:3; }
+  .dbox.has > .dc { background:rgba(255,255,255,.7); box-shadow:inset 0 0 0 1px rgba(56,120,220,.22); }
+  .dbox.t-check > .dc, .dbox.t-check.has > .dc { background:transparent; }      /* 체크 칸 — 인쇄된 라벨(도보 □)이 가려지지 않게 */
+  .dbox.t-check > .dc:hover:not(:disabled) { background:rgba(56,132,255,.12); }
+  .dbox.off > .dc { background:repeating-linear-gradient(45deg, rgba(0,0,0,.07) 0 6px, transparent 6px 12px); box-shadow:none; color:transparent; cursor:not-allowed; }
+  .dbox.miss > .dc { background:rgba(255,90,90,.16); box-shadow:inset 0 0 0 2.5px #e03131; }
+  .dbox.bad > .dc { color:#c92a2a; }
+  .dbox:not(.has) > input[type=date].dc, .dbox:not(.has) > input[type=time].dc, .dbox:not(.has) > input[type=datetime-local].dc { color:rgba(23,63,156,.32); }
+  .dneed { position:absolute; right:.15em; top:-.15em; color:#e03131; font-weight:800; pointer-events:none; display:none; z-index:4; font-size:max(13px, .8em); }
+  .dbox.need > .dneed { display:block; }
+  .dbox > .dc.half { width:38%; }
+  .dbox > .dc.dother { left:40%; width:60%; }
+  .dbox > .dcheck { text-align:center; font-weight:800; }
+  .dbox > .dphoto { display:flex; align-items:center; justify-content:center; text-align:center; font-size:15px; color:var(--muted); font-weight:600; overflow:hidden; }
+  .dbox > .dphoto img { width:100%; height:100%; object-fit:contain; }
+  .dbox.dmk { pointer-events:none; box-shadow:inset 0 0 0 1px rgba(56,120,220,.25); background:rgba(56,132,255,.04); }
+  .dx { position:absolute; right:4px; top:4px; z-index:5; border:1px solid var(--line); background:#fff; border-radius:8px; padding:2px 8px; cursor:pointer; font-size:14px; }
+  .dtable { pointer-events:none; }
+  .dmore { pointer-events:auto; position:absolute; right:0; bottom:-28px; border:1px solid var(--green); background:var(--soft); color:var(--green-dark); border-radius:8px; padding:2px 10px;
+    font:inherit; font-size:13px; font-weight:700; cursor:pointer; white-space:nowrap; }
+  .dmore.has { background:var(--pen); color:#fff; border-color:var(--pen); }
+  .dmark { position:absolute; display:flex; align-items:center; justify-content:center; border:none; background:transparent; color:var(--pen); font-weight:800; line-height:1; padding:0; cursor:pointer; border-radius:3px; }
+  .dmark:hover:not(:disabled), .dmark:focus { background:rgba(56,132,255,.2); outline:2px solid rgba(240,140,0,.75); }
+  .dmark.on::before { content:"√"; }
+  .dmark.circle.on::before { content:""; }
+  .dmark.circle.on { box-shadow:inset 0 0 0 3px var(--pen); border-radius:50%; }
+  .dmark:disabled { cursor:not-allowed; opacity:.4; }
+  .dsq { position:absolute; display:none; align-items:center; justify-content:center; color:var(--pen); font-weight:800; pointer-events:none; line-height:1; }
+  .dsq.on { display:flex; }
+  .dzoom { position:absolute; right:22px; bottom:76px; gap:6px; z-index:6; }
+  .dzoom button { min-width:46px; height:40px; border-radius:10px; border:1px solid #c9cfc4; background:rgba(255,255,255,.96); font:inherit; font-size:17px; cursor:pointer; box-shadow:0 1px 3px rgba(0,0,0,.15); }
+  .dzoom #dZpct { font-size:14px; min-width:64px; }
+  .dmodal { position:absolute; inset:0; background:rgba(0,0,0,.35); z-index:20; display:flex; align-items:center; justify-content:center; }
+  .dmodal[hidden] { display:none; }
+  .dmodal-in { background:#fff; border-radius:14px; padding:14px 16px; width:min(760px, 94vw); max-height:80vh; overflow:auto; }
+  .doff { text-align:center; color:var(--muted); font-size:14px; margin:-60px 0 80px; }
   /* 휴대전화 가로 — 그림은 왼쪽, 입력 창은 오른쪽(세로로 쌓으면 자판이 열릴 때 그림 자리가 없다) */
   @media (orientation: landscape) and (max-height: 540px) {
     #vapp { display:grid; grid-template-columns:minmax(0, 1fr) min(380px, 46vw); grid-template-rows:auto minmax(0, 1fr) auto; }
@@ -601,11 +654,15 @@ const FORM_VIEW = `
     <span class="vnet" id="vNet" hidden>신호 없음</span>
     <button type="button" class="vtb" id="vGps" hidden>📍 위치</button>
     <button type="button" class="vtb" id="vHistBtn">보낸 기록</button>
+    <button type="button" class="vtb" id="vModeBtn" hidden></button>
     <button type="button" class="vtb" id="vListBtn">☰ 목록</button>
   </div>
+  <div class="vtoast" id="vToast" hidden></div>
+  <div class="dinfo" id="dInfo">칸을 누르고 바로 쓰세요 — Tab·Enter 로 다음 칸</div>
+  <div class="dview" id="dView"><div class="dpages" id="dPages"></div><p class="doff" id="dOff" hidden></p></div>
+  <div class="dzoom" id="dZoom"><button type="button" id="dZout" aria-label="축소">－</button><button type="button" id="dZpct" title="100%로">100%</button><button type="button" id="dZin" aria-label="확대">＋</button></div>
   <div class="vview" id="vView">
     <div class="vstage" id="vStage"></div>
-    <div class="vtoast" id="vToast" hidden></div>
     <div class="vhelp" id="vHelp">두 손가락으로 벌려 확대 · 끌어서 이동 · 칸을 누르면 아래에서 입력</div>
     <div class="vzoom">
       <button type="button" id="vZin" aria-label="확대">＋</button>
@@ -634,6 +691,7 @@ const FORM_VIEW = `
     <button class="btn ghost small" type="button" id="vReset">새로 쓰기</button>
     <button class="btn" type="button" id="vSend">기록 보내기</button>
   </div>
+  <div class="dmodal" id="dModal" hidden><div class="dmodal-in"><div class="vdr-h"><b id="dModalTitle"></b><button type="button" class="vmini" id="dModalClose">닫기</button></div><div id="dModalBody"></div></div></div>
   <div class="vdrawer" id="vDrawer" hidden>
     <div class="vdr-in"><div class="vdr-h"><b>보낸 기록</b><button type="button" class="vmini" id="vDrClose">닫기</button></div><div id="vHist"></div></div>
   </div></div>`;
@@ -802,8 +860,9 @@ const FORM_SCRIPT = String.raw`
   const VIEW = def.view && Array.isArray(def.view.pages) && def.view.pages.length && def.view.items
     && def.view.pages.every((p) => Number.isInteger(p.page) && have.has(p.page) && p.w > 0 && p.h > 0) ? def.view : null;
   let viewOk = !!VIEW;
-  let mode = viewOk ? "view" : "list";
-  try { const m = localStorage.getItem(MKEY); if (viewOk && (m === "view" || m === "list")) mode = m; } catch (e) {}
+  // 큰 화면(마우스·폭 900px 이상)은 조사표 칸에 바로 쓰기, 휴대전화·태블릿은 조사표 + 아래 입력 창. 고른 화면은 기기에 기억
+  let mode = viewOk ? (deskWide() ? "desk" : "view") : "list";
+  try { const m = localStorage.getItem(MKEY + "2"); if (viewOk && (m === "view" || m === "list" || m === "desk")) mode = m; } catch (e) {}
 
   function actBtn(act, after) {                       // 알림 안의 단추(되돌리기 등)
     const b = document.createElement("button"); b.type = "button"; b.className = "tact"; b.textContent = act.label;
@@ -811,7 +870,7 @@ const FORM_SCRIPT = String.raw`
     return b;
   }
   function status(msg, kind, ms, act) {
-    if (mode === "view") return toast(msg, kind, ms, act);
+    if (mode === "view" || mode === "desk") return toast(msg, kind, ms, act);
     const el = $("status"); if (!msg) { el.hidden = true; return; } el.hidden = false; el.className = "status " + (kind || "ok"); el.textContent = msg;
     if (act) el.appendChild(actBtn(act, () => { el.hidden = true; }));
   }
@@ -893,7 +952,7 @@ const FORM_SCRIPT = String.raw`
     fillList();
     form.querySelectorAll("[data-addrow]").forEach((b) => b.addEventListener("click", () => { addRow(b.dataset.addrow); readList(byKey.get(b.dataset.addrow)); }));
     form.querySelectorAll("[data-photo]").forEach((inp) => inp.addEventListener("change", () => takePhoto(inp.dataset.photo, inp)));
-    const tv = $("toView"); if (tv) tv.addEventListener("click", () => setMode("view"));
+    const tv = $("toView"); if (tv) tv.addEventListener("click", () => setMode(deskWide() ? "desk" : "view"));
     const g = $("gpsBtn"); if (g) g.addEventListener("click", getGps);
     listShowIf();
   }
@@ -1457,14 +1516,301 @@ const FORM_SCRIPT = String.raw`
     if (shrank) ensureVisible(false, true);           // 자판이 열리거나 입력 창이 커지면 지금 칸이 가려지지 않게(확대는 그대로)
   }).observe(view);
 
+  // ==================================================================== 큰 화면(데스크톱) — 조사표 칸에 바로 쓰기
+  // 쪽 그림 위 입력 칸 자리에 진짜 입력란을 놓는다. 쪽 폭은 CSS 변수 --dw(확대·축소), 칸 위치는 %, 글자 크기는 --dw 에 비례.
+  // Tab·Enter 로 종이 읽는 순서(NAV)대로 옮겨 가고, 인쇄된 네모는 눌러서 √, 사진 칸은 눌러서 파일을 고른다.
+  const D = { built: false, zoom: 1, boxes: new Map(), order: [], pages: new Map() };
+  const dview = $("dView"), dpages = $("dPages");
+  const DZKEY = "autodata_dzoom";
+  try { const z = Number(localStorage.getItem(DZKEY)); if (z >= 0.5 && z <= 2.5) D.zoom = z; } catch (e) {}
+  function deskWide() { return window.innerWidth >= 900 && !!(window.matchMedia && window.matchMedia("(pointer: fine)").matches); }
+  function deskW() { return Math.round(Math.max(420, Math.min(dview.clientWidth - 56, 1100)) * D.zoom); }
+  function deskZoom(z) {
+    if (z) { D.zoom = Math.max(0.5, Math.min(2.5, z)); try { localStorage.setItem(DZKEY, String(D.zoom)); } catch (e) {} }
+    dpages.style.setProperty("--dw", deskW() + "px");
+    $("dZpct").textContent = Math.round(D.zoom * 100) + "%";
+  }
+  function dfont(pg, r, multi) {                      // 칸 높이에 맞춘 글자 — 확대·축소를 따라간다
+    const k = (r[3] - r[1]) * pg.h / pg.w * (multi ? 0.3 : 0.56);
+    return "clamp(11px, calc(var(--dw) * " + k.toFixed(5) + "), " + (multi ? 22 : 28) + "px)";
+  }
+  function dbox(P, r, cls) { const b = document.createElement("div"); b.className = "dbox" + (cls ? " " + cls : ""); place(b, r); P.el.appendChild(b); return b; }
+  function dneed(box) { const n = document.createElement("span"); n.className = "dneed"; n.textContent = "*"; box.appendChild(n); }
+  function dreg(el, f, row, col) {                    // 입력란 등록 — Enter 로 옮겨 갈 순서, 지금 칸 안내
+    D.order.push(el);
+    el.addEventListener("focus", () => deskFocus(f, row, col));
+    return el;
+  }
+  function buildDesk() {
+    dpages.innerHTML = ""; D.boxes = new Map(); D.order = []; D.pages = new Map();
+    for (const pg of VIEW.pages) {
+      const d = document.createElement("div"); d.className = "dpage"; d.style.aspectRatio = pg.w + " / " + pg.h;
+      const img = document.createElement("img"); img.alt = (pg.page + 1) + "쪽 양식"; img.draggable = false;
+      img.addEventListener("error", pageFail, { once: true });
+      img.src = "/api/forms/" + F.id + "/pages/" + pg.page + "?" + KEYQ;
+      d.appendChild(img);
+      if (VIEW.pages.length > 1) { const t = document.createElement("span"); t.className = "dpno"; t.textContent = (pg.page + 1) + "쪽"; d.appendChild(t); }
+      dpages.appendChild(d); D.pages.set(pg.page, { el: d, pg });
+    }
+    let off = 0;
+    for (const f of NAV) {
+      const it = itemOf(f), P = it && D.pages.get(it.p);
+      if (!P) { off++; continue; }
+      const B = { box: null, ctl: null, cells: [], marks: [], sq: null, more: null, other: null, del: null };
+      if (f.type === "table" && it.cells) deskTable(f, it, P, B); else deskBox(f, it, P, B);
+      D.boxes.set(f.key, B);
+    }
+    const note = $("dOff"); note.hidden = !off; note.textContent = "조사표 그림에 자리가 없는 항목 " + off + "개는 '☰ 목록'에서 쓰세요.";
+    D.built = true;
+  }
+  function deskBox(f, it, P, B) {
+    const multi = f.type === "text" && (!!f.multiline || (it.r[3] - it.r[1]) * 1000 * P.pg.h / P.pg.w > 62);
+    const box = dbox(P, it.r, "t-" + f.type); box.style.fontSize = dfont(P.pg, it.r, multi); B.box = box;
+    if (f.type === "choice" && it.marks && it.marks.length) {   // 인쇄된 네모·선택지를 눌러 고른다
+      box.classList.add("dmk"); dneed(box);
+      for (const m of it.marks) {
+        const r = m.circle ? [m.r[0] - 0.006, m.r[1] - 0.004, m.r[2] + 0.006, m.r[3] + 0.004] : m.r;
+        const b = document.createElement("button"); b.type = "button"; b.className = "dmark" + (m.circle ? " circle" : "");
+        b.dataset.label = m.label; b.title = m.label; b.setAttribute("aria-label", (f.label || f.key) + " — " + m.label);
+        place(b, r); b.style.fontSize = "clamp(12px, calc(var(--dw) * " + ((m.r[3] - m.r[1]) * P.pg.h / P.pg.w * 1.25).toFixed(5) + "), 34px)";
+        b.addEventListener("click", () => deskPick(f, m.label));
+        P.el.appendChild(b); dreg(b, f); B.marks.push(b);
+      }
+      return;
+    }
+    let ctl;
+    if (f.type === "choice") {
+      if (f.multiple) { ctl = document.createElement("button"); ctl.type = "button"; ctl.addEventListener("click", () => deskPop(f)); }
+      else {
+        ctl = document.createElement("select");
+        ctl.innerHTML = '<option value=""></option>' + (f.options || []).map((o) => '<option value="' + esc(o) + '">' + esc(o) + "</option>").join("")
+          + (hasOther(f) ? '<option value="' + OTHER + '">' + esc(f.other) + "…</option>" : "");
+        ctl.addEventListener("change", () => {
+          const v = ctl.value;
+          if (v === OTHER) { S.v[f.key] = []; if (S.ot[f.key] === undefined) S.ot[f.key] = ""; }
+          else { S.v[f.key] = v ? [v] : []; delete S.ot[f.key]; }
+          deskChanged(f);
+          if (v === OTHER && B.other) B.other.focus();
+        });
+      }
+    } else if (f.type === "check") {
+      ctl = document.createElement("button"); ctl.type = "button"; ctl.className = "dcheck";
+      ctl.addEventListener("click", () => { S.v[f.key] = !valOf(f); deskChanged(f); });
+      if (it.sq) {
+        const me = document.createElement("div"); me.className = "dsq"; place(me, it.sq); me.textContent = "√";
+        me.style.fontSize = "clamp(12px, calc(var(--dw) * " + ((it.sq[3] - it.sq[1]) * P.pg.h / P.pg.w * 1.25).toFixed(5) + "), 34px)";
+        P.el.appendChild(me); B.sq = me;
+      }
+    } else if (f.type === "image") {
+      ctl = document.createElement("button"); ctl.type = "button"; ctl.className = "dphoto";
+      const inp = document.createElement("input"); inp.type = "file"; inp.accept = "image/*"; inp.hidden = true;
+      inp.addEventListener("change", () => takePhoto(f.key, inp));
+      ctl.addEventListener("click", () => inp.click());
+      box.appendChild(inp);
+      const x = document.createElement("button"); x.type = "button"; x.className = "dx"; x.textContent = "✕"; x.title = "사진 지우기"; x.hidden = true;
+      x.addEventListener("click", (e) => {
+        e.stopPropagation();
+        undoable("사진을 지웠습니다.", f.key, () => {
+          delete S.photos[f.key]; S.keep = S.keep.filter((k) => k !== f.key);
+          if (S.rep && S.orig.includes(f.key) && !S.drop.includes(f.key)) S.drop.push(f.key);
+          savePhotos(); deskChanged(f);
+        });
+      });
+      box.appendChild(x); B.del = x;
+    } else if (f.type === "table") {                  // 칸 선을 못 찾은 표 — 누르면 줄 쓰기 창
+      ctl = document.createElement("button"); ctl.type = "button"; ctl.addEventListener("click", () => deskRows(f, 0));
+    } else if (multi) { ctl = document.createElement("textarea"); ctl.rows = 2; }
+    else {
+      ctl = document.createElement("input");
+      ctl.type = f.type === "date" ? "date" : (f.type === "time" ? "time" : (f.type === "datetime" ? "datetime-local" : "text"));
+      if (f.type === "number") ctl.inputMode = "decimal";
+      ctl.autocomplete = "off";
+    }
+    ctl.classList.add("dc");
+    if (f.hint && (ctl.tagName === "INPUT" || ctl.tagName === "TEXTAREA")) ctl.placeholder = f.hint;
+    if (ctl.tagName === "INPUT" || ctl.tagName === "TEXTAREA") {
+      ctl.addEventListener("input", () => { let v = ctl.value; if (f.type === "datetime") v = v.replace("T", " "); S.v[f.key] = v; deskChanged(f); });
+    }
+    box.insertBefore(ctl, box.firstChild); B.ctl = ctl; dreg(ctl, f);
+    if (f.type === "choice" && !f.multiple && hasOther(f)) {   // '직접 입력'을 고르면 옆에 적는 칸
+      const o = document.createElement("input"); o.type = "text"; o.className = "dc dother"; o.placeholder = "직접 적기"; o.hidden = true; o.autocomplete = "off";
+      o.addEventListener("input", () => { S.ot[f.key] = o.value; deskChanged(f); });
+      box.appendChild(o); B.other = o; dreg(o, f);
+    }
+    dneed(box);
+  }
+  function deskTable(f, it, P, B) {
+    const box = dbox(P, it.r, "dtable"); B.box = box;
+    const ct = f.col_types || {}, cols = colsOf(f);
+    it.cells.rows.forEach((ry, ri) => {
+      const rowEls = [];
+      it.cells.cols.forEach((cx, ci) => {
+        if (!cols[ci]) return;
+        const r = [cx[0], ry[0], cx[1], ry[1]];
+        const cb = dbox(P, r, "dcellbox"); cb.style.fontSize = dfont(P.pg, r);
+        const inp = document.createElement("input"); inp.type = "text"; inp.className = "dc"; inp.autocomplete = "off";
+        inp.setAttribute("aria-label", (f.label || f.key) + " " + (ri + 1) + "줄 " + cols[ci]);
+        if (ct[cols[ci]] === "number") inp.inputMode = "decimal";
+        inp.addEventListener("input", () => {
+          const rows = tableArr(f); while (rows.length <= ri) rows.push({}); if (!rows[ri]) rows[ri] = {};
+          rows[ri][cols[ci]] = inp.value; deskChanged(f);
+        });
+        cb.appendChild(inp); dreg(inp, f, ri, ci); rowEls.push(inp);
+      });
+      B.cells.push(rowEls);
+    });
+    const more = document.createElement("button"); more.type = "button"; more.className = "dmore"; more.title = "종이 칸보다 많은 줄 쓰기";
+    more.addEventListener("click", () => deskRows(f, it.cells.rows.length));
+    box.appendChild(more); B.more = more; dneed(box);
+  }
+  function deskPick(f, o) {                           // 인쇄된 선택지 누르기 — 하나 고르기는 다시 누르면 취소
+    let s = Array.isArray(S.v[f.key]) ? S.v[f.key].slice() : (S.v[f.key] ? [S.v[f.key]] : []);
+    if (f.multiple) s = s.includes(o) ? s.filter((x) => x !== o) : s.concat([o]);
+    else { s = s.includes(o) ? [] : [o]; delete S.ot[f.key]; }
+    S.v[f.key] = s; deskChanged(f);
+  }
+  function deskModal(title) {
+    $("dModalTitle").textContent = title;
+    const body = $("dModalBody"); body.oninput = null; body.onchange = null;
+    $("dModal").hidden = false;
+    return body;
+  }
+  function deskPop(f) {                               // 여러 개 고르기(인쇄된 네모가 없는 경우)
+    const body = deskModal((f.label || f.key) + " — 여러 개 고를 수 있습니다");
+    const sel = new Set(Array.isArray(S.v[f.key]) ? S.v[f.key] : (S.v[f.key] ? [S.v[f.key]] : []));
+    body.innerHTML = '<div class="chips">' + (f.options || []).map((o) => '<label class="chip"><input type="checkbox" value="' + esc(o) + '"' + (sel.has(o) ? " checked" : "") + "><span>" + esc(o) + "</span></label>").join("") + "</div>"
+      + (hasOther(f) ? '<input type="text" class="other-in" id="dPopOther" placeholder="' + esc(f.other) + ' — 직접 적기" value="' + esc(S.ot[f.key] || "") + '">' : "");
+    const upd = () => {
+      S.v[f.key] = Array.from(body.querySelectorAll("input[type=checkbox]:checked")).map((x) => x.value);
+      const o = $("dPopOther"); if (o) { if (o.value.trim()) S.ot[f.key] = o.value; else delete S.ot[f.key]; }
+      deskChanged(f);
+    };
+    body.onchange = upd; body.oninput = upd;
+  }
+  function deskRows(f, from) {                        // 종이 칸보다 많은 줄(또는 칸 선이 없는 표) 쓰기
+    const cols = colsOf(f), ct = f.col_types || {};
+    const body = deskModal((f.label || f.key) + (from ? " — 종이 칸보다 많은 줄(" + (from + 1) + "줄부터)" : " — 줄 쓰기"));
+    function render() {
+      const rows = tableArr(f), n = Math.max(rows.length, from + 1);
+      let h = '<table class="tbl"><thead><tr><th>#</th>' + cols.map((c) => "<th>" + esc(c) + "</th>").join("") + "</tr></thead><tbody>";
+      for (let i = from; i < n; i++) {
+        h += "<tr><td>" + (i + 1) + "</td>" + cols.map((c) => '<td><input type="text" data-r="' + i + '" data-c="' + esc(c) + '"' + (ct[c] === "number" ? ' inputmode="decimal"' : "")
+          + ' value="' + esc(rows[i] ? cellStr(rows[i][c]) : "") + '"></td>').join("") + "</tr>";
+      }
+      body.innerHTML = h + '</tbody></table><button type="button" class="btn ghost small" id="dAddRow" style="margin-top:8px">＋ 줄 추가</button>';
+      $("dAddRow").addEventListener("click", () => { tableArr(f).push({}); render(); const ins = body.querySelectorAll("input"); if (ins.length) ins[ins.length - cols.length].focus(); });
+    }
+    body.oninput = (e) => {
+      const t = e.target; if (!t.dataset || t.dataset.r === undefined) return;
+      const rows = tableArr(f), i = Number(t.dataset.r);
+      while (rows.length <= i) rows.push({}); if (!rows[i]) rows[i] = {};
+      rows[i][t.dataset.c] = t.value; deskChanged(f);
+    };
+    render();
+    const first = body.querySelector("input"); if (first) first.focus();
+  }
+  function deskClose() { $("dModal").hidden = true; }
+  $("dModalClose").addEventListener("click", deskClose);
+  $("dModal").addEventListener("click", (e) => { if (e.target.id === "dModal") deskClose(); });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("dModal").hidden) deskClose(); });
+  function deskChanged(f) {
+    saveDraft(); deskDraw(f);
+    for (const d of NAV) if (d.show_if) deskDraw(d);   // 조건 항목 열기·닫기
+    progress();
+  }
+  function deskDraw(f) {                              // 상태(S) → 칸 모양. 지금 쓰고 있는 입력란의 글은 건드리지 않는다
+    const B = D.boxes.get(f.key); if (!B) return;
+    const on = shown(f), a = document.activeElement;
+    const setVal = (el, v) => { if (el && el !== a && el.value !== v) el.value = v; };
+    if (f.type === "table" && B.cells.length) {
+      const rows = tableArr(f), cols = colsOf(f), ct = f.col_types || {};
+      B.cells.forEach((rowEls, ri) => rowEls.forEach((el, ci) => {
+        const t = rows[ri] ? cellStr(rows[ri][cols[ci]]) : "";
+        setVal(el, t); el.disabled = !on;
+        el.parentNode.classList.toggle("has", !!t); el.parentNode.classList.toggle("off", !on);
+        el.parentNode.classList.toggle("bad", ct[cols[ci]] === "number" && t !== "" && isNaN(Number(t)));
+      }));
+      const extra = rows.filter((r, i) => i >= B.cells.length && rowAny(f, r)).length;
+      B.more.textContent = extra ? "+" + extra + "줄" : "＋ 줄"; B.more.classList.toggle("has", !!extra); B.more.disabled = !on;
+    } else if (B.marks.length) {
+      const v = valOf(f), sel = Array.isArray(v) ? v : (v ? [v] : []);
+      B.marks.forEach((b) => { b.classList.toggle("on", sel.includes(b.dataset.label)); b.disabled = !on; });
+    } else if (f.type === "choice") {
+      if (f.multiple) B.ctl.textContent = (valOf(f) || []).join(", ");
+      else {
+        const otherOn = S.ot[f.key] !== undefined, sv = Array.isArray(S.v[f.key]) ? S.v[f.key][0] : S.v[f.key];
+        if (B.ctl !== a) B.ctl.value = otherOn ? OTHER : (sv || "");
+        B.ctl.classList.toggle("half", otherOn);
+        if (B.other) { B.other.hidden = !otherOn; setVal(B.other, S.ot[f.key] || ""); B.other.disabled = !on; }
+      }
+      B.ctl.disabled = !on;
+    } else if (f.type === "check") {
+      const v = valOf(f);
+      B.ctl.textContent = B.sq ? "" : (v ? "√" : ""); if (B.sq) B.sq.classList.toggle("on", v);
+      B.ctl.setAttribute("aria-pressed", v ? "true" : "false"); B.ctl.disabled = !on;
+    } else if (f.type === "image") {
+      B.ctl.textContent = "";
+      if (S.photos[f.key]) { const im = document.createElement("img"); im.alt = ""; im.src = S.photos[f.key]; B.ctl.appendChild(im); }
+      else B.ctl.textContent = S.rep && S.keep.includes(f.key) ? "원래 사진" : "📷 사진 넣기";
+      B.del.hidden = !(S.photos[f.key] || (S.rep && S.keep.includes(f.key))); B.ctl.disabled = !on;
+    } else if (f.type === "table") {
+      const n = valOf(f).length; B.ctl.textContent = n ? n + "줄 — 눌러서 고치기" : "표 쓰기…";
+    } else {
+      let v = S.v[f.key]; v = v == null ? "" : String(v); if (f.type === "datetime") v = v.replace(" ", "T");
+      setVal(B.ctl, v); B.ctl.disabled = !on;
+      B.box.classList.toggle("bad", f.type === "number" && v.trim() !== "" && isNaN(Number(v)));
+    }
+    B.box.classList.toggle("has", filled(f)); B.box.classList.toggle("off", !on);
+    B.box.classList.toggle("need", !!f.required && f.type !== "check" && on && !filled(f));
+    if (filled(f) || !on) B.box.classList.remove("miss");
+  }
+  function fillDesk() { if (!D.built) return; for (const f of NAV) deskDraw(f); progress(); }
+  function deskFocus(f, row, col) {                   // 지금 칸 안내(맨 위 막대 아래)
+    const live = NAV.filter((x) => shown(x)), pos = live.indexOf(f) + 1;
+    let name = f.label || f.key;
+    if (f.type === "table" && row !== undefined) name += " · " + (row + 1) + "줄 · " + colsOf(f)[col];
+    const tip = f.type === "choice" && (itemOf(f) || {}).marks ? "인쇄된 네모를 누르면 √" : (f.type === "check" ? "누르면 √" : (f.type === "image" ? "누르면 사진 파일 고르기" : ""));
+    $("dInfo").innerHTML = '<span class="vpos">' + pos + "/" + live.length + "</span> <b>" + esc(name) + "</b>"
+      + (f.required && f.type !== "check" ? ' <b class="req">*</b>' : "") + (f.unit ? ' <span class="vhint">(' + esc(f.unit) + ")</span>" : "")
+      + (f.hint ? ' <span class="vhint">' + esc(f.hint) + "</span>" : "") + (tip ? ' <span class="vhint">' + esc(tip) + "</span>" : "")
+      + '<span class="dkeys">Tab·Enter 다음 칸 · Shift+Tab 이전 칸 · Ctrl+휠 확대</span>';
+  }
+  function deskMove(from, dir) {
+    const list = D.order.filter((el) => !el.disabled && !el.hidden && el.offsetParent !== null);
+    const n = list[list.indexOf(from) + dir];
+    if (n) n.focus(); else toast(dir > 0 ? "마지막 칸입니다 — 다 썼으면 '기록 보내기'를 누르세요." : "첫 칸입니다.", "ok");
+  }
+  dpages.addEventListener("keydown", (e) => {          // Enter = 다음 칸(여러 줄 칸은 Shift 없이 줄바꿈), Shift+Enter = 이전 칸
+    const t = e.target;
+    if (e.key !== "Enter" || e.isComposing || !t || t.tagName === "BUTTON" || t.tagName === "SELECT") return;
+    if (t.tagName === "TEXTAREA" && !e.shiftKey && !e.ctrlKey) return;
+    e.preventDefault(); deskMove(t, e.shiftKey && t.tagName !== "TEXTAREA" ? -1 : 1);
+  });
+  dview.addEventListener("wheel", (e) => { if (!(e.ctrlKey || e.metaKey)) return; e.preventDefault(); deskZoom(D.zoom * Math.exp(-e.deltaY * 0.0015)); }, { passive: false });
+  $("dZin").addEventListener("click", () => deskZoom(D.zoom * 1.15));
+  $("dZout").addEventListener("click", () => deskZoom(D.zoom / 1.15));
+  $("dZpct").addEventListener("click", () => deskZoom(1));
+  window.addEventListener("resize", () => { if (mode === "desk") deskZoom(); });
+  $("vModeBtn").addEventListener("click", () => setMode(mode === "desk" ? "view" : "desk"));
+
   // ==================================================================== 화면 바꾸기
   function setMode(m, persist) {
-    if (m === "view" && !viewOk) m = "list";
+    if ((m === "view" || m === "desk") && !viewOk) m = "list";
     mode = m;
-    if (persist !== false) { try { localStorage.setItem(MKEY, m); } catch (e) {} }
-    document.body.classList.toggle("vmode", m === "view");
-    $("vapp").hidden = m !== "view";
-    if (m === "view") {
+    if (persist !== false) { try { localStorage.setItem(MKEY + "2", m); } catch (e) {} }
+    const paper = m === "view" || m === "desk";
+    document.body.classList.toggle("vmode", paper);
+    document.body.classList.toggle("dmode", m === "desk");
+    $("vapp").hidden = !paper;
+    $("vModeBtn").hidden = !(m === "desk" || (m === "view" && window.innerWidth >= 700));
+    $("vModeBtn").textContent = m === "desk" ? "📱 한 칸씩 쓰기" : "🖥 양식에 바로 쓰기";
+    if (m === "desk") {
+      $("vTitle").textContent = def.title || "";
+      document.body.classList.remove("kbd");
+      $("vapp").style.height = ""; $("vapp").style.top = "";
+      if (!D.built) buildDesk();
+      deskZoom(); fillDesk();
+    } else if (m === "view") {
       $("vTitle").textContent = def.title || "";
       if (!V.built) {
         buildStage();
@@ -1489,6 +1835,7 @@ const FORM_SCRIPT = String.raw`
       savePhotos();
       const f = byKey.get(key);
       if (mode === "view") { changed(f); showPanel(); }
+      else if (mode === "desk") deskChanged(f);
       else { const im = q('img[data-prev="' + CSS.escape(key) + '"]'); if (im) im.src = S.photos[key]; const box = qk("data-f", key); if (box) box.classList.remove("missing"); }
     } catch (e) { status("사진을 읽지 못했습니다: " + e.message, "err"); }
   }
@@ -1519,7 +1866,7 @@ const FORM_SCRIPT = String.raw`
   // 위치 — 계곡·숲에서는 한 번에 안 잡히므로 90초까지 계속 받으며 가장 정확한 값을 쓴다.
   // 새 기록으로 넘어가면(보내기·새로 쓰기) 받던 것을 멈춘다 — 앞 지점의 좌표가 다음 기록에 붙지 않게(gpsGen).
   let gpsWatch = null, gpsStopT = null, gpsGen = 0;
-  function gpsSay(t, kind) { const o = $("gpsOut"); if (o) o.textContent = t; if (mode === "view") toast(t, kind || "ok"); }
+  function gpsSay(t, kind) { const o = $("gpsOut"); if (o) o.textContent = t; if (mode === "view" || mode === "desk") toast(t, kind || "ok"); }
   function gpsLabel() { $("vGps").textContent = gps ? "📍 ±" + gps.acc + "m" : "📍 위치"; }
   function stopGps() { if (gpsWatch !== null && navigator.geolocation) navigator.geolocation.clearWatch(gpsWatch); gpsWatch = null; clearTimeout(gpsStopT); }
   function getGps() {
@@ -1720,6 +2067,15 @@ const FORM_SCRIPT = String.raw`
       stage.querySelectorAll(".vb.miss").forEach((el) => el.classList.remove("miss"));
       for (const f of miss) { const E = V.els.get(f.key); if (E) { E.box.classList.add("miss"); E.cells.forEach((r) => r.forEach((el) => el.classList.add("miss"))); } }
       if (miss.length) enter(NAV.indexOf(miss[0]), 1, false);
+    } else if (mode === "desk") {
+      dpages.querySelectorAll(".dbox.miss").forEach((el) => el.classList.remove("miss"));
+      for (const f of miss) { const B = D.boxes.get(f.key); if (B && B.box) B.box.classList.add("miss"); }
+      const B0 = miss.length ? D.boxes.get(miss[0].key) : null;
+      if (B0) {
+        const el = B0.ctl || B0.marks[0] || (B0.cells[0] || [])[0];
+        B0.box.scrollIntoView({ block: "center", behavior: "smooth" });
+        if (el) setTimeout(() => el.focus({ preventScroll: true }), 300);
+      }
     } else {
       form.querySelectorAll(".f.missing").forEach((el) => el.classList.remove("missing"));
       let first = null;
@@ -1809,6 +2165,7 @@ const FORM_SCRIPT = String.raw`
       if (keep) showPanel(false);
       else { go(Math.max(0, visible(0, 1)), 0, 0, { focus: false, pan: false }); V.s = fitS(); V.ty = 0; clampT(); apply(true); }   // 새 기록은 쪽 전체가 보이게
     }
+    else if (mode === "desk") { fillDesk(); if (!keep) dview.scrollTo({ top: 0, behavior: "smooth" }); }
     else { renderList(); if (!keep) window.scrollTo({ top: 0, behavior: "smooth" }); }
   }
   function undoable(msg, key, doIt) {               // 지우기 뒤 '되돌리기' — 지운 항목만 되돌린다(그사이 다른 칸에 쓴 값은 그대로)
