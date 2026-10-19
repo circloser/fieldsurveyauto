@@ -2,6 +2,7 @@
 // 기록은 오토다타 웹(클라우드플레어)에 모였다가 이 PC의 도우미가 관리 키로 가져온다(/api/forms/…, core/forms.py).
 const $ = (id) => document.getElementById(id);
 let FORMS = [], SELECTED = null, TIMER = null, SYNCING = false;
+const LAST_COUNT = {};                 // 양식별 마지막으로 본 기록 수(바뀌면 원본 목록·전사 품질을 새로)
 const POLL_MS = 5000;
 
 function showOverlay(m) { $("overlayMsg").textContent = m || "처리 중…"; $("overlay").hidden = false; }
@@ -35,7 +36,7 @@ $("publishBtn").addEventListener("click", async () => {
   try {
     const d = await api("/api/forms/publish", {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ template, title: $("titleInput").value.trim(), gps: $("gpsChk").checked }),
+      body: JSON.stringify({ template, title: $("titleInput").value.trim(), gps: $("gpsChk").checked, weather: $("wxChk").checked }),
     });
     $("publishMsg").textContent = `만들었습니다 — 아래 2번에서 공유 링크·QR 을 조사자에게 전하세요.` + (d.form.has_pdf ? "" : " (이 템플릿은 양식 PDF 가 없어 현장조사표 PDF 는 만들 수 없고 엑셀만 됩니다)");
     $("titleInput").value = "";
@@ -207,7 +208,7 @@ async function autoPublish() {
     const d = await api("/api/forms/auto/publish", {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ doc_id: AUTO.doc_id, name: AUTO.name, boxes: AUTO.boxes,
-                             title: $("titleInput").value.trim() || AUTO.title, gps: $("gpsChk").checked }),
+                             title: $("titleInput").value.trim() || AUTO.title, gps: $("gpsChk").checked, weather: $("wxChk").checked }),
     });
     $("publishMsg").textContent = `만들었습니다 — 템플릿 '${d.template}' 으로 저장하고 디지털 양식을 공개했습니다. 아래 2번의 공유 링크·QR 을 조사자에게 전하세요.`;
     resetAuto(); $("titleInput").value = "";
@@ -274,11 +275,183 @@ function renderDetail() {
   $("closeBtn").textContent = f.closed ? "▶ 입력 다시 열기" : "⏸ 입력 닫기";
   $("excelBtn").href = `/api/forms/${f.id}/excel`;
   $("pdfBtn").href = `/api/forms/${f.id}/pdf`;
+  $("proofBtn").href = `/api/forms/${f.id}/pdf?proof=1`;
+  $("proofBtn").setAttribute("aria-disabled", f.has_pdf ? "false" : "true");
   $("pdfBtn").setAttribute("aria-disabled", f.has_pdf ? "false" : "true");
   $("pdfBtn").title = f.has_pdf ? "" : "이 양식의 템플릿에는 양식 PDF 가 없어 조사표 PDF 를 만들 수 없습니다";
   $("exportMsg").textContent = f.has_pdf ? "" : "이 템플릿은 양식 PDF 없이 저장되어 현장조사표 PDF 는 만들 수 없습니다. 템플릿 디자이너에서 양식 PDF 를 연 채로 저장한 뒤 양식을 다시 만들면 됩니다.";
+  const paper = !!(f.has_pdf && f.view_pages > 0);      // 종이 원본 대조는 조사표 그림(양식 PDF)이 있는 양식만
+  $("sheetCard").hidden = !paper;
+  if (paper) { tLink(f); loadSheets(); }
+  $("ctxCard").hidden = false; renderCtx(f);
   startTimer();
 }
+
+// ---- 현장 맥락 · 조사구역 · 종 목록 · 조사자 링크(core/fieldctx.py)
+const CTX_NAME = { zone: "조사구역", zone_code: "구역 코드", lat: "위도", lon: "경도", coord: "좌표", date: "오늘 날짜", time: "지금 시각",
+                   weather: "기상 관측", temp: "기온 관측", surveyor: "조사자(링크)", org: "조사 기관(링크)", license: "자격 번호(링크)",
+                   approver: "확인자(승인)", species: "종 목록", sci: "학명(종 목록)" };
+function renderCtx(f) {
+  const def = f.definition || { fields: [] };
+  const items = [];
+  for (const x of def.fields || []) {
+    if (x.ctx) items.push(`${esc(x.label || x.key)} ← ${CTX_NAME[x.ctx] || x.ctx}`);
+    for (const [c, k] of Object.entries(x.col_ctx || {})) items.push(`${esc(x.label || x.key)}·${esc(c)} ← ${CTX_NAME[k] || k}`);
+  }
+  $("ctxFields").innerHTML = items.length ? "칸별 출처: " + items.join(" · ") + (def.weather ? "" : " · <i>날씨 자동 입력은 양식을 만들 때 켭니다</i>") : "이 양식에는 맥락 출처로 채울 칸이 없습니다(라벨로 찾지 못함).";
+  $("zoneInfo").textContent = (f.zones || []).length ? `${f.zones.length}개 — ` + f.zones.slice(0, 4).map((z) => z.name).join(", ") + (f.zones.length > 4 ? " …" : "") : "아직 없음";
+  $("spInfo").textContent = f.species_n ? `${f.species_n}종` : "아직 없음";
+  const sv = f.surveyors || [];
+  $("svTable").innerHTML = sv.length ? `<thead><tr><th>조사자</th><th>소속</th><th>자격 번호</th><th>기한</th><th>링크</th><th></th></tr></thead><tbody>`
+    + sv.map((s) => `<tr><td>${esc(s.name)}</td><td>${esc(s.org || "")}</td><td>${esc(s.license || "")}</td><td>${esc(s.expires || "")}</td>`
+      + `<td>${s.revoked ? '<span class="badge bad">취소됨</span>' : `<button class="mini-btn" data-sv-copy="${esc(s.sid)}">📋 복사</button> <a class="mini-btn" target="_blank" rel="noopener" href="/api/forms/${f.id}/surveyors/${esc(s.sid)}/qr.svg">QR</a>`}</td>`
+      + `<td>${s.revoked ? "" : `<button class="mini-btn danger" data-sv-revoke="${esc(s.sid)}">취소</button>`}</td></tr>`).join("") + "</tbody>" : "";
+}
+async function ctxUpload(kind, file) {
+  const f = current(); if (!f || !file) return;
+  const fd = new FormData(); fd.append("file", file, file.name);
+  showOverlay(kind === "zones" ? "조사구역을 올리는 중…" : "종 목록을 올리는 중…");
+  try {
+    const d = await api(`/api/forms/${f.id}/${kind}`, { method: "POST", body: fd });
+    if (kind === "zones") { f.zones = d.zones; $("ctxMsg").textContent = `조사구역 ${d.zones.length}개를 올렸습니다 — 입력 화면을 다시 열면 위치로 구역 칸을 채웁니다.`; }
+    else { f.species_n = d.species; $("ctxMsg").textContent = `종 목록 ${d.species}종을 올렸습니다(예: ${(d.sample || []).map((x) => x[0] + (x[1] ? " " + x[1] : "")).join(", ")}).`; }
+    renderCtx(f);
+  } catch (e) { $("ctxMsg").textContent = "올리지 못했습니다: " + e.message; } finally { hideOverlay(); }
+}
+$("zonePick").addEventListener("click", () => $("zoneFile").click());
+$("zoneFile").addEventListener("change", () => { const x = $("zoneFile").files[0]; $("zoneFile").value = ""; ctxUpload("zones", x); });
+$("spPick").addEventListener("click", () => $("spFile").click());
+$("spFile").addEventListener("change", () => { const x = $("spFile").files[0]; $("spFile").value = ""; ctxUpload("species", x); });
+$("svIssue").addEventListener("click", async () => {
+  const f = current(); if (!f) return;
+  try {
+    const d = await api(`/api/forms/${f.id}/surveyors`, { method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: $("svName").value, org: $("svOrg").value, license: $("svLic").value, days: Number($("svDays").value) || 90 }) });
+    Object.assign(f, d.form); renderCtx(f);
+    $("svName").value = ""; $("svLic").value = "";
+    $("ctxMsg").textContent = `${d.surveyor.name} 님의 조사자 링크를 만들었습니다(${d.surveyor.expires}까지) — '복사' 또는 QR 로 그 사람에게만 주세요.`;
+  } catch (e) { $("ctxMsg").textContent = "만들지 못했습니다: " + e.message; }
+});
+$("svTable").addEventListener("click", async (e) => {
+  const f = current(); if (!f) return;
+  const c = e.target.closest("[data-sv-copy]"), r = e.target.closest("[data-sv-revoke]");
+  if (c) {
+    const s = (f.surveyors || []).find((x) => x.sid === c.dataset.svCopy); if (!s) return;
+    try { await navigator.clipboard.writeText(s.url); c.textContent = "✅ 복사됨"; } catch (err) { prompt("조사자 링크", s.url); }
+    setTimeout(() => (c.textContent = "📋 복사"), 1500);
+  } else if (r) {
+    if (!confirm("이 조사자 링크를 취소할까요? 그 링크로 보낸 기록은 '인증 안 됨'으로 들어옵니다.")) return;
+    try { const d = await api(`/api/forms/${f.id}/surveyors/${r.dataset.svRevoke}/revoke`, { method: "POST" }); Object.assign(f, d.form); renderCtx(f); }
+    catch (err) { alert(err.message); }
+  }
+});
+$("entryTable").addEventListener("click", async (e) => {      // 확인자 승인 · 취소
+  const b = e.target.closest("[data-approve]"); if (!b) return;
+  const f = current(); if (!f) return;
+  const un = b.dataset.un === "1";
+  let name = "";
+  if (!un) {
+    try { name = localStorage.getItem("autodata_approver") || ""; } catch (err) {}
+    name = prompt("승인자 이름 — 현장조사표 PDF·엑셀의 확인자 칸에 들어갑니다. 승인 뒤 값이 바뀌면 승인이 무효가 됩니다.", name);
+    if (!name) return;
+    try { localStorage.setItem("autodata_approver", name); } catch (err) {}
+  }
+  try { await api(`/api/forms/${f.id}/approve`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ entry: b.dataset.approve, name, unapprove: un }) }); refreshEntries(false); }
+  catch (err) { alert(err.message); }
+});
+
+// ---- 종이 원본 대조 · 옮겨 적기(core/sheets.py)
+const METHOD = { anchor: "라벨 앵커", ecc: "표 선 정합", page: "용지 윤곽", skew: "기울기", scale: "크기 맞춤" };
+function methodText(m) { return String(m || "").split("+").map((x) => METHOD[x] || x).join(" + "); }
+function tLink(f) {
+  const url = f.transcribe_key ? `${f.share_url}&t=${f.transcribe_key}` : "";
+  $("tLinkRow").hidden = !url; $("tLink").value = url; $("tOpen").href = url || "#";
+}
+async function loadSheets() {
+  const f = current(); if (!f || $("sheetCard").hidden) return;
+  let d;
+  try { d = await api(`/api/forms/${f.id}/sheets`); } catch (e) { $("sheetTable").innerHTML = `<tbody><tr><td class="empty-hint">원본 목록을 읽지 못했습니다: ${esc(e.message)}</td></tr></tbody>`; return; }
+  if (current() !== f) return;
+  if (d.transcribe_url) { const m = /[?&]t=([a-z0-9]+)/.exec(d.transcribe_url); if (m) f.transcribe_key = m[1]; tLink(f); }
+  const rows = d.sheets || [];
+  const done = rows.filter((s) => s.done).length;
+  $("sheetPill").textContent = `${rows.length}벌` + (rows.length ? ` · 옮겨 적음 ${done}` : "");
+  $("sheetTable").innerHTML = `<thead><tr><th>#</th><th>원본</th><th>쪽</th><th>정합</th><th>상태</th><th></th></tr></thead><tbody>`
+    + (rows.map((s, i) => {
+      const pages = (s.pages || []).map(Number).filter((p) => Number.isInteger(p));
+      const thumbs = pages.map((pg) => `<a href="/api/forms/${f.id}/sheets/${esc(s.sid)}/page/${pg}" target="_blank" rel="noopener"><img class="sheet-thumb" loading="lazy" src="/api/forms/${f.id}/sheets/${esc(s.sid)}/page/${pg}" alt="${pg + 1}쪽"></a>`).join(" ");
+      const al = (s.align || []).map((p) => `<span class="${p.score < 0.45 ? "score-low" : ""}" title="정합 점수 = 양식에 인쇄된 선·글자가 원본과 겹치는 비율">${methodText(p.method)} ${Math.round((p.score || 0) * 100)}%</span>${p.anchors ? ` · 앵커 ${p.anchors}` : ""}`).join("<br>");
+      const warn = (s.warnings || []).map((w) => `<div class="muted">⚠ ${esc(w)}</div>`).join("");
+      return `<tr><td>${s.seq || i + 1}</td><td>${esc(s.name || "")}${warn}</td><td>${thumbs}</td><td>${al || (d.offline ? "" : "-")}</td>`
+        + `<td>${s.done ? `✅ 옮겨 적음<div class="muted">${esc(String(s.done).replace("T", " ").slice(0, 16))}</div>` : (d.offline ? "?" : "⬜ 대기")}</td>`
+        + `<td><button class="mini-btn danger" data-del="${esc(s.sid)}" title="웹과 이 PC 에서 이 원본을 지웁니다(옮겨 적은 기록은 그대로)">✕</button></td></tr>`;
+    }).join("") || `<tr><td colspan="6" class="empty-hint">아직 올린 원본이 없습니다.</td></tr>`) + "</tbody>"
+    + (d.offline ? `<tfoot><tr><td colspan="6" class="muted">오토다타 웹에 연결하지 못해 이 PC 에 남은 것만 보입니다.</td></tr></tfoot>` : "");
+}
+$("sheetTable").addEventListener("click", async (e) => {
+  const b = e.target.closest("[data-del]"); if (!b) return;
+  const f = current(); if (!f || !confirm("이 원본을 지울까요? (이미 옮겨 적어 보낸 기록은 그대로 남습니다)")) return;
+  try { await api(`/api/forms/${f.id}/sheets/${b.dataset.del}`, { method: "DELETE" }); loadSheets(); } catch (err) { alert(err.message); }
+});
+async function uploadSheets(files) {
+  const f = current(); if (!f || !files.length) return;
+  const fd = new FormData();
+  for (const x of files) fd.append("files", x, x.name);
+  $("sheetProg").hidden = false; $("sheetBar").style.width = "2%"; $("sheetMsg").textContent = "원본을 올리는 중…";
+  try {
+    const { job } = await api(`/api/forms/${f.id}/sheets`, { method: "POST", body: fd });
+    for (;;) {
+      await new Promise((r) => setTimeout(r, 1000));
+      const st = await api(`/api/forms/${f.id}/sheets/job/${job}`);
+      if (st.total) $("sheetBar").style.width = Math.max(2, Math.round(st.done / st.total * 100)) + "%";
+      $("sheetMsg").textContent = st.msg || "";
+      if (st.state === "ok") {
+        const r = st.result || {};
+        $("sheetBar").style.width = "100%";
+        const warn = (r.sheets || []).reduce((n, s) => n + (s.warnings || []).length, 0);
+        $("sheetMsg").textContent = `원본 ${(r.sheets || []).length}벌을 올렸습니다` + (r.ocr ? "" : " (글자 인식 기능이 없어 손글씨 유무·√ 만 대조합니다)")
+          + (r.learned ? ` · 앞서 배운 판독 교정으로 ${r.learned}칸을 바로잡음` : "") + (warn ? ` · 확인할 점 ${warn}건 — 표의 ⚠ 를 보세요` : "") + ".";
+        if (r.transcribe_url) { const m = /[?&]t=([a-z0-9]+)/.exec(r.transcribe_url); if (m) f.transcribe_key = m[1]; tLink(f); }
+        break;
+      }
+      if (st.state === "err") { $("sheetMsg").textContent = "올리지 못했습니다: " + (st.error || ""); break; }
+    }
+  } catch (e) { $("sheetMsg").textContent = "올리지 못했습니다: " + e.message; }
+  loadSheets();
+}
+$("sheetPick").addEventListener("click", () => $("sheetFile").click());
+$("sheetFile").addEventListener("change", () => { const fs = Array.from($("sheetFile").files || []); $("sheetFile").value = ""; uploadSheets(fs); });
+["dragenter", "dragover"].forEach((t) => $("sheetDrop").addEventListener(t, (e) => { e.preventDefault(); $("sheetDrop").classList.add("over"); }));
+["dragleave", "drop"].forEach((t) => $("sheetDrop").addEventListener(t, (e) => { e.preventDefault(); $("sheetDrop").classList.remove("over"); }));
+$("sheetDrop").addEventListener("drop", (e) => uploadSheets(Array.from((e.dataTransfer && e.dataTransfer.files) || [])));
+$("tCopy").addEventListener("click", async () => {
+  try { await navigator.clipboard.writeText($("tLink").value); } catch (e) { $("tLink").select(); document.execCommand("copy"); }
+  $("tCopy").textContent = "✅ 복사됨"; setTimeout(() => ($("tCopy").textContent = "📋 복사"), 1500);
+});
+async function loadQuality() {
+  const f = current(); if (!f || !$("qualityBox").open) return;
+  let q;
+  try { q = await api(`/api/forms/${f.id}/quality`); } catch (e) { $("qualityMsg").textContent = e.message; return; }
+  const caution = new Set(q.caution || []);
+  $("qualityMsg").textContent = q.sheets ? `원본을 보며 옮겨 적은 기록 ${q.sheets}건 · 고친 칸 ${q.fixed} · 그대로 둔 칸 ${q.kept}` : "아직 원본을 보며 옮겨 적은 기록이 없습니다.";
+  $("qualityFields").innerHTML = `<thead><tr><th>주의</th><th>항목</th><th>대조한 기록</th><th>표시</th><th>고침</th><th>그대로</th><th>전사 오류율</th></tr></thead><tbody>`
+    + ((q.fields || []).map((r) => `<tr><td><input type="checkbox" data-ck="${esc(r.key)}" ${caution.has(r.key) || (!caution.size && r.caution) ? "checked" : ""}></td><td>${esc(r.label)}${r.caution ? ' <span class="badge late">주의 칸 후보</span>' : ""}</td>`
+      + `<td>${r.seen}</td><td>${r.flag}</td><td>${r.fixed}</td><td>${r.kept}</td><td>${Math.round(r.rate * 1000) / 10}%</td></tr>`).join("") || `<tr><td colspan="7" class="empty-hint">-</td></tr>`) + "</tbody>";
+  $("qualitySenders").innerHTML = `<thead><tr><th>보낸 사람</th><th>원본</th><th>원본당 평균 시간</th><th>원본당 고친 칸</th><th>그대로 둔 칸</th></tr></thead><tbody>`
+    + ((q.senders || []).map((s) => `<tr><td>${esc(s.sender)}</td><td>${s.sheets}</td><td>${s.avg_sec}초</td><td>${s.fix_per_sheet}</td><td>${s.kept}</td></tr>`).join("") || `<tr><td colspan="5" class="empty-hint">-</td></tr>`) + "</tbody>";
+  const more = [];
+  if (q.learned) more.push(`판독 교정 ${q.learned}건을 배웠습니다 — 사람이 판독과 다르게 확정한 값으로, 다음에 올리는 원본의 판독 후보를 바로잡습니다.`);
+  for (const c of q.continuity || []) more.push(`<b class="warn">시각·위치 확인</b> ${esc(c.sender)}: 기록 ${c.a} → ${c.b} 사이 ${c.minutes}분에 ${c.km}km(시속 ${c.kmh}km) — 시각이나 좌표를 잘못 적었는지 확인하세요.`);
+  $("qualityMore").innerHTML = more.map((x) => `<div>${x}</div>`).join(""); $("qualityMore").hidden = !more.length;
+}
+$("qualityBox").addEventListener("toggle", loadQuality);
+$("cautionSave").addEventListener("click", async () => {
+  const f = current(); if (!f) return;
+  const keys = Array.from(document.querySelectorAll("#qualityFields input[data-ck]:checked")).map((x) => x.dataset.ck);
+  try { const d = await api(`/api/forms/${f.id}/caution`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ keys }) });
+        f.caution = d.caution; $("qualityMsg").textContent = `주의 칸 ${d.caution.length}개를 저장했습니다 — 입력 화면을 다시 열면 그 칸 모서리에 주황 표시가 보입니다.`; }
+  catch (e) { $("qualityMsg").textContent = "저장하지 못했습니다: " + e.message; }
+});
 
 $("copyBtn").addEventListener("click", async () => {
   const v = $("shareLink").value;
@@ -355,6 +528,10 @@ async function refreshEntries(sync) {
     }
     const d = await api(`/api/forms/${id}/entries`);
     if (SELECTED === id) renderEntries(d.form, d.entries || [], d.summary || {});
+    if (SELECTED === id && sync && LAST_COUNT[id] !== (d.entries || []).length) {   // 새 기록 — 원본 '옮겨 적음'·전사 품질도 새로
+      LAST_COUNT[id] = (d.entries || []).length;
+      loadSheets(); loadQuality();
+    }
   } catch (e) {
     $("syncMsg").textContent = "가져오기 실패: " + e.message;
   } finally { SYNCING = false; }
@@ -400,10 +577,23 @@ function renderEntries(form, entries, summary) {
   const head = ["#", "기록 시각", "보낸 사람"].concat(def.gps ? ["위치"] : []).concat(fields.map((f) => f.label || f.key));
   const rows = entries.slice().sort((a, b) => (b.seq || 0) - (a.seq || 0)).map((e) => {
     const g = ((e.meta || {}).gps) || null;
+    const xv = (e.meta || {}).xv;
+    let xvb = "";
+    if (xv && typeof xv === "object") {                 // 종이 원본을 보며 옮겨 적은 기록 — 대조에서 고친 칸·그대로 둔 칸
+      const its = Object.values(xv.items || {}).filter((x) => x && typeof x === "object" && ["missing", "extra", "mismatch", "choice"].includes(x.v));
+      const fixed = its.filter((x) => x.a || x.e > 0).length, kept = its.filter((x) => x.k).length;
+      xvb = ` <span class="badge ${fixed || kept ? "xvw" : "xv"}" title="종이 원본과 칸마다 대조해 보낸 기록입니다${fixed ? ` · 대조에서 고친 칸 ${fixed}` : ""}${kept ? ` · 그대로 둔 칸 ${kept}` : ""}">원본 대조${fixed ? ` 고침 ${fixed}` : ""}${kept ? ` 확인 ${kept}` : (fixed ? "" : " ✓")}</span>`;
+    }
     const badges = (e.corrected ? ` <span class="badge fix" title="앞선 기록을 고쳐서 다시 보낸 기록입니다">고침</span>` : "")
-      + (e.late ? ` <span class="badge late" title="입력을 닫은 뒤에 도착한 기록입니다(닫기 전에 써 둔 기록)">늦게 도착</span>` : "");
-    const cells = [`<td>${e.seq}${badges}</td>`, `<td>${esc(e.created_local || e.created)}</td>`,
-      `<td>${esc(String((e.meta || {}).sender || ""))}</td>`];
+      + (e.late ? ` <span class="badge late" title="입력을 닫은 뒤에 도착한 기록입니다(닫기 전에 써 둔 기록)">늦게 도착</span>` : "") + xvb;
+    const m = e.meta || {}, ap = e.approval;
+    const who = esc(String(m.sender || "")) + (m.auth && typeof m.auth === "object" ? ` <span class="badge auth" title="조사자 링크의 서명을 웹이 확인했습니다${m.auth.o ? " · " + esc(String(m.auth.o)) : ""}">🔒 인증</span>` : "")
+      + (m.auth_err ? ` <span class="badge bad" title="${esc(String(m.auth_err))}">인증 안 됨</span>` : "");
+    const apHtml = ap ? (ap.valid ? `<span class="badge ok" title="${esc(ap.at)}">승인 ${esc(ap.name)}</span> <button class="ap-btn" data-approve="${esc(e.id)}" data-un="1">취소</button>`
+      : `<span class="badge bad" title="승인한 뒤 값이 바뀌었습니다(고쳐 보낸 기록)">승인 무효</span> <button class="ap-btn" data-approve="${esc(e.id)}">다시 승인</button>`)
+      : `<button class="ap-btn" data-approve="${esc(e.id)}">승인</button>`;
+    const cells = [`<td>${e.seq}${badges}<div>${apHtml}</div></td>`, `<td>${esc(e.created_local || e.created)}</td>`,
+      `<td>${who}</td>`];
     const lat = Number(g && g.lat), lon = Number(g && g.lon), okLoc = g && Number.isFinite(lat) && Number.isFinite(lon);   // 휴대전화가 보낸 값 — 숫자일 때만
     if (def.gps) cells.push(`<td>${okLoc ? `<a href="https://map.kakao.com/link/map/${esc(String(lat))},${esc(String(lon))}" target="_blank" rel="noopener">${esc(String(lat))}, ${esc(String(lon))}</a>` : ""}</td>`);
     fields.forEach((f) => cells.push(`<td title="${esc(String((e.values || {})[f.key] ?? ""))}">${cellValue(f, e)}</td>`));
@@ -437,6 +627,7 @@ async function download(url, btn) {
 }
 $("excelBtn").addEventListener("click", (ev) => { ev.preventDefault(); download($("excelBtn").getAttribute("href"), $("excelBtn")); });
 $("pdfBtn").addEventListener("click", (ev) => { ev.preventDefault(); download($("pdfBtn").getAttribute("href"), $("pdfBtn")); });
+$("proofBtn").addEventListener("click", (ev) => { ev.preventDefault(); download($("proofBtn").getAttribute("href"), $("proofBtn")); });
 
 document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible" && SELECTED) refreshEntries(true); });
 

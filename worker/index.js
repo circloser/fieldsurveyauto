@@ -8,13 +8,21 @@
 //   · 사진은 기기에서 줄여(긴 변 1280px, JPEG) 보내고 기록과 따로 저장한다(행당 2MB 한도).
 //   · 조사표 보며 입력: 도우미가 양식 쪽 그림(PNG, 쪽마다 수십 KB)을 PUT /api/forms/<id>/pages/<n> 으로 올리고,
 //     휴대전화는 그 그림을 축소판으로 보여 준다(핀치 줌·칸 누르기, 아래 입력 창에서 ‹ 이전 · 다음 ›). 그림이 없으면 목록 입력.
+//   · 종이 원본 대조(특허 기술설명자료 11절): 도우미가 작성된 종이 조사표(스캔·사진)를 양식 좌표로 펴고 칸별 원본 신호
+//     (잉크 비율·판독 후보·√ 판정)를 만들어 POST /api/forms/<id>/sheets 로 올린다. 옮겨 적기 링크(?k=…&t=<전사 키>)로 연
+//     입력 화면은 지금 칸의 손글씨를 확대해 보여 주고, 보내기 전에 칸마다 대조해 누락·불일치를 그 칸에 표시한다.
 import { DurableObject } from "cloudflare:workers";
+import { XV_CORE } from "./xv_core.js";
+import { CTX_CORE } from "./ctx_core.js";
 
 const ID_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789";   // 헷갈리는 글자(0 o 1 l i) 제외
 const MAX_ENTRY_JSON = 8 * 1024 * 1024;
 const MAX_PHOTO_BYTES = 1500 * 1024;
 const MAX_PHOTOS = 8;
 const MAX_PAGE_BYTES = 1800 * 1024;     // 쪽 그림 한 장(SQLite 값 2MB 한도 안) — 보통 수십 KB
+const MAX_SHEET_JSON = 12 * 1024 * 1024;  // 종이 원본 한 벌(펴 놓은 쪽 그림 + 칸별 원본 신호)
+const MAX_SHEET_PAGE = 1500 * 1024;       // 펴 놓은 원본 한 쪽(JPEG)
+const MAX_SHEETS = 2000;
 
 function randomId(n) {
   const buf = new Uint8Array(n);
@@ -40,6 +48,24 @@ function timingSafeEqual(a, b) {
   let diff = 0;
   for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
   return diff === 0;
+}
+
+// ---- 조사자 서명 토큰(특허 기술설명자료 12절): 도우미가 '조사자 링크'에 넣는 base64url(프로필 JSON) + "." + HMAC-SHA256(관리 키)
+function b64url(bytes) {
+  let s = "";
+  for (const b of new Uint8Array(bytes)) s += String.fromCharCode(b);
+  return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+function unb64url(s) {
+  s = s.replace(/-/g, "+").replace(/_/g, "/");
+  while (s.length % 4) s += "=";
+  const bin = atob(s), u = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+  return u;
+}
+async function hmacB64(key, msg) {
+  const k = await crypto.subtle.importKey("raw", new TextEncoder().encode(key), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  return b64url(await crypto.subtle.sign("HMAC", k, new TextEncoder().encode(msg)));
 }
 
 function decodeDataUrl(s) {
@@ -69,6 +95,12 @@ export class FormRoom extends DurableObject {
     // 조사표 보며 입력 — 양식 쪽 그림(도우미가 만들어 올림, 쪽마다 한 행)
     this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS pages (
       page INTEGER PRIMARY KEY, mime TEXT NOT NULL, data BLOB NOT NULL)`);
+    // 종이 원본 대조 — 원본 한 벌(칸별 원본 신호)과 펴 놓은 쪽 그림. record: 이 원본을 옮겨 적어 보낸 기록 id
+    this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS sheets (
+      sid TEXT PRIMARY KEY, seq INTEGER NOT NULL, name TEXT NOT NULL, created TEXT NOT NULL,
+      signals_json TEXT NOT NULL, record TEXT, done TEXT)`);
+    this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS sheet_pages (
+      sid TEXT NOT NULL, page INTEGER NOT NULL, mime TEXT NOT NULL, data BLOB NOT NULL, PRIMARY KEY (sid, page))`);
   }
 
   _meta(k) {
@@ -102,14 +134,155 @@ export class FormRoom extends DurableObject {
     if (!this.exists()) return { error: "없는 양식입니다.", status: 404 };
     if (!this._checkWrite(writeKey)) return { error: "링크의 키가 맞지 않습니다.", status: 403 };
     const pages = this.ctx.storage.sql.exec("SELECT page FROM pages ORDER BY page").toArray().map((r) => r.page);
+    let caution = [], zones = [];
+    try { caution = JSON.parse(this._meta("caution") || "[]"); } catch (e) {}
+    try { zones = JSON.parse(this._meta("zones") || "[]"); } catch (e) {}
     return { definition: JSON.parse(this._meta("definition")), closed: this._meta("closed") === "1",
-             created: this._meta("created"), pages };    // 올라온 쪽 그림 — 휴대전화는 그림이 다 있을 때만 '조사표 보며 입력'
+             created: this._meta("created"), pages, caution, zones,    // 올라온 쪽 그림 — 휴대전화는 그림이 다 있을 때만 '조사표 보며 입력'
+             species: !!this._meta("species") };
+  }
+
+  // ---- 현장 맥락(조사구역·종 목록·조사자 토큰)
+  async _verifyToken(token) {
+    const m = /^([A-Za-z0-9_-]{10,1200})\.([A-Za-z0-9_-]{20,100})$/.exec(token || "");
+    if (!m) return { err: "조사자 링크 형식이 맞지 않습니다" };
+    const want = await hmacB64(this._meta("admin_key") || "", m[1]);
+    if (!timingSafeEqual(want, m[2])) return { err: "조사자 링크의 서명이 맞지 않습니다" };
+    let p;
+    try { p = JSON.parse(new TextDecoder().decode(unb64url(m[1]))); } catch (e) { return { err: "조사자 링크 형식이 맞지 않습니다" }; }
+    const prof = { s: String(p.s || "").slice(0, 32), n: String(p.n || "").slice(0, 40), o: String(p.o || "").slice(0, 60), l: String(p.l || "").slice(0, 40), e: Number(p.e) || 0 };
+    let revoked = [];
+    try { revoked = JSON.parse(this._meta("revoked") || "[]"); } catch (e) {}
+    if (revoked.some((x) => (Array.isArray(x) ? x[0] : x) === prof.s)) return { err: "취소된 조사자 링크입니다", p: prof };
+    if (prof.e && Date.now() / 1000 > prof.e) return { err: "기한이 지난 조사자 링크입니다", p: prof };
+    return { p: prof };
+  }
+
+  /** 입력 페이지 — 링크의 조사자 토큰을 확인해 프로필(이름·소속·자격 번호)을 준다. */
+  async profile(writeKey, token) {
+    if (!this.exists() || !this._checkWrite(writeKey)) return { err: "키" };
+    return this._verifyToken(token);
+  }
+
+  _adminSet(adminKey, k, v, limit) {
+    if (!this.exists()) return { error: "없는 양식입니다.", status: 404 };
+    if (!this._checkAdmin(adminKey)) return { error: "관리 키가 맞지 않습니다.", status: 403 };
+    const s = JSON.stringify(v);
+    if (s.length > limit) return { error: "너무 큽니다(" + Math.round(limit / 1024) + "KB 까지).", status: 413 };
+    if (Array.isArray(v) && !v.length) this.ctx.storage.sql.exec("DELETE FROM meta WHERE k = ?", k); else this._setMeta(k, s);
+    return { ok: true, n: Array.isArray(v) ? v.length : 0 };
+  }
+  setZones(adminKey, zones) { return this._adminSet(adminKey, "zones", Array.isArray(zones) ? zones.slice(0, 500) : [], 700 * 1024); }
+  setSpecies(adminKey, list) {
+    const clean = (Array.isArray(list) ? list : []).filter((x) => Array.isArray(x) && x[0]).slice(0, 40000).map((x) => [String(x[0]).slice(0, 60), String(x[1] || "").slice(0, 80)]);
+    return this._adminSet(adminKey, "species", clean, 1800 * 1024);
+  }
+  getSpecies(writeKey) {
+    if (!this.exists()) return { error: "없는 양식입니다.", status: 404 };
+    if (!this._checkWrite(writeKey)) return { error: "링크의 키가 맞지 않습니다.", status: 403 };
+    return { species: JSON.parse(this._meta("species") || "[]") };
+  }
+  revoke(adminKey, sid, exp) {                        // 취소 목록 — 토큰 기한이 지난 것만 지운다(개수로 밀어내면 취소한 토큰이 되살아난다)
+    let list = [];
+    try { list = JSON.parse(this._meta("revoked") || "[]"); } catch (e) {}
+    const now = Date.now() / 1000;
+    list = list.map((x) => (Array.isArray(x) ? x : [x, now + 730 * 86400])).filter((x) => x[1] > now);
+    if (sid && !list.some((x) => x[0] === sid)) list.push([String(sid).slice(0, 32), Number(exp) > now ? Number(exp) : now + 730 * 86400]);
+    return this._adminSet(adminKey, "revoked", list, 256 * 1024);
+  }
+
+  // ---- 종이 원본 대조
+  _checkSheets(writeKey, tKey, adminKey) {
+    if (adminKey && this._checkAdmin(adminKey)) return true;
+    const t = this._meta("transcribe_key");
+    return !!t && this._checkWrite(writeKey) && timingSafeEqual(t, tKey || "");
+  }
+
+  /** 원본 한 벌 올리기(관리 키) — {name, signals, pages: [{page, img: dataURL}]} → {sid, seq, tkey}. */
+  addSheet(adminKey, body) {
+    if (!this.exists()) return { error: "없는 양식입니다.", status: 404 };
+    if (!this._checkAdmin(adminKey)) return { error: "관리 키가 맞지 않습니다.", status: 403 };
+    const pages = Array.isArray(body.pages) ? body.pages : [];
+    if (!pages.length || pages.length > 30) return { error: "원본 쪽 그림이 없거나 너무 많습니다.", status: 400 };
+    const rows = [];
+    for (const p of pages) {
+      const dec = decodeDataUrl(p && p.img);
+      if (!dec || !Number.isInteger(p.page) || p.page < 0 || p.page > 999 || dec.bytes.byteLength > MAX_SHEET_PAGE) return { error: "원본 쪽 그림 형식이 맞지 않거나 너무 큽니다.", status: 400 };
+      rows.push([p.page, dec.mime, dec.bytes.buffer]);
+    }
+    const signals = body.signals && typeof body.signals === "object" ? body.signals : {};
+    const sj = JSON.stringify(signals);
+    if (sj.length > 1500 * 1024) return { error: "칸별 원본 신호가 너무 큽니다.", status: 413 };
+    const n = this.ctx.storage.sql.exec("SELECT COUNT(*) AS n, COALESCE(MAX(seq), 0) AS last FROM sheets").one();
+    if (n.n >= MAX_SHEETS) return { error: "원본은 양식 하나에 " + MAX_SHEETS + "벌까지 올릴 수 있습니다.", status: 413 };
+    let tkey = this._meta("transcribe_key");
+    if (!tkey) { tkey = randomId(16); this._setMeta("transcribe_key", tkey); }
+    const sid = randomId(12), seq = n.last + 1;
+    this.ctx.storage.sql.exec("INSERT INTO sheets (sid, seq, name, created, signals_json) VALUES (?, ?, ?, ?, ?)",
+      sid, seq, String(body.name || ("원본 " + seq)).slice(0, 80), new Date().toISOString(), sj);
+    for (const [page, mime, buf] of rows) this.ctx.storage.sql.exec("INSERT OR REPLACE INTO sheet_pages (sid, page, mime, data) VALUES (?, ?, ?, ?)", sid, page, mime, buf);
+    return { ok: true, sid, seq, tkey };
+  }
+
+  /** 원본 목록(전사 키 또는 관리 키). */
+  listSheets(writeKey, tKey, adminKey) {
+    if (!this.exists()) return { error: "없는 양식입니다.", status: 404 };
+    if (!this._checkSheets(writeKey, tKey, adminKey)) return { error: "옮겨 적기 링크의 키가 맞지 않습니다.", status: 403 };
+    const pg = new Map();
+    for (const r of this.ctx.storage.sql.exec("SELECT sid, page FROM sheet_pages ORDER BY page").toArray()) {
+      if (!pg.has(r.sid)) pg.set(r.sid, []);
+      pg.get(r.sid).push(r.page);
+    }
+    const sheets = this.ctx.storage.sql.exec("SELECT sid, seq, name, created, record, done FROM sheets ORDER BY seq").toArray()
+      .map((r) => ({ sid: r.sid, seq: r.seq, name: r.name, created: r.created, record: r.record || null, done: r.done || null, pages: pg.get(r.sid) || [] }));
+    const out = { sheets };
+    if (adminKey && this._checkAdmin(adminKey)) out.tkey = this._meta("transcribe_key") || null;
+    return out;
+  }
+
+  getSheet(writeKey, tKey, adminKey, sid) {
+    if (!this.exists()) return { error: "없는 양식입니다.", status: 404 };
+    if (!this._checkSheets(writeKey, tKey, adminKey)) return { error: "옮겨 적기 링크의 키가 맞지 않습니다.", status: 403 };
+    const rows = this.ctx.storage.sql.exec("SELECT sid, seq, name, created, signals_json, record, done FROM sheets WHERE sid = ?", sid).toArray();
+    if (!rows.length) return { error: "없는 원본입니다(담당자가 지웠을 수 있습니다).", status: 404 };
+    const r = rows[0];
+    const pages = this.ctx.storage.sql.exec("SELECT page FROM sheet_pages WHERE sid = ? ORDER BY page", sid).toArray().map((x) => x.page);
+    return { sid: r.sid, seq: r.seq, name: r.name, created: r.created, record: r.record || null, done: r.done || null, pages, signals: JSON.parse(r.signals_json) };
+  }
+
+  getSheetPage(writeKey, tKey, adminKey, sid, page) {
+    if (!this.exists()) return { error: "없는 양식입니다.", status: 404 };
+    if (!this._checkSheets(writeKey, tKey, adminKey)) return { error: "옮겨 적기 링크의 키가 맞지 않습니다.", status: 403 };
+    const rows = this.ctx.storage.sql.exec("SELECT mime, data FROM sheet_pages WHERE sid = ? AND page = ?", sid, page).toArray();
+    if (!rows.length) return { error: "원본 쪽 그림 없음", status: 404 };
+    return { mime: rows[0].mime, data: rows[0].data };
+  }
+
+  deleteSheet(adminKey, sid) {
+    if (!this.exists()) return { error: "없는 양식입니다.", status: 404 };
+    if (!this._checkAdmin(adminKey)) return { error: "관리 키가 맞지 않습니다.", status: 403 };
+    this.ctx.storage.sql.exec("DELETE FROM sheet_pages WHERE sid = ?", sid);
+    this.ctx.storage.sql.exec("DELETE FROM sheets WHERE sid = ?", sid);
+    return { ok: true };
+  }
+
+  /** 주의 칸(전사 오류가 잦은 칸) — 도우미가 전사 품질로 정한다. 입력 화면이 그 칸에 '주의'를 표시. */
+  setCaution(adminKey, keys) {
+    if (!this.exists()) return { error: "없는 양식입니다.", status: 404 };
+    if (!this._checkAdmin(adminKey)) return { error: "관리 키가 맞지 않습니다.", status: 403 };
+    const list = (Array.isArray(keys) ? keys : []).map((k) => String(k).slice(0, 200)).slice(0, 300);
+    this._setMeta("caution", JSON.stringify(list));
+    return { ok: true, caution: list };
   }
 
   /** 현장에서 보낸 기록 하나 저장 — 같은 id 가 다시 오면(재전송) 기존 번호를 돌려준다. */
-  submit(writeKey, entry) {
+  async submit(writeKey, entry, tKey) {
     if (!this.exists()) return { error: "없는 양식입니다.", status: 404 };
     if (!this._checkWrite(writeKey)) return { error: "링크의 키가 맞지 않습니다.", status: 403 };
+    // 조사자 링크로 보낸 기록 — 서명을 확인해 보낸 사람을 인증된 값으로(서명 확인은 기다림이 있어 저장 전에 먼저 끝낸다)
+    let auth = null, authErr = "";
+    const tok = entry && entry.meta && typeof entry.meta.tok === "string" ? entry.meta.tok : "";
+    if (tok) { const r = await this._verifyToken(tok); if (r.p && !r.err) auth = r.p; else authErr = r.err || "확인 실패"; }
     const id = String(entry.id || "").slice(0, 64);
     if (!/^[A-Za-z0-9_-]{8,64}$/.test(id)) return { error: "기록 id 형식 오류", status: 400 };
     const dup = this.ctx.storage.sql.exec("SELECT seq FROM entries WHERE id = ?", id).toArray();
@@ -122,6 +295,21 @@ export class FormRoom extends DurableObject {
     }
     const values = entry.values && typeof entry.values === "object" ? entry.values : {};
     const meta = entry.meta && typeof entry.meta === "object" ? entry.meta : {};
+    delete meta.tok; delete meta.auth; delete meta.auth_err;   // 인증 결과는 서버만 쓴다
+    // 종이 원본 표시는 옮겨 적기 링크(전사 키)로 보낸 기록의, 있는 원본만 — 아니면 원본·대조 기록을 떼고 잠긴 칸을 강제한다
+    if (meta.sheet !== undefined) {
+      const sid = typeof meta.sheet === "string" ? meta.sheet.slice(0, 32) : "";
+      const ok = sid && this._checkSheets(writeKey, tKey, null) && this.ctx.storage.sql.exec("SELECT 1 FROM sheets WHERE sid = ?", sid).toArray().length;
+      if (ok) meta.sheet = sid; else { delete meta.sheet; delete meta.xv; }
+    }
+    if (auth) {
+      meta.auth = { s: auth.s, n: auth.n, o: auth.o, l: auth.l };
+      if (auth.n) meta.sender = auth.n;
+      if (!meta.sheet) {                                      // 현장 기록이면 잠긴 칸(양식 정의 locks — PC 가 정함)을 프로필 값으로
+        const def = JSON.parse(this._meta("definition")), locks = def.locks || {};
+        for (const [role, v] of [["surveyor", auth.n], ["org", auth.o], ["license", auth.l]]) if (v && typeof locks[role] === "string") values[locks[role]] = v;
+      }
+    } else if (authErr) meta.auth_err = authErr;
     const photos = entry.photos && typeof entry.photos === "object" ? entry.photos : {};
     const photoRows = [];
     if (Object.keys(photos).length > MAX_PHOTOS) return { error: `사진은 기록 하나에 ${MAX_PHOTOS}장까지 보낼 수 있습니다.`, status: 413 };
@@ -137,6 +325,12 @@ export class FormRoom extends DurableObject {
       id, created, now, String(entry.client_id || "").slice(0, 64), JSON.stringify(values), JSON.stringify(meta)).one().seq;
     for (const [field, mime, buf] of photoRows) {
       this.ctx.storage.sql.exec("INSERT OR REPLACE INTO photos (entry_id, field, mime, data) VALUES (?, ?, ?, ?)", id, field, mime, buf);
+    }
+    if (typeof meta.sheet === "string" && meta.sheet) {   // 종이 원본을 옮겨 적은 기록 — 원본에 표시(고친 기록이면 새 기록으로)
+      this.ctx.storage.sql.exec("UPDATE sheets SET record = ?, done = ? WHERE sid = ?", id, now, meta.sheet.slice(0, 32));
+    } else if (meta.deleted && typeof meta.replaces === "string") {   // 지우기 요청 — 그 기록으로 옮겨 적은 원본은 다시 '옮겨 적을 것'(그 기록을 보낸 기기만)
+      this.ctx.storage.sql.exec("UPDATE sheets SET record = NULL, done = NULL WHERE record = ? AND EXISTS (SELECT 1 FROM entries WHERE id = ? AND client_id = ?)",
+        meta.replaces.slice(0, 64), meta.replaces.slice(0, 64), String(entry.client_id || "").slice(0, 64));
     }
     return { ok: true, seq };
   }
@@ -226,6 +420,8 @@ export default {
 };
 
 async function createForm(request, env, url) {
+  const local = /^(localhost|127\.0\.0\.1|\[::1\])$/.test(url.hostname);   // 이 PC 의 wrangler dev(시험)만 키 없이
+  if (!env.PUBLISH_KEY && !local) return bad("양식 만들기 키가 설정되지 않은 서버입니다(관리자: PUBLISH_KEY 비밀 값).", 403);
   if (env.PUBLISH_KEY && !timingSafeEqual(request.headers.get("x-publish-key") || "", env.PUBLISH_KEY)) {
     return bad("양식 만들기 키가 맞지 않습니다.", 403);
   }
@@ -247,6 +443,7 @@ async function formApi(request, env, id, rest, url) {
   const stub = env.FORMS.getByName(id);
   const adminKey = request.headers.get("x-admin-key") || url.searchParams.get("admin") || "";
   const writeKey = request.headers.get("x-write-key") || url.searchParams.get("k") || "";
+  const tKey = request.headers.get("x-transcribe-key") || url.searchParams.get("t") || "";   // 옮겨 적기 링크(종이 원본)
   if (rest === "" && request.method === "GET") {              // 입력 페이지가 쓰는 공개 정의
     const r = await stub.getPublic(writeKey);
     return r.error ? bad(r.error, r.status) : json(r);
@@ -256,7 +453,7 @@ async function formApi(request, env, id, rest, url) {
     if (len > MAX_ENTRY_JSON) return bad("기록이 너무 큽니다(사진을 줄여 주세요).", 413);
     let entry;
     try { entry = await request.json(); } catch (e) { return bad("JSON 본문이 필요합니다."); }
-    const r = await stub.submit(writeKey, entry || {});
+    const r = await stub.submit(writeKey, entry || {}, tKey);
     return r.error ? bad(r.error, r.status) : json(r, r.duplicate ? 200 : 201);
   }
   if (rest === "entries" && request.method === "GET") {       // 도우미가 가져가기
@@ -284,6 +481,55 @@ async function formApi(request, env, id, rest, url) {
     if (r.error) return bad(r.error, r.status);
     return new Response(r.data, { headers: { "content-type": r.mime, "cache-control": "private, max-age=0" } });
   }
+  if (rest === "sheets" && request.method === "POST") {        // 도우미가 종이 원본 한 벌 올리기
+    const len = Number(request.headers.get("content-length") || 0);
+    if (len > MAX_SHEET_JSON) return bad("원본이 너무 큽니다.", 413);
+    let body;
+    try { body = await request.json(); } catch (e) { return bad("JSON 본문이 필요합니다."); }
+    const r = await stub.addSheet(adminKey, body || {});
+    return r.error ? bad(r.error, r.status) : json(r, 201);
+  }
+  if (rest === "sheets" && request.method === "GET") {          // 원본 목록(옮겨 적기 링크·도우미)
+    const r = await stub.listSheets(writeKey, tKey, adminKey);
+    return r.error ? bad(r.error, r.status) : json(r);
+  }
+  if ((m = /^sheets\/([a-z0-9]{8,32})$/.exec(rest)) && request.method === "GET") {
+    const r = await stub.getSheet(writeKey, tKey, adminKey, m[1]);
+    return r.error ? bad(r.error, r.status) : json(r);
+  }
+  if ((m = /^sheets\/([a-z0-9]{8,32})$/.exec(rest)) && request.method === "DELETE") {
+    const r = await stub.deleteSheet(adminKey, m[1]);
+    return r.error ? bad(r.error, r.status) : json(r);
+  }
+  if ((m = /^sheets\/([a-z0-9]{8,32})\/pages\/(\d{1,3})$/.exec(rest)) && request.method === "GET") {
+    const r = await stub.getSheetPage(writeKey, tKey, adminKey, m[1], Number(m[2]));
+    if (r.error) return bad(r.error, r.status);
+    return new Response(r.data, { headers: { "content-type": r.mime, "cache-control": "private, max-age=3600", "x-content-type-options": "nosniff" } });
+  }
+  if ((rest === "zones" || rest === "species" || rest === "revoke") && request.method === "POST") {   // 도우미: 조사구역·종 목록·조사자 링크 취소
+    if (Number(request.headers.get("content-length") || 0) > 2 * 1024 * 1024) return bad("너무 큽니다.", 413);
+    let body;
+    try { body = await request.json(); } catch (e) { return bad("JSON 본문이 필요합니다."); }
+    body = body || {};
+    const r = rest === "zones" ? await stub.setZones(adminKey, body.zones) : (rest === "species" ? await stub.setSpecies(adminKey, body.species) : await stub.revoke(adminKey, body.sid, body.exp));
+    return r.error ? bad(r.error, r.status) : json(r);
+  }
+  if (rest === "species" && request.method === "GET") {        // 입력 화면: 종 목록(국명·학명)
+    const r = await stub.getSpecies(writeKey);
+    return r.error ? bad(r.error, r.status) : json(r, 200, { "cache-control": "private, max-age=600" });
+  }
+  if (rest === "wx" && request.method === "GET") {             // 입력 화면: 그 자리·그 시각의 기상 관측(Open-Meteo 중계)
+    const p = await stub.getPublic(writeKey);
+    if (p.error) return bad(p.error, p.status);
+    if (!p.definition.weather) return bad("이 양식은 기상 자동 입력을 쓰지 않습니다.", 403);
+    return await weather(url.searchParams.get("lat"), url.searchParams.get("lon"), url.searchParams.get("at"));
+  }
+  if (rest === "caution" && request.method === "POST") {        // 주의 칸(전사 품질)
+    let body;
+    try { body = await request.json(); } catch (e) { return bad("JSON 본문이 필요합니다."); }
+    const r = await stub.setCaution(adminKey, body && body.keys);
+    return r.error ? bad(r.error, r.status) : json(r);
+  }
   if ((rest === "close" || rest === "open") && request.method === "POST") {
     const r = await stub.setClosed(adminKey, rest === "close");
     return r.error ? bad(r.error, r.status) : json(r);
@@ -293,6 +539,40 @@ async function formApi(request, env, id, rest, url) {
     return r.error ? bad(r.error, r.status) : json(r);
   }
   return bad("없는 주소입니다.", 404);
+}
+
+// ---------------------------------------------------------------- 기상 관측(Open-Meteo, 열쇠 없이 쓰는 공개 기상 자료)
+// at 이 없으면 지금, 있으면 그날 그 시각(한국 시각)의 시간별 관측. 85일보다 오래되면 과거 자료(archive) API.
+// 답: {code: WMO 날씨 부호, temp: 기온 ℃, precip: 강수 mm, time, src}
+async function weather(latS, lonS, at) {
+  const lat = Number(latS), lon = Number(lonS);
+  if (!isFinite(lat) || !isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180) return bad("위치가 올바르지 않습니다.");
+  const q = "latitude=" + lat.toFixed(4) + "&longitude=" + lon.toFixed(4) + "&timezone=Asia%2FSeoul";
+  let api, hour = null;
+  const m = /^(\d{4}-\d{2}-\d{2})(?:[T ](\d{1,2}))?/.exec(at || "");
+  if (m) {
+    const days = (Date.now() - Date.parse(m[1] + "T00:00:00+09:00")) / 86400000;
+    if (!(days > -2)) return bad("미래 날짜의 관측은 없습니다.");
+    hour = m[2] !== undefined ? Number(m[2]) : 12;
+    api = (days > 85 ? "https://archive-api.open-meteo.com/v1/archive?" : "https://api.open-meteo.com/v1/forecast?") + q
+      + "&hourly=temperature_2m,precipitation,weather_code&start_date=" + m[1] + "&end_date=" + m[1];
+  } else api = "https://api.open-meteo.com/v1/forecast?" + q + "&current=temperature_2m,precipitation,weather_code";
+  const ac = new AbortController(), t = setTimeout(() => ac.abort(), 8000);
+  try {
+    const r = await fetch(api, { signal: ac.signal, headers: { "user-agent": "AutoData-forms" } });
+    if (!r.ok) return bad("기상 자료를 받지 못했습니다(" + r.status + ").", 502);
+    const d = await r.json();
+    let out;
+    if (hour === null) { const c = d.current || {}; out = { code: c.weather_code, temp: c.temperature_2m, precip: c.precipitation, time: c.time }; }
+    else {
+      const h = d.hourly || {}, i = (h.time || []).findIndex((x) => Number(String(x).slice(11, 13)) === hour);
+      if (i < 0) return bad("그 시각의 기상 자료가 없습니다.", 404);
+      out = { code: h.weather_code[i], temp: h.temperature_2m[i], precip: h.precipitation[i], time: h.time[i] };
+    }
+    return json(Object.assign(out, { src: "Open-Meteo" }), 200, { "cache-control": "private, max-age=900" });
+  } catch (e) {
+    return bad("기상 자료를 받지 못했습니다(" + (e && e.name === "AbortError" ? "시간 초과" : (e && e.message)) + ").", 502);
+  } finally { clearTimeout(t); }
 }
 
 // ---------------------------------------------------------------- 현장 입력 페이지(휴대전화)
@@ -305,15 +585,21 @@ async function formPage(env, id, url) {
     "content-security-policy": "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; worker-src 'self'; child-src 'self'; manifest-src 'self'; form-action 'none'; base-uri 'none'",
     "x-content-type-options": "nosniff",
     "referrer-policy": "no-referrer",
+    "x-robots-tag": "noindex, nofollow",                  // 공유 링크 — 검색에 잡히지 않게
   };
   if (r.error) {
     return new Response(shellHtml("오토다타 입력 양식", `<div class="card"><h1>양식을 열 수 없습니다</h1><p>${escapeHtml(r.error)}</p><p class="muted">링크를 보낸 담당자에게 확인해 주세요.</p></div>`),
       { status: r.status || 400, headers });
   }
   const key = url.searchParams.get("k") || "";
-  const payload = JSON.stringify({ id, key, definition: r.definition, closed: r.closed, pages: r.pages || [] }).replace(/</g, "\\u003c");
+  const t = (url.searchParams.get("t") || "").slice(0, 40);   // 옮겨 적기 링크(종이 원본 대조) — 키는 원본을 받을 때 서버가 확인
+  const tok = (url.searchParams.get("p") || "").slice(0, 1400);   // 조사자 링크 — 서명을 확인한 프로필만 페이지에 준다
+  let profile = null, profileErr = "";
+  if (tok) { const v = await stub.profile(key, tok); if (v.p && !v.err) profile = v.p; else profileErr = v.err || ""; }
+  const payload = JSON.stringify({ id, key, t, tok: profile ? tok : "", profile, profileErr, definition: r.definition, closed: r.closed,
+                                   pages: r.pages || [], caution: r.caution || [], zones: r.zones || [], species: !!r.species }).replace(/</g, "\\u003c");
   const head = `<link rel="manifest" href="/f/${id}/manifest?k=${encodeURIComponent(key)}"><meta name="theme-color" content="#1e2126">`;
-  return new Response(shellHtml(r.definition.title || "오토다타 입력 양식", FORM_BODY, `window.__FORM__ = ${payload};` + FORM_SCRIPT, FORM_VIEW, head), { headers });
+  return new Response(shellHtml(r.definition.title || "오토다타 입력 양식", FORM_BODY, `window.__FORM__ = ${payload};` + XV_CORE + CTX_CORE + FORM_SCRIPT, FORM_VIEW, head), { headers });
 }
 
 /** 홈 화면에 추가(앱처럼 열기) — 이 양식 링크를 시작 주소로. 입력 키가 맞을 때만. */
@@ -610,6 +896,40 @@ function shellHtml(title, body, script = "", outside = "", head = "") {
   .dmodal[hidden] { display:none; }
   .dmodal-in { background:#fff; border-radius:14px; padding:14px 16px; width:min(760px, 94vw); max-height:80vh; overflow:auto; }
   .doff { text-align:center; color:var(--muted); font-size:14px; margin:-60px 0 80px; }
+  /* ---- 종이 원본 대조(옮겨 적기 링크): 손글씨 확대 미리보기 · 잉크 표시 · 대조 결과 ---- */
+  .vtb.xsheet { background:#7a4b00; border-color:#f0b35a; }
+  @media (max-width: 640px) { .vtb .tl { display:none; } }
+  .vtb.on { background:#3f8425; border-color:#7dc242; }
+  .xvprev { position:relative; flex:none; background:#fff no-repeat; border:2px solid #f08c00; border-radius:8px; box-shadow:0 2px 8px rgba(0,0,0,.18); overflow:hidden; }
+  .xvprev[hidden] { display:none; }
+  .xvcap { position:absolute; left:3px; top:2px; font-size:11px; line-height:1.4; background:rgba(255,255,255,.88); color:#7a4b00; padding:0 5px; border-radius:5px; font-weight:700; }
+  .vmid > .xvprev { align-self:center; max-width:100%; }
+  .xvfloat { position:absolute; z-index:8; pointer-events:none; }
+  .vb.xink::before, .dbox.xink::before { content:"✎"; position:absolute; left:1px; top:-3px; font-size:max(12px, .62em); color:#c2410c; font-weight:800; z-index:5; pointer-events:none; }
+  .vb.x-miss, .dbox.x-miss > .dc { background:rgba(255,90,90,.16) !important; box-shadow:inset 0 0 0 2.5px #e03131 !important; outline:2px dashed #e03131; outline-offset:1px; }
+  .vb.x-extra, .dbox.x-extra > .dc { background:rgba(255,212,59,.22) !important; outline:2px dashed #e8a200; outline-offset:1px; }
+  .vb.x-mis, .dbox.x-mis > .dc { background:rgba(255,170,60,.2) !important; box-shadow:inset 0 0 0 2.5px #f08c00 !important; }
+  .vb.x-weak, .dbox.x-weak > .dc { outline:1.5px dotted #f08c00; outline-offset:1px; }
+  .vb.x-ch, .dbox.x-ch { outline:2px dashed #7048e8; outline-offset:1px; }
+  .vb.x-ok, .dbox.x-ok > .dc { box-shadow:inset 0 0 0 1.5px rgba(47,158,68,.6) !important; }
+  .vb.xcau, .dbox.xcau > .dc { background-image:linear-gradient(225deg, #f08c00 0 8px, transparent 8px) !important; }
+  .xq { position:absolute; display:none; align-items:flex-start; justify-content:flex-end; pointer-events:none; z-index:6; }
+  .xq.on { display:flex; }
+  .xq.on::after { content:"?"; display:flex; align-items:center; justify-content:center; width:18px; height:18px; margin:-9px -9px 0 0; border-radius:50%; background:#7048e8; color:#fff; font:800 12px/1 sans-serif; }
+  .xvl { list-style:none; margin:0; padding:0; }
+  .xvl li { display:flex; gap:8px; align-items:center; flex-wrap:wrap; padding:8px 0; border-bottom:1px solid var(--line); font-size:14px; }
+  .xvl li.done { opacity:.55; }
+  .xb { font-size:12px; font-weight:800; border-radius:6px; padding:2px 7px; color:#fff; white-space:nowrap; }
+  .xb.missing { background:#e03131; } .xb.extra { background:#c98a00; } .xb.mismatch { background:#f08c00; } .xb.choice { background:#7048e8; } .xb.weak { background:#868e96; }
+  .xvl .xm { flex:1; min-width:180px; line-height:1.4; }
+  .xvl .xo { font-weight:700; color:var(--pen); }
+  .xb.context { background:#0c8599; }
+  .dbox.dlock > .dc { background:rgba(230,233,236,.85) !important; color:#343a40; cursor:not-allowed; }
+  .dbox.dlock::after { content:"🔒"; position:absolute; right:2px; bottom:1px; font-size:12px; pointer-events:none; z-index:5; }
+  .dbox.xauto::after { content:"⚡"; position:absolute; right:2px; bottom:1px; font-size:12px; pointer-events:none; z-index:5; }
+  .vb.dlock { background:rgba(230,233,236,.9); }
+  .xsl li { cursor:pointer; }
+  .xsl li.cur { background:#fff8e6; }
   /* 휴대전화 가로 — 그림은 왼쪽, 입력 창은 오른쪽(세로로 쌓으면 자판이 열릴 때 그림 자리가 없다) */
   @media (orientation: landscape) and (max-height: 540px) {
     #vapp { display:grid; grid-template-columns:minmax(0, 1fr) min(380px, 46vw); grid-template-rows:auto minmax(0, 1fr) auto; }
@@ -653,6 +973,8 @@ const FORM_VIEW = `
     <span class="vprog" id="vProg"></span>
     <span class="vnet" id="vNet" hidden>신호 없음</span>
     <button type="button" class="vtb" id="vGps" hidden>📍 위치</button>
+    <button type="button" class="vtb xsheet" id="vSheet" hidden>📄 원본</button>
+    <button type="button" class="vtb" id="vOrig" hidden title="쪽 그림을 종이 원본으로 바꿔 보기" aria-label="원본 겹쳐 보기">🖼<span class="tl"> 원본 겹쳐 보기</span></button>
     <button type="button" class="vtb" id="vHistBtn">보낸 기록</button>
     <button type="button" class="vtb" id="vModeBtn" hidden></button>
     <button type="button" class="vtb" id="vListBtn">☰ 목록</button>
@@ -674,6 +996,7 @@ const FORM_VIEW = `
   <div class="vpanel" id="vPanel">
     <button type="button" class="vnav" id="vPrev" aria-label="이전 항목">‹</button>
     <div class="vmid">
+      <div class="xvprev" id="xvPrev" hidden><span class="xvcap">종이 원본</span></div>
       <div class="vlabel" aria-live="polite"><span class="vpos" id="vPos"></span><b id="vName"></b><b class="req" id="vReq" hidden>*</b><span class="vhint" id="vHint"></span></div>
       <div class="vctl" id="vCtl">
         <div class="vrow" id="vRowText"><input id="vText" type="text" autocomplete="off" enterkeyhint="next"><span class="vunit" id="vUnitT"></span></div>
@@ -694,6 +1017,15 @@ const FORM_VIEW = `
   <div class="dmodal" id="dModal" hidden><div class="dmodal-in"><div class="vdr-h"><b id="dModalTitle"></b><button type="button" class="vmini" id="dModalClose">닫기</button></div><div id="dModalBody"></div></div></div>
   <div class="vdrawer" id="vDrawer" hidden>
     <div class="vdr-in"><div class="vdr-h"><b>보낸 기록</b><button type="button" class="vmini" id="vDrClose">닫기</button></div><div id="vHist"></div></div>
+  </div>
+  <div class="vdrawer" id="xsDrawer" hidden>
+    <div class="vdr-in"><div class="vdr-h"><b>종이 원본 — 옮겨 적을 조사표</b><button type="button" class="vmini" id="xsClose">닫기</button></div>
+      <p class="vhint" style="margin:0 0 8px">원본을 보며 칸마다 옮겨 적고 '기록 보내기'를 누르면, 칸마다 종이 원본과 대조해 빠뜨리거나 다르게 적은 칸을 알려 줍니다.</p>
+      <ul class="hist xsl" id="xsList"></ul></div>
+  </div>
+  <div class="vdrawer" id="xvDrawer" hidden>
+    <div class="vdr-in"><div class="vdr-h"><b id="xvTitle">원본 대조 결과</b><button type="button" class="vmini" id="xvClose">닫기</button></div>
+      <p class="vhint" id="xvHint" style="margin:0 0 6px"></p><ul class="xvl" id="xvList"></ul></div>
   </div></div>`;
 
 const FORM_SCRIPT = String.raw`
@@ -701,7 +1033,7 @@ const FORM_SCRIPT = String.raw`
   const F = window.__FORM__;
   const def = F.definition, fields = def.fields || [];
   const KEYQ = "k=" + encodeURIComponent(F.key || "");
-  const API = "/api/forms/" + F.id + "/entries?" + KEYQ;
+  const API = "/api/forms/" + F.id + "/entries?" + KEYQ + (F.t ? "&t=" + encodeURIComponent(F.t) : "");   // 옮겨 적기 링크면 전사 키도(원본 표시 확인)
   const QKEY = "autodata_q_" + F.id, HKEY = "autodata_h_" + F.id, DKEY = "autodata_d_" + F.id, CKEY = "autodata_client", MKEY = "autodata_mode";
   const $ = (id) => document.getElementById(id);
   const OTHER = "__other__";
@@ -781,7 +1113,8 @@ const FORM_SCRIPT = String.raw`
   // S.ot[key]: '직접 입력'을 골랐을 때 적은 글(고르지 않았으면 없음), S.photos[key]: 사진(dataURL)
   // S.id: 이 기록의 id(쓰기 시작할 때 정해 임시 저장 — 다시 열어 보내도 서버가 같은 기록으로 안다), S.rep: 고쳐 보내는 원래 기록 id
   // S.keep: 고칠 때 기기에 없는 원래 사진 칸(담당자 PC 가 원래 사진을 쓴다), S.drop: 고칠 때 지운 원래 사진 칸, S.orig: 원래 기록의 사진 칸
-  const S = { v: {}, ot: {}, photos: {}, id: null, rep: null, repT: "", keep: [], drop: [], orig: [] };
+  // S.sheet: 옮겨 적는 종이 원본 id(옮겨 적기 링크), S.st: 그 원본을 연 시각(전사 시간 기록)
+  const S = { v: {}, ot: {}, photos: {}, id: null, rep: null, repT: "", keep: [], drop: [], orig: [], sheet: null, st: 0 };
   let gps = null;
   const colsOf = (f) => (f.columns && f.columns.length ? f.columns : ["값"]);
   function tableArr(f) { if (!Array.isArray(S.v[f.key])) S.v[f.key] = []; return S.v[f.key]; }
@@ -825,7 +1158,8 @@ const FORM_SCRIPT = String.raw`
     const v = valOf(b);
     return Array.isArray(v) ? v.includes(f.show_if.value) : v === f.show_if.value;
   }
-  function hasContent() { return fields.some((f) => f.type !== "title" && filled(f)) || Object.keys(S.photos).length > 0; }
+  // 잠긴 칸(조사자 링크)·자동으로 채운 칸만 있으면 쓴 내용이 없는 것으로 본다
+  function hasContent() { return fields.some((f) => f.type !== "title" && !LOCK.has(f.key) && !AUTO.has(f.key) && filled(f)) || Object.keys(S.photos).length > 0; }
   function collect() {
     const values = {};
     for (const f of fields) if (f.type !== "title" && f.type !== "image" && shown(f)) values[f.key] = valOf(f);
@@ -835,7 +1169,8 @@ const FORM_SCRIPT = String.raw`
   let draftT = null;
   function draftNow() {
     clearTimeout(draftT);
-    try { localStorage.setItem(DKEY, JSON.stringify({ v: S.v, ot: S.ot, id: S.id, rep: S.rep, repT: S.repT, keep: S.keep, drop: S.drop, orig: S.orig, gps, t: Date.now() })); } catch (e) {}
+    try { localStorage.setItem(DKEY, JSON.stringify({ v: S.v, ot: S.ot, id: S.id, rep: S.rep, repT: S.repT, keep: S.keep, drop: S.drop, orig: S.orig, sheet: S.sheet, st: S.st,
+                                                     auto: Object.fromEntries(AUTO), started: ctxStarted, gps, t: Date.now() })); } catch (e) {}
   }
   function saveDraft() { if (!S.id) S.id = rid(16); clearTimeout(draftT); draftT = setTimeout(draftNow, 300); }
   function savePhotos() { if (!S.id) S.id = rid(16); draftNow(); store.set("dp_" + F.id, { id: S.id, p: S.photos }, true); }
@@ -845,7 +1180,11 @@ const FORM_SCRIPT = String.raw`
       if (d && d.v && typeof d.v === "object") {
         S.v = d.v; S.ot = d.ot || {}; S.id = d.id || null; S.rep = d.rep || null; S.repT = d.repT || "";
         S.keep = d.keep || []; S.drop = d.drop || []; S.orig = d.orig || [];
-        const any = !!S.rep || Object.keys(d.v).some((k) => { const f = byKey.get(k); return f && filled(f); });
+        S.sheet = typeof d.sheet === "string" ? d.sheet : null; S.st = Number(d.st) || 0;
+        AUTO.clear(); if (d.auto && typeof d.auto === "object") for (const [k, v] of Object.entries(d.auto)) if (byKey.get(k)) AUTO.set(k, String(v));
+        ctxStarted = !!d.started;
+        // 잠긴 칸(조사자 링크)·자동으로 채운 칸만 있으면 '쓰던 기록'이 아니다
+        const any = !!S.rep || Object.keys(d.v).some((k) => { const f = byKey.get(k); return f && !LOCK.has(k) && !AUTO.has(k) && filled(f); });
         if (d.gps && (any || Date.now() - (d.t || 0) < 3600000)) gps = d.gps;   // 쓴 것도 없이 오래된 위치는 다음 기록에 붙이지 않는다
         return any;
       }
@@ -985,6 +1324,7 @@ const FORM_SCRIPT = String.raw`
       } else {
         const el = qk("data-k", f.key); if (!el) continue;
         if (f.type === "check") el.checked = v === true; else el.value = v == null ? "" : String(v);
+        el.readOnly = LOCK.has(f.key);                 // 조사자 링크로 잠근 칸
       }
     }
   }
@@ -1012,8 +1352,11 @@ const FORM_SCRIPT = String.raw`
     const t = ev.target; if (!t || !t.dataset) return;
     let key = t.dataset.k || t.dataset.c || t.dataset.o;
     if (!key && t.dataset.col !== undefined) { const tb = t.closest("[data-table]"); key = tb && tb.dataset.table; }
-    const f = key && byKey.get(key); if (!f) return;
-    readList(f);
+    const f = key && byKey.get(key); if (!f || LOCK.has(f.key)) return;
+    readList(f);                                      // 먼저 사람이 쓴 값을 읽고
+    if (!ctxStarted) { ctxOnStart(); fillList(); }   // 처음 쓰기 시작 — 비어 있는 날짜·시작 시각만 자동
+    AUTO.delete(f.key);                               // 사람이 쓴 칸은 자동 값이 아니다
+    spAutoSci(f);
     if (t.dataset.c && ev.type === "change" && t.value === OTHER && t.checked) { const o = qk("data-o", key); if (o) o.focus(); }
     const box = t.closest("[data-f].missing"); if (box && filled(byKey.get(box.dataset.f) || f)) box.classList.remove("missing");
     listShowIf();
@@ -1153,6 +1496,7 @@ const FORM_SCRIPT = String.raw`
     E.box.classList.toggle("off", !on);
     E.box.classList.toggle("need", !!f.required && f.type !== "check" && on && !filled(f));
     if (filled(f) || !on) { E.box.classList.remove("miss"); E.cells.forEach((r) => r.forEach((el) => el.classList.remove("miss"))); }
+    xvMark(f);
   }
   function drawAll() { if (!V.built) return; for (const f of NAV) drawField(f); markCur(); progress(); }
   function progress() {
@@ -1363,13 +1707,17 @@ const FORM_SCRIPT = String.raw`
     const v = S.v[f.key]; return v == null ? "" : String(v);
   }
   function setCur(val) {
-    const f = NAV[cur.i]; if (!f) return;
+    const f = NAV[cur.i]; if (!f || LOCK.has(f.key)) return;
     if (f.type === "table") { const rows = tableArr(f); while (rows.length <= cur.row) rows.push({}); if (!rows[cur.row]) rows[cur.row] = {}; rows[cur.row][colsOf(f)[cur.col]] = val; }
     else S.v[f.key] = val;
     changed(f);
   }
   function changed(f) {
+    AUTO.delete(f.key);                               // 사람이 고친 칸은 자동 값이 아니다(출처 기록)
+    if (!ctxStarted) { ctxOnStart(); drawAll(); }   // 처음 쓰기 시작 — 날짜·시작 시각 자동(현장 입력)
+    spAutoSci(f);
     saveDraft();
+    xvTouched(f);
     drawField(f);
     for (const d of NAV) if (d.show_if) drawField(d);   // 조건 항목 보이기·숨기기(조건이 이어진 항목까지)
     progress();
@@ -1448,9 +1796,15 @@ const FORM_SCRIPT = String.raw`
       el.value = curVal(); el.placeholder = f.hint || "";
     }
     if (el) ctlEl = el;
+    if (el) el.readOnly = LOCK.has(f.key);
+    if (LOCK.has(f.key)) $("vHint").textContent = "🔒 조사자 링크로 채운 칸 — 바꿀 수 없습니다";
+    else if (AUTO.has(f.key) && !xvBlank(valOf(f))) $("vHint").textContent = "⚡ 자동으로 채운 값 — 다르면 고치세요";
+    if (el && (el.id === "vText")) spChips(f, cur.row, cur.col, el.value); else { const sg = $("vSugg"); if (sg) sg.remove(); }
+    ctxOffer(f);
     const a = document.activeElement;                 // 숨겨진 입력 칸에 초점이 남아 있으면 뺀다(보이지 않는 칸에 글이 써지지 않게)
     if (a && a !== ctlEl && a.closest && a.closest("#vCtl") && !a.offsetParent) a.blur();
     if (focus && el) { el.focus({ preventScroll: true }); try { el.select(); } catch (x) {} }
+    xvPreview(f, cur.row, cur.col);
   }
   function onCtl(e) {
     const f = NAV[cur.i]; if (!f || e.target !== ctlEl) return;
@@ -1458,6 +1812,7 @@ const FORM_SCRIPT = String.raw`
     let v = e.target.value;
     if (e.target.id === "vDt") v = v.replace("T", " ");
     setCur(v);
+    if (e.target.id === "vText" && e.type === "input") spChips(f, cur.row, cur.col, v);
   }
   ["vText", "vNum", "vArea", "vDate", "vTime", "vDt"].forEach((id) => { $(id).addEventListener("input", onCtl); $(id).addEventListener("change", onCtl); });
   ["vText", "vNum", "vDate", "vTime", "vDt"].forEach((id) => $(id).addEventListener("keydown", (e) => {
@@ -1490,7 +1845,9 @@ const FORM_SCRIPT = String.raw`
   $("vDrClose").addEventListener("click", () => { $("vDrawer").hidden = true; });
   $("vDrawer").addEventListener("click", (e) => { if (e.target.id === "vDrawer") $("vDrawer").hidden = true; });
   $("vListBtn").addEventListener("click", () => setMode("list"));
-  if (def.gps) { $("vGps").hidden = false; $("vGps").addEventListener("click", getGps); }
+  // 위치 단추 — 위치 넣기를 켠 양식, 또는 위치로 채우는 칸(조사구역·좌표)·기상 자동 입력이 있는 현장 입력 링크
+  const WANT_GPS = def.gps || (!F.t && (def.weather || NAV.some((f) => ["zone", "zone_code", "lat", "lon", "coord"].includes(f.ctx))));
+  if (WANT_GPS) { $("vGps").hidden = false; $("vGps").addEventListener("click", getGps); }
 
   // 휴대전화 자판이 열려도 입력 창이 자판 위에 보이게(보이는 화면 높이에 맞춘다)
   let maxH = 0, lastW = 0;
@@ -1529,6 +1886,7 @@ const FORM_SCRIPT = String.raw`
     if (z) { D.zoom = Math.max(0.5, Math.min(2.5, z)); try { localStorage.setItem(DZKEY, String(D.zoom)); } catch (e) {} }
     dpages.style.setProperty("--dw", deskW() + "px");
     $("dZpct").textContent = Math.round(D.zoom * 100) + "%";
+    if (X.at && mode === "desk") xvPreview(X.at.f, X.at.row, X.at.col);   // 쪽 크기가 바뀌면 손글씨 미리보기 자리도
   }
   function dfont(pg, r, multi) {                      // 칸 높이에 맞춘 글자 — 확대·축소를 따라간다
     const k = (r[3] - r[1]) * pg.h / pg.w * (multi ? 0.3 : 0.56);
@@ -1561,7 +1919,9 @@ const FORM_SCRIPT = String.raw`
       D.boxes.set(f.key, B);
     }
     const note = $("dOff"); note.hidden = !off; note.textContent = "조사표 그림에 자리가 없는 항목 " + off + "개는 '☰ 목록'에서 쓰세요.";
+    for (const [k] of LOCK) { const B = D.boxes.get(k); if (B && B.ctl) { B.ctl.readOnly = true; B.ctl.title = "조사자 링크로 채운 칸"; } }
     D.built = true;
+    for (const f of NAV) spAttach(f);
   }
   function deskBox(f, it, P, B) {
     const multi = f.type === "text" && (!!f.multiline || (it.r[3] - it.r[1]) * 1000 * P.pg.h / P.pg.w > 62);
@@ -1714,7 +2074,10 @@ const FORM_SCRIPT = String.raw`
   $("dModal").addEventListener("click", (e) => { if (e.target.id === "dModal") deskClose(); });
   document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("dModal").hidden) deskClose(); });
   function deskChanged(f) {
-    saveDraft(); deskDraw(f);
+    AUTO.delete(f.key);
+    if (!ctxStarted) { ctxOnStart(); fillDesk(); }
+    spAutoSci(f);
+    saveDraft(); xvTouched(f); deskDraw(f);
     for (const d of NAV) if (d.show_if) deskDraw(d);   // 조건 항목 열기·닫기
     progress();
   }
@@ -1763,6 +2126,7 @@ const FORM_SCRIPT = String.raw`
     B.box.classList.toggle("has", filled(f)); B.box.classList.toggle("off", !on);
     B.box.classList.toggle("need", !!f.required && f.type !== "check" && on && !filled(f));
     if (filled(f) || !on) B.box.classList.remove("miss");
+    xvMark(f);
   }
   function fillDesk() { if (!D.built) return; for (const f of NAV) deskDraw(f); progress(); }
   function deskFocus(f, row, col) {                   // 지금 칸 안내(맨 위 막대 아래)
@@ -1774,6 +2138,8 @@ const FORM_SCRIPT = String.raw`
       + (f.required && f.type !== "check" ? ' <b class="req">*</b>' : "") + (f.unit ? ' <span class="vhint">(' + esc(f.unit) + ")</span>" : "")
       + (f.hint ? ' <span class="vhint">' + esc(f.hint) + "</span>" : "") + (tip ? ' <span class="vhint">' + esc(tip) + "</span>" : "")
       + '<span class="dkeys">Tab·Enter 다음 칸 · Shift+Tab 이전 칸 · Ctrl+휠 확대</span>';
+    xvPreview(f, row || 0, col || 0);
+    ctxOffer(f);
   }
   function deskMove(from, dir) {
     const list = D.order.filter((el) => !el.disabled && !el.hidden && el.offsetParent !== null);
@@ -1792,6 +2158,599 @@ const FORM_SCRIPT = String.raw`
   $("dZpct").addEventListener("click", () => deskZoom(1));
   window.addEventListener("resize", () => { if (mode === "desk") deskZoom(); });
   $("vModeBtn").addEventListener("click", () => setMode(mode === "desk" ? "view" : "desk"));
+
+  // ==================================================================== 종이 원본 대조(옮겨 적기 링크 ?t=)
+  // 담당자 PC 가 작성된 종이 조사표를 양식 좌표로 펴서 올린 원본(쪽 그림 + 칸별 원본 신호)을 받아,
+  //   · 지금 칸의 손글씨를 확대해 입력 창 위(휴대전화) · 입력란 위(데스크톱)에 보여 주고
+  //   · 손글씨가 있는데 비어 있는 칸에 ✎ 를 표시하며(판독값은 보여 주지 않는다 — 사람이 먼저 스스로 옮겨 적게)
+  //   · '기록 보내기'를 누르면 칸마다 원본과 대조(xvCompare — PC 의 core/cross_check 와 같은 규칙)해
+  //     누락·종이에 없는 값·불일치·선택 불일치를 그 칸에 표시하고, 강한 판정을 확인(고치기·채택·그대로)할 때까지 보내지 않는다.
+  //   · 보낸 기록에는 원본 id 와 칸별 대조 기록(meta.xv)이 붙어 담당자 PC 가 전사 품질(칸별 오류율·주의 칸)을 낸다.
+  const TQ = F.t ? "&t=" + encodeURIComponent(F.t) : "";
+  const CAUTION = new Set(Array.isArray(F.caution) ? F.caution : []);
+  // list: 원본 목록 · sid/sheet: 지금 원본 · img: 쪽 번호 → 그림 주소 · res: 마지막 대조(칸 → 판정) · items: 표시한 칸의 기록
+  // kept: '그대로' 확인한 칸 → 그때 값 · at: 미리보기 중인 칸 · orig: 쪽 그림을 원본으로 바꿔 보는 중
+  const X = { on: !!F.t && !!VIEW, list: [], sid: null, sheet: null, img: new Map(), res: null, items: {}, kept: new Map(), at: null, orig: false, float: null, q: new Map() };
+  function xvSig(f, row, col) {
+    const s = X.sheet && X.sheet.signals && X.sheet.signals.cells ? X.sheet.signals.cells[f.key] : null;
+    if (!s) return null;
+    if (f.type === "table") return Array.isArray(s.cells) && s.cells[row] ? s.cells[row][col] || null : null;
+    return s;
+  }
+  function xvType(f, col) { return f.type === "table" ? ((f.col_types || {})[colsOf(f)[col]] === "number" ? "number" : "text") : f.type; }
+  function xvTyped(f, row, col) {
+    if (f.type === "table") { const r = tableArr(f)[row]; return r ? cellStr(r[colsOf(f)[col]]) : ""; }
+    return valOf(f);
+  }
+  function xvStr(v) { return v === true ? "√" : (v === false ? "" : (Array.isArray(v) ? v.join(", ") : String(v == null ? "" : v))).slice(0, 60); }
+  function xvCells(f) {                               // 이 항목의 대조 칸 [칸 키, 줄, 열]
+    const s = X.sheet && X.sheet.signals && X.sheet.signals.cells ? X.sheet.signals.cells[f.key] : null;
+    if (!s || f.type === "title" || f.type === "image") return [];
+    if (f.type === "table") {
+      if (!Array.isArray(s.cells)) return [];
+      const out = [], nc = colsOf(f).length;
+      s.cells.forEach((row, ri) => (row || []).forEach((c, ci) => { if (ci < nc) out.push([f.key + "#" + ri + "," + ci, ri, ci]); }));
+      return out;
+    }
+    return [[f.key, 0, 0]];
+  }
+  function xvRun() {                                  // 지금 값으로 칸마다 대조
+    const out = {};
+    for (const f of NAV) {
+      if (!shown(f)) continue;
+      for (const [ck, ri, ci] of xvCells(f)) { const r = xvCompare(xvType(f, ci), xvTyped(f, ri, ci), xvSig(f, ri, ci)); if (r) out[ck] = Object.assign(r, { f, row: ri, col: ci }); }
+    }
+    return out;
+  }
+  function xvKeptOk(ck, r) { return X.kept.has(ck) && X.kept.get(ck) === xvStr(xvTyped(r.f, r.row, r.col)); }
+  function xvStrong(v) { return v === "context" || XV_STRONG.includes(v); }
+  function xvOpenItems() { return Object.entries(X.res || {}).filter(([ck, r]) => xvStrong(r.v) && !xvKeptOk(ck, r)); }
+  async function xvGate(withSheet) {                  // 보내기 전 — 원본 대조(옮겨 적는 중이면) + 현장 맥락 검증. true 면 보내도 된다
+    const res = withSheet ? xvRun() : {};
+    Object.assign(res, await ctxRun());
+    for (const [ck, r] of Object.entries(res)) {
+      const cur = xvStr(xvTyped(r.f, r.row, r.col)), it = X.items[ck];
+      if (it && cur !== it.last) { it.e = (it.e || 0) + 1; it.last = cur; }   // 표시한 뒤 값을 고쳤다
+      if (r.v !== "ok" && !it) {
+        const s = xvSig(r.f, r.row, r.col) || {};
+        X.items[ck] = { v: r.v, t: cur, last: cur, o: r.o === undefined ? undefined : xvStr(r.o), c: s.conf, ink: s.ink, a: 0, k: 0, e: 0 };
+      }
+    }
+    X.res = res;
+    refreshMarks();
+    const open = xvOpenItems();
+    if (!open.length) return true;
+    xvShow();
+    const n = (v) => open.filter(([, r]) => r.v === v).length;
+    status("확인할 칸 " + open.length + "개 — " + [["missing", "누락"], ["extra", "종이에 없는 값"], ["mismatch", "불일치"], ["choice", "선택 다름"], ["context", "현장 맥락"]]
+      .filter(([v]) => n(v)).map(([v, t]) => t + " " + n(v)).join(" · ") + ". 확인한 뒤 다시 '기록 보내기'를 누르세요.", "err", 9000);
+    return false;
+  }
+  function xvLog() {                                  // 보낼 기록에 붙는 대조 기록(담당자 PC 의 전사 품질)
+    const res = X.res || xvRun(), n = { cells: Object.keys(res).length, missing: 0, extra: 0, mismatch: 0, weak: 0, choice: 0 }, items = {};
+    for (const [ck, it] of Object.entries(X.items)) {
+      if (n[it.v] !== undefined) n[it.v]++;
+      const r = res[ck];
+      items[ck] = { v: it.v, t: it.t, f: r ? xvStr(xvTyped(r.f, r.row, r.col)) : it.last, o: it.o, c: it.c, a: it.a || 0, k: X.kept.has(ck) ? 1 : 0, e: it.e || 0 };
+    }
+    const fieldsSeen = [...new Set(Object.values(res).map((r) => r.f.key))];
+    return { sid: X.sid, ms: S.st ? Math.max(0, Date.now() - S.st) : 0, fields: fieldsSeen, n, items };
+  }
+  function xvEls(f) {                                 // 칸 키 → 화면 요소(지금 화면)
+    const out = new Map();
+    if (mode === "view") {
+      const E = V.els.get(f.key); if (!E) return out;
+      if (f.type === "table" && E.cells.length) E.cells.forEach((row, ri) => row.forEach((el, ci) => out.set(f.key + "#" + ri + "," + ci, el)));
+      else out.set(f.key, E.box);
+    } else if (mode === "desk") {
+      const B = D.boxes.get(f.key); if (!B) return out;
+      if (f.type === "table" && B.cells.length) B.cells.forEach((row, ri) => row.forEach((el, ci) => out.set(f.key + "#" + ri + "," + ci, el.parentNode)));
+      else if (B.box) out.set(f.key, B.box);
+    }
+    return out;
+  }
+  const XCLS = { missing: "x-miss", extra: "x-extra", mismatch: "x-mis", weak: "x-weak", choice: "x-ch", context: "x-mis" };
+  function xvMark(f) {                                // 칸 모양: ✎(손글씨 있는데 비움) · 대조·맥락 판정 · 주의 칸 · 자동·잠금
+    if (mode !== "view" && mode !== "desk") return;
+    const els = xvEls(f);
+    for (const [ck, el] of els) {
+      el.classList.remove("xink", "x-miss", "x-extra", "x-mis", "x-weak", "x-ch", "x-ok");
+      el.classList.toggle("xcau", CAUTION.has(f.key));
+      el.classList.toggle("dlock", LOCK.has(f.key));
+      el.classList.toggle("xauto", AUTO.has(f.key) && !xvBlank(valOf(f)));
+      if (!shown(f)) continue;
+      const m = /#(\d+),(\d+)$/.exec(ck), ri = m ? Number(m[1]) : 0, ci = m ? Number(m[2]) : 0;
+      const rc = X.res && X.res["ctx:" + ck], r = (X.res && X.res[ck]) || (rc && rc.v !== "ok" && !xvKeptOk("ctx:" + ck, rc) ? rc : null);
+      const key = r === rc ? "ctx:" + ck : ck;
+      if (r) { if (r.v !== "ok" && !xvKeptOk(key, r)) el.classList.add(XCLS[r.v]); else if (X.items[key]) el.classList.add("x-ok"); }
+      else if (X.sheet) { const s = xvSig(f, ri, ci); if (s && typeof s.ink === "number" && xvBlank(xvTyped(f, ri, ci)) && xvHas(s)) el.classList.add("xink"); }
+    }
+    if (X.sheet) xvQ(f);
+  }
+  function xvQ(f) {                                   // 선택이 다른 인쇄 네모에 '?'
+    const it = itemOf(f), r = X.res && X.res[f.key];
+    const want = new Set(), on = r && r.v === "choice" && !xvKeptOk(f.key, r);
+    if (on && it) {
+      if (f.type === "check") { if (it.sq) want.add("__sq"); }
+      else if (it.marks) { const a = new Set(xvList(valOf(f))), b = new Set(xvList(r.o)); for (const mk of it.marks) if (a.has(mk.label) !== b.has(mk.label)) want.add(mk.label); }
+    }
+    const P = it && (mode === "view" ? pageOf(it) : (D.pages.get(it.p) || null));
+    const host = P && P.el, key = mode + ":" + f.key;
+    let els = X.q.get(key);
+    if (!els) { if (!want.size || !host) return; els = new Map(); X.q.set(key, els); }
+    for (const [lab, el] of els) el.classList.toggle("on", want.has(lab));
+    for (const lab of want) {
+      if (els.has(lab) || !host) continue;
+      const r0 = lab === "__sq" ? it.sq : ((it.marks || []).find((x) => x.label === lab) || {}).r;
+      if (!r0) continue;
+      const el = document.createElement("div"); el.className = "xq on"; place(el, r0); host.appendChild(el); els.set(lab, el);
+    }
+  }
+  function refreshMarks() { for (const f of NAV) xvMark(f); }
+  function xvTouched(f) {                             // 고친 칸은 판정 표시를 지운다(다음 '기록 보내기'에서 다시 대조)
+    if (!X.res) return;
+    for (const ck of Object.keys(X.res)) { const k = ck.startsWith("ctx:") ? ck.slice(4) : ck; if (k === f.key || k.startsWith(f.key + "#")) delete X.res[ck]; }
+  }
+  function xvRect(f, row, col) {
+    const it = itemOf(f); if (!it) return null;
+    if (f.type === "table" && it.cells && it.cells.rows[row] && it.cells.cols[col]) { const ry = it.cells.rows[row], cx = it.cells.cols[col]; return [cx[0], ry[0], cx[1], ry[1]]; }
+    return it.r;
+  }
+  function xvCropTo(el, p, r, maxW, maxH) {           // 원본 쪽 그림의 칸 둘레를 el 크기에 맞춰 보여 준다
+    const url = X.img.get(p), pg = VIEW && VIEW.pages.find((x) => x.page === p);
+    if (!url || !pg || !r) { el.hidden = true; return false; }
+    const ar = pg.h / pg.w;
+    const gx = (r[2] - r[0]) * 0.12 + 0.004, gy = (r[3] - r[1]) * 0.3 + 0.003;   // 칸 밖으로 삐친 글씨까지
+    const c = [Math.max(0, r[0] - gx), Math.max(0, r[1] - gy), Math.min(1, r[2] + gx), Math.min(1, r[3] + gy)];
+    const cw = c[2] - c[0], chh = (c[3] - c[1]) * ar;
+    const z = Math.min(maxW / cw, maxH / chh, 4800);   // 쪽 폭 1 → 픽셀(원본 그림 1600px 의 3배까지)
+    el.style.width = Math.round(cw * z) + "px"; el.style.height = Math.round(chh * z) + "px";
+    el.style.backgroundImage = 'url("' + url + '")';
+    el.style.backgroundSize = Math.round(z) + "px " + Math.round(z * ar) + "px";
+    el.style.backgroundPosition = (-c[0] * z).toFixed(1) + "px " + (-c[1] * ar * z).toFixed(1) + "px";
+    el.hidden = false;
+    return true;
+  }
+  function xvPreview(f, row, col) {                   // 지금 칸의 손글씨 확대
+    X.at = f ? { f, row: row || 0, col: col || 0 } : null;
+    const strip = $("xvPrev");
+    if (!X.sheet || !f || !itemOf(f)) { strip.hidden = true; if (X.float) X.float.hidden = true; return; }
+    const it = itemOf(f), r = xvRect(f, row, col);
+    if (mode === "view") {
+      if (X.float) X.float.hidden = true;
+      const land = window.matchMedia && window.matchMedia("(orientation: landscape) and (max-height: 540px)").matches;
+      xvCropTo(strip, it.p, r, Math.max(160, strip.parentNode.clientWidth - 4), land ? 64 : 92);
+      strip.firstChild.textContent = "종이 원본";
+    } else if (mode === "desk") {
+      strip.hidden = true;
+      const P = D.pages.get(it.p); if (!P) return;
+      if (!X.float) { X.float = document.createElement("div"); X.float.className = "xvprev xvfloat"; X.float.innerHTML = '<span class="xvcap">종이 원본</span>'; }
+      const fl = X.float;
+      if (fl.parentNode !== P.el) P.el.appendChild(fl);
+      const pw = P.el.clientWidth, ph = P.el.clientHeight;
+      if (!xvCropTo(fl, it.p, r, Math.min(640, pw * 0.92), 170)) return;
+      const w = parseFloat(fl.style.width), h = parseFloat(fl.style.height);
+      let top = r[1] * ph - h - 10; if (top < 0) top = r[3] * ph + 10;
+      fl.style.left = Math.max(0, Math.min(pw - w, r[0] * pw)) + "px"; fl.style.top = top + "px";
+    }
+  }
+  function xvSetOrig(on) {                            // 쪽 그림 ↔ 종이 원본
+    X.orig = !!on && !!X.sheet;
+    $("vOrig").classList.toggle("on", X.orig);
+    $("vOrig").innerHTML = X.orig ? '🖼<span class="tl"> 양식으로 보기</span>' : '🖼<span class="tl"> 원본 겹쳐 보기</span>';
+    const swap = (img, p) => { if (!img) return; const u = X.orig ? X.img.get(p) : null; img.src = u || ("/api/forms/" + F.id + "/pages/" + p + "?" + KEYQ); };
+    for (const P of V.pages) swap(P.el.querySelector("img"), P.page);
+    for (const [p, P] of D.pages) swap(P.el.querySelector("img"), p);
+  }
+  function xvBadge() {
+    const b = $("vSheet"); b.hidden = !X.on;
+    const done = X.list.filter((s) => s.done).length;
+    const cur = X.sheet ? X.list.findIndex((s) => s.sid === X.sid) + 1 : 0;
+    b.textContent = "📄 원본" + (cur ? " " + cur + "/" + X.list.length : (X.list.length ? " " + done + "/" + X.list.length : ""));
+    $("vOrig").hidden = !X.sheet || !(mode === "view" || mode === "desk");
+  }
+  async function xvFetch(path) {
+    const r = await fetch("/api/forms/" + F.id + "/" + path + (path.includes("?") ? "&" : "?") + KEYQ + TQ);
+    if (!r.ok) { let d = {}; try { d = await r.json(); } catch (e) {} throw Object.assign(new Error(d.error || ("오류 " + r.status)), { status: r.status }); }
+    return r;
+  }
+  async function xvLoadList() {
+    try { X.list = (await (await xvFetch("sheets")).json()).sheets || []; }
+    catch (e) { if (e.status === 403) { X.on = false; status("옮겨 적기 링크의 키가 맞지 않습니다 — 담당자에게 새 링크를 받으세요.", "err", 9000); } else status("종이 원본 목록을 받지 못했습니다(" + e.message + ").", "warn"); }
+    xvBadge();
+  }
+  function xvRenderList() {
+    $("xsList").innerHTML = X.list.map((s, i) => '<li data-sid="' + esc(s.sid) + '" class="' + (s.sid === X.sid ? "cur" : "") + '"><span>' + (s.done ? "✅" : (s.sid === X.sid ? "✎" : "⬜")) + " " + (i + 1) + ". " + esc(s.name)
+      + '<span class="muted">' + (s.done ? " · 보냄" : (s.sid === X.sid ? " · 쓰는 중" : "")) + "</span></span></li>").join("") || '<li class="muted">담당자가 올린 원본이 아직 없습니다.</li>';
+  }
+  async function xvOpen(sid, keepValues) {             // 원본 열기 — 쪽 그림을 받아 미리보기·대조 준비
+    try {
+      const d = await (await xvFetch("sheets/" + encodeURIComponent(sid))).json();
+      const img = new Map();
+      for (const p of d.pages || []) img.set(p, URL.createObjectURL(await (await xvFetch("sheets/" + encodeURIComponent(sid) + "/pages/" + p)).blob()));
+      for (const u of X.img.values()) URL.revokeObjectURL(u);
+      X.sheet = d; X.sid = sid; X.img = img; X.res = null; X.items = {}; X.kept = new Map();
+      if (!keepValues || S.sheet !== sid) S.st = Date.now();
+      S.sheet = sid; draftNow();
+      xvSetOrig(X.orig);
+      xvBadge(); refreshMarks();
+      const f = mode === "view" ? NAV[cur.i] : (X.at && X.at.f);
+      xvPreview(f, X.at ? X.at.row : cur.row, X.at ? X.at.col : cur.col);
+      const i = X.list.findIndex((s) => s.sid === sid) + 1;
+      toast("원본 " + (i || "") + (X.list.length ? "/" + X.list.length : "") + " · " + d.name + " — 칸을 누르면 그 칸의 손글씨가 크게 보입니다.", "ok", 5000);
+      if (d.done && !keepValues) status("이미 옮겨 적어 보낸 원본입니다 — 다시 보내면 기록이 하나 더 생깁니다. 고치려면 '보낸 기록'에서 고치세요.", "warn", 9000);
+      return true;
+    } catch (e) {
+      status("종이 원본을 열지 못했습니다(" + e.message + ").", "err");
+      return false;
+    }
+  }
+  function xvClose() {
+    for (const u of X.img.values()) URL.revokeObjectURL(u);
+    X.sheet = null; X.sid = null; X.img = new Map(); X.res = null; X.items = {}; X.kept = new Map();
+    S.sheet = null; S.st = 0;
+    xvSetOrig(false); xvBadge(); refreshMarks(); xvPreview(null);
+  }
+  async function xvNext() {                           // 보낸 뒤 — 다음 옮겨 적을 원본
+    const was = X.sid;
+    await xvLoadList();
+    const i = X.list.findIndex((s) => s.sid === was);
+    const nx = X.list.slice(i + 1).find((s) => !s.done) || X.list.find((s) => !s.done && s.sid !== was);
+    if (nx && await xvOpen(nx.sid)) return true;
+    xvClose();                                        // 못 열었으면 앞 원본을 남겨 두지 않는다(다음 기록이 엉뚱한 원본에 붙지 않게)
+    if (!nx) status("올라온 종이 원본을 모두 옮겨 적었습니다.", "ok", 8000);
+    return false;
+  }
+  async function xvPick(sid) {
+    if (sid === X.sid) { $("xsDrawer").hidden = true; return; }
+    if (hasContent() && !confirm("지금 쓰던 내용을 지우고 다른 원본을 옮겨 적을까요?")) return;
+    $("xsDrawer").hidden = true;
+    reset(true);
+    await xvOpen(sid);
+  }
+  function xvShow() {                                 // 대조 결과 목록(보내기 전 확인)
+    const order = (ck) => { const r = X.res[ck]; return NAV.indexOf(r.f) * 100000 + r.row * 100 + r.col; };
+    const rows = Object.keys(X.res || {}).filter((ck) => X.res[ck].v !== "ok").sort((a, b) => order(a) - order(b));
+    const MSG = { missing: "종이에는 적혀 있는데 비어 있습니다", extra: "종이에는 비어 있는데 값이 있습니다(다른 칸에 적었는지 확인)",
+                  mismatch: "원본 판독과 다릅니다", weak: "원본 판독과 다를 수 있습니다(판독 신뢰도가 낮아 확인만 권합니다)", choice: "" };
+    const NAME = { missing: "누락", extra: "종이에 없음", mismatch: "불일치", weak: "확인 권장", choice: "선택 다름", context: "현장 맥락" };
+    $("xvList").innerHTML = rows.map((ck) => {
+      const r = X.res[ck], f = r.f, kept = xvKeptOk(ck, r);
+      const name = (f.label || f.key) + (f.type === "table" ? " · " + (r.row + 1) + "줄 · " + colsOf(f)[r.col] : "");
+      let msg = r.v === "context" ? r.msg : MSG[r.v], cand = "";
+      if (r.v === "choice") msg = f.type === "check" ? (r.o ? "종이에는 √ 가 있습니다" : "종이에는 √ 가 없습니다") : "종이에서 고른 것: " + (xvList(r.o).join(", ") || "없음");
+      else if (r.o !== undefined && r.o !== "") cand = ' — 원본 판독: <span class="xo">' + esc(xvStr(r.o)) + "</span>";
+      const adopt = r.v !== "context" && r.o !== undefined && r.o !== "";
+      const cands = r.v === "context" ? (r.cands || []).map((c, i) => '<button type="button" class="vmini" data-a="cand" data-i="' + i + '">' + esc(c.label) + "</button>").join("") : "";
+      return '<li data-ck="' + esc(ck) + '" class="' + (kept ? "done" : "") + '"><span class="xb ' + r.v + '">' + NAME[r.v] + '</span><span class="xm"><b>' + esc(name) + "</b> " + esc(msg) + cand + (kept ? " · 그대로 두기로 함" : "") + "</span>"
+        + '<span class="hbtns"><button type="button" class="vmini" data-a="go">이동</button>' + (adopt ? '<button type="button" class="vmini" data-a="adopt">원본대로</button>' : "") + cands
+        + (xvStrong(r.v) && !kept ? '<button type="button" class="vmini" data-a="keep">그대로</button>' : "") + "</span></li>";
+    }).join("") || '<li class="muted">다른 칸이 없습니다.</li>';
+    const open = xvOpenItems().length, sheet = rows.some((ck) => X.res[ck].v !== "context");
+    $("xvTitle").textContent = (sheet ? "원본 대조 결과" : "보내기 전 확인") + " — " + (open ? "확인할 칸 " + open + "개" : "모두 확인함");
+    $("xvHint").textContent = open ? "칸을 고치거나 " + (sheet ? "'원본대로'(원본 판독 값으로 바꾸기)·" : "") + "후보를 누르거나 '그대로'(내가 쓴 값이 맞음)를 고른 뒤 '기록 보내기'를 다시 누르세요."
+      : "모두 확인했습니다 — '기록 보내기'를 다시 누르면 보냅니다.";
+    $("xvDrawer").hidden = false;
+  }
+  function xvGo(r) {
+    $("xvDrawer").hidden = true;
+    const f = r.f, i = NAV.indexOf(f);
+    if (mode === "view") { if (i >= 0) go(i, r.row, r.col, { focus: false }); return; }
+    if (mode === "desk") {
+      const B = D.boxes.get(f.key); if (!B) return;
+      const el = f.type === "table" && B.cells.length ? (B.cells[r.row] || [])[r.col] : (B.ctl || B.marks[0]);
+      (el || B.box).scrollIntoView({ block: "center", behavior: "smooth" });
+      if (el) setTimeout(() => el.focus({ preventScroll: true }), 250);
+      return;
+    }
+    const el = qk("data-f", f.key); if (el) el.scrollIntoView({ block: "center", behavior: "smooth" });
+  }
+  function xvAdopt(ck, r) {                           // 원본 판독 값으로 바꾸기
+    const f = r.f;
+    const g = xvInts(r.o).map(Number), p2 = (n) => String(n).padStart(2, "0");
+    if (r.v === "choice") S.v[f.key] = f.type === "check" ? !!r.o : xvList(r.o);
+    else if (f.type === "table") { const rows = tableArr(f); while (rows.length <= r.row) rows.push({}); if (!rows[r.row]) rows[r.row] = {}; rows[r.row][colsOf(f)[r.col]] = String(r.o); }
+    else if (f.type === "choice") {                   // 판독 글이 아니라 선택지로(원본 신호의 sel)
+      const sel = xvList((xvSig(f, 0, 0) || {}).sel).filter((o) => (f.options || []).includes(o));
+      if (!sel.length) { toast("원본 판독이 선택지와 맞지 않아 바꾸지 않았습니다 — 직접 고르세요.", "warn"); return; }
+      S.v[f.key] = f.multiple ? sel : sel.slice(0, 1); delete S.ot[f.key];
+    }
+    else if (f.type === "date" && g.length === 3 && g[0] > 1900) S.v[f.key] = g[0] + "-" + p2(g[1]) + "-" + p2(g[2]);   // 입력란 형식(2026-05-13)
+    else if (f.type === "time" && g.length >= 2) S.v[f.key] = p2(g[0]) + ":" + p2(g[1]);
+    else if (f.type === "time" && g.length === 1 && String(g[0]).length >= 3) S.v[f.key] = p2(Math.floor(g[0] / 100)) + ":" + p2(g[0] % 100);
+    else if (f.type === "datetime" && g.length >= 5) S.v[f.key] = g[0] + "-" + p2(g[1]) + "-" + p2(g[2]) + " " + p2(g[3]) + ":" + p2(g[4]);
+    else if (["date", "time", "datetime"].includes(f.type)) { toast("원본 판독을 날짜·시각으로 읽지 못했습니다 — 직접 고치세요.", "warn"); return; }
+    else S.v[f.key] = f.type === "number" ? String(xvNum(r.o) === null ? r.o : xvNum(r.o)) : String(r.o);
+    if (X.items[ck]) X.items[ck].a = 1;
+    X.kept.delete(ck);
+    const res = X.res; xvTouched(f); X.res = res;      // 판정은 다시 대조할 때까지 '바꿈'으로 둔다
+    X.res[ck] = Object.assign({}, r, { v: "ok" });
+    refreshAll(true);
+  }
+  $("xvList").addEventListener("click", (e) => {
+    const b = e.target.closest && e.target.closest("[data-a]"); if (!b) return;
+    const li = b.closest("[data-ck]"), ck = li && li.dataset.ck, r = ck && X.res && X.res[ck]; if (!r) return;
+    if (b.dataset.a === "go") xvGo(r);
+    else if (b.dataset.a === "adopt") { xvAdopt(ck, r); xvShow(); }
+    else if (b.dataset.a === "cand") {                // 현장 맥락 후보(고친 좌표·구역 이름·관측 날씨·종명)
+      const c = (r.cands || [])[Number(b.dataset.i)]; if (!c) return;
+      c.apply();
+      if (X.items[ck]) X.items[ck].a = 1;
+      X.kept.delete(ck);
+      const res = X.res; xvTouched(r.f); X.res = res;
+      X.res[ck] = Object.assign({}, r, { v: "ok" });
+      saveDraft(); refreshAll(true); xvShow();
+    }
+    else if (b.dataset.a === "keep") { X.kept.set(ck, xvStr(xvTyped(r.f, r.row, r.col))); if (X.items[ck]) X.items[ck].k = 1; refreshMarks(); xvShow(); }
+  });
+  $("xvClose").addEventListener("click", () => { $("xvDrawer").hidden = true; });
+  $("xvDrawer").addEventListener("click", (e) => { if (e.target.id === "xvDrawer") $("xvDrawer").hidden = true; });
+  $("vSheet").addEventListener("click", async () => { await xvLoadList(); xvRenderList(); $("xsDrawer").hidden = false; });
+  $("xsClose").addEventListener("click", () => { $("xsDrawer").hidden = true; });
+  $("xsDrawer").addEventListener("click", (e) => { if (e.target.id === "xsDrawer") { $("xsDrawer").hidden = true; return; } const li = e.target.closest && e.target.closest("[data-sid]"); if (li) xvPick(li.dataset.sid); });
+  $("vOrig").addEventListener("click", () => xvSetOrig(!X.orig));
+  async function xvInit() {
+    if (!X.on) return;
+    await xvLoadList();
+    if (!X.on) return;
+    const want = S.sheet && X.list.some((s) => s.sid === S.sheet) ? S.sheet : null;
+    if (want) { await xvOpen(want, true); return; }
+    if (S.rep) return;                                // 보낸 기록을 고치는 중 — 원본은 그대로 두지 않는다
+    const nx = X.list.find((s) => !s.done);
+    if (nx && !hasContent()) await xvOpen(nx.sid);
+    else if (!X.list.length) status("옮겨 적기 링크입니다 — 담당자가 종이 원본을 올리면 '📄 원본'에서 고를 수 있습니다.", "warn", 8000);
+  }
+
+  // ==================================================================== 현장 맥락(조사구역·좌표·날짜·날씨·조사자·종명) — 특허 기술설명자료 12절
+  // 항목의 맥락 출처(f.ctx — PC 의 core/context.py 가 라벨로 정함)대로
+  //   · 현장 입력: 처음 쓰기 시작하면 날짜·시작 시각, 위치를 받으면 조사구역(다각형 안·경계)·좌표(종이 표기)·기상 관측을 칸에 채운다
+  //     (사람이 쓴 칸은 덮지 않는다). 조사자 링크(?p=서명 토큰)로 열면 조사자·조사 기관 칸을 프로필로 채우고 잠근다(서버도 확인).
+  //   · 옮겨 적기·현장 모두: 보내기 전에 좌표가 조사구역 밖(한 자리 고친 후보)·목록에 없는 조사구역·종명·미래 날짜·관측과 다른 날씨를
+  //     '현장 맥락' 항목으로 대조 결과에 함께 보여 준다(고치기·후보 채택·그대로).
+  const ZONES = Array.isArray(F.zones) ? F.zones : [];
+  const PKEY = "autodata_prof_" + F.id;
+  let PROF = F.profile && F.tok ? { p: F.profile, tok: F.tok } : null;
+  try {
+    if (PROF) localStorage.setItem(PKEY, JSON.stringify(PROF));
+    else if (!F.profileErr) { const s = JSON.parse(localStorage.getItem(PKEY) || "null"); if (s && s.tok && s.p) PROF = s; }
+  } catch (e) {}
+  const ctxF = (k) => NAV.filter((f) => f.ctx === k);
+  const LOCK = new Map();                             // 조사자 링크로 잠근 칸 → 값(옮겨 적기 링크에서는 잠그지 않는다 — 종이의 조사자가 따로 있다)
+  if (PROF && !X.on) for (const [k, v] of [["surveyor", PROF.p.n], ["org", PROF.p.o], ["license", PROF.p.l]]) {   // 잠글 칸은 PC 가 정한 것(서버와 같게)
+    const key = (def.locks || {})[k]; if (key && byKey.get(key) && v) LOCK.set(key, v);
+  }
+  const AUTO = new Map();                             // 이 기록에서 자동으로 채운 칸 → 출처(위치·구역·기상·시계·종 목록) — 사람이 고치면 빠진다
+  const OFFER = new Set();                            // 이 기록에서 '위치로 채우기'를 권한 칸(한 번만)
+  let ctxStarted = false;
+  function ctxLock() { for (const [k, v] of LOCK) S.v[k] = v; }
+  function ctxEmpty(f) { return xvBlank(valOf(f)) || AUTO.has(f.key); }
+  function ctxPut(f, v, src) { if (!f || LOCK.has(f.key)) return false; S.v[f.key] = v; AUTO.set(f.key, src || "자동"); return true; }
+  function ctxMatchOpt(f, name) { const t = xvNorm(name); return (f.options || []).find((o) => xvNorm(o) === t) || (f.options || []).find((o) => xvDist(o, name) <= 1) || ""; }
+  function ctxNameVal(f, name) { if (f.type !== "choice") return name; const o = ctxMatchOpt(f, name); return o ? [o] : null; }
+  function ctxFmtOf(f) { return f.ctx_fmt === "dms" ? "dms" : "dec"; }
+  function ctxRedraw() { saveDraft(); refreshAll(true); }
+  function ctxCenter(z) {
+    if (z.kind === "point") return { lat: z.pt[0], lon: z.pt[1] };
+    const pts = z.kind === "line" ? z.line : ((z.polys || [])[0] || [])[0] || [];
+    if (!pts.length) return null;
+    if (z.kind === "line") { const m = pts[Math.floor(pts.length / 2)]; return { lat: m[0], lon: m[1] }; }
+    return { lat: pts.reduce((a, p) => a + p[0], 0) / pts.length, lon: pts.reduce((a, p) => a + p[1], 0) / pts.length };
+  }
+  function ctxOnStart() {                             // 새 기록에 처음 쓰기 시작할 때 — 날짜·시작 시각(현장 입력만, 비어 있을 때만)
+    if (ctxStarted) return;
+    ctxStarted = true;
+    if (X.on || S.rep) return;
+    const d = ctxF("date")[0], t = ctxF("time")[0];
+    if (d && xvBlank(valOf(d))) ctxPut(d, d.type === "datetime" ? today() + " " + nowHM() : today(), "기기 시계");
+    if (t && xvBlank(valOf(t))) ctxPut(t, t.type === "datetime" ? today() + " " + nowHM() : nowHM(), "기기 시계");
+  }
+  function ctxOnGps(g, loud) {                        // 위치를 받을 때마다(더 정확해지면 자동 칸을 다시) — 조사구역·좌표·날씨
+    if (X.on || S.rep || !g) return;
+    if (!ctxStarted) ctxOnStart();                    // 위치를 받으면 기록을 시작한 것으로 — 날짜·시작 시각도
+    const said = [];
+    const la = ctxF("lat")[0], lo = ctxF("lon")[0], co = ctxF("coord")[0], zf = ctxF("zone")[0], zc = ctxF("zone_code")[0];
+    const src = "기기 위치 ±" + (g.acc || "?") + "m";
+    if (la && ctxEmpty(la) && ctxPut(la, ctxFmt(g.lat, ctxFmtOf(la)), src)) said.push(la.label || la.key);
+    if (lo && ctxEmpty(lo) && ctxPut(lo, ctxFmt(g.lon, ctxFmtOf(lo)), src)) said.push(lo.label || lo.key);
+    if (co && ctxEmpty(co) && ctxPut(co, ctxFmt(g.lat, ctxFmtOf(co)) + ", " + ctxFmt(g.lon, ctxFmtOf(co)), src)) said.push(co.label || co.key);
+    if (ZONES.length && (zf || zc)) {
+      const at = ctxZonesAt(g.lat, g.lon, g.acc || 0, ZONES);
+      if (at.length) {
+        const z = at[0].zone, v = zf ? ctxNameVal(zf, z.name) : null;
+        if (zf && v && ctxEmpty(zf) && ctxPut(zf, v, "조사구역(" + (at[0].state === "edge" ? "경계" : "안") + ")")) said.push(z.name + (at[0].state === "edge" ? "(경계 — 확인)" : ""));
+        if (zc && z.code && ctxEmpty(zc)) ctxPut(zc, z.code, "조사구역");
+        if (loud && at.length > 1) toast("조사구역이 겹칩니다: " + at.map((x) => x.zone.name).join(", ") + " — 맞는 구역을 고르세요.", "warn", 8000);
+      } else if (loud) said.push("조사구역 밖(±" + (g.acc || "?") + "m)");
+    }
+    if (said.length) { ctxRedraw(); if (loud) toast("📍 위치로 채움: " + said.join(" · "), "ok", 6000); }
+    if (loud && def.weather) ctxFillWx(g.lat, g.lon);
+  }
+  async function ctxWx(lat, lon, at) {               // 5초 안에 못 받으면 포기(신호는 잡히는데 데이터가 안 될 때 보내기가 멈추지 않게)
+    if (navigator.onLine === false) throw new Error("신호 없음");
+    const ac = window.AbortController ? new AbortController() : null, tm = ac ? setTimeout(() => ac.abort(), 5000) : null;
+    let r;
+    try { r = await fetch("/api/forms/" + F.id + "/wx?" + KEYQ + "&lat=" + lat + "&lon=" + lon + (at ? "&at=" + encodeURIComponent(at) : ""), { signal: ac ? ac.signal : undefined }); }
+    finally { clearTimeout(tm); }
+    let d = {}; try { d = await r.json(); } catch (e) {}
+    if (!r.ok) throw new Error(d.error || ("오류 " + r.status));
+    return d;
+  }
+  async function ctxFillWx(lat, lon) {                // 지금 그 자리의 관측 → 양식의 날씨 선택지·기온
+    const wf = ctxF("weather")[0], tf = ctxF("temp")[0];
+    if (!(wf && ctxEmpty(wf)) && !(tf && ctxEmpty(tf))) return;
+    try {
+      const w = await ctxWx(lat, lon);
+      const opt = wf ? (wf.type === "choice" ? ctxWeatherOpt(w.code, wf.options) : ctxWmo(w.code)) : "";
+      const wsrc = "기상 관측 " + (w.src || "") + " " + String(w.time || "").replace("T", " ");
+      if (wf && opt && ctxEmpty(wf)) ctxPut(wf, wf.type === "choice" ? [opt] : opt, wsrc);
+      if (tf && typeof w.temp === "number" && ctxEmpty(tf)) ctxPut(tf, String(Math.round(w.temp * 10) / 10), wsrc);
+      ctxRedraw();
+      toast("🌤 날씨 자동: " + (opt || ctxWmo(w.code) || "-") + (typeof w.temp === "number" ? " · " + w.temp + "℃" : "") + " (Open-Meteo 관측 — 다르면 고치세요)", "ok", 7000);
+    } catch (e) { toast("기상 자료를 받지 못했습니다(" + e.message + ") — 날씨를 직접 고르세요.", "warn"); }
+  }
+  function ctxOffer(f) {                              // 비어 있는 맥락 칸에 처음 오면 '위치로 채우기'를 한 번 권한다
+    if (X.on || S.rep || !f || OFFER.has(f.key) || !ctxEmpty(f)) return;
+    if (["zone", "zone_code", "lat", "lon", "coord"].includes(f.ctx) && navigator.geolocation) {
+      OFFER.add(f.key);
+      toast("이 칸은 위치로 채울 수 있습니다.", "ok", 6000, { label: "📍 위치로 채우기", fn: getGps });
+    } else if (f.ctx === "weather" && def.weather) {
+      OFFER.add(f.key);
+      const z = ctxF("zone")[0], zn = z ? ctxFind(xvList(valOf(z))[0] || "", ZONES) : null, c = gps || (zn && ctxCenter(zn));
+      toast("날씨를 그 자리의 기상 관측으로 채울 수 있습니다.", "ok", 6000, { label: "🌤 관측으로 채우기", fn: () => { if (c) ctxFillWx(c.lat, c.lon); else getGps(); } });
+    }
+  }
+  // ---- 종 목록(국명·학명) — 종명 칸 추천·학명 자동·목록에 없는 이름 확인
+  const SP = { list: null, set: null, cho: null, sci: null, norm: null, jamo: null };
+  const NEED_SP = !!F.species && NAV.some((f) => f.ctx === "species" || Object.values(f.col_ctx || {}).includes("species"));
+  function spCho(s) { let o = ""; for (const ch of xvNorm(s)) { const c = ch.codePointAt(0) - 0xAC00; o += c >= 0 && c < 11172 ? XV_CHO[Math.floor(c / 588)] : ch; } return o; }
+  async function spLoad() {
+    if (!NEED_SP) return;
+    let list = null;                                  // 기기 저장소(IndexedDB)에 하루 보관 — localStorage 는 임시 저장(쓰던 기록)에 남겨 둔다
+    try { const c = await store.get("sp_" + F.id, null); if (c && Date.now() - c.t < 86400000) list = c.l; } catch (e) {}
+    if (!list) {
+      try { const r = await fetch("/api/forms/" + F.id + "/species?" + KEYQ); if (r.ok) list = (await r.json()).species || []; } catch (e) {}
+      if (list) store.set("sp_" + F.id, { t: Date.now(), l: list }, true);
+    }
+    if (!list || !list.length) return;
+    SP.list = list;
+    SP.norm = list.map((x) => xvNorm(x[0]));          // 한 번만 정리해 둔다(글자를 칠 때마다 4만 개를 다시 정리하지 않게)
+    SP.jamo = SP.norm.map((k) => xvJamo(k));
+    SP.set = new Set(SP.norm); SP.cho = list.map((x) => spCho(x[0])); SP.sci = new Map(list.map((x, i) => [SP.norm[i], x[1] || ""]));
+    const dl = document.createElement("datalist"); dl.id = "spList";
+    dl.innerHTML = list.slice(0, 20000).map((x) => '<option value="' + esc(x[0]) + '">' + esc(x[1] || "") + "</option>").join("");
+    document.body.appendChild(dl);
+    if (D.built) for (const f of NAV) spAttach(f);
+  }
+  function spKind(f, col) { return f.type === "table" ? (f.col_ctx || {})[colsOf(f)[col]] : f.ctx; }
+  function spAutoSci(f) {                             // 종명이 목록과 같으면 비어 있는 학명 칸을 채운다
+    if (!SP.list || !f) return;
+    if (f.type === "table") {
+      const cc = f.col_ctx || {}, sc = colsOf(f).find((c) => cc[c] === "sci"), spc = colsOf(f).find((c) => cc[c] === "species");
+      if (!sc || !spc) return;
+      for (const r of tableArr(f)) if (r && cellStr(r[spc]) && !cellStr(r[sc])) { const s = SP.sci.get(xvNorm(r[spc])); if (s) r[sc] = s; }
+    } else if (f.ctx === "species") {
+      const sf = ctxF("sci")[0], s = SP.sci.get(xvNorm(valOf(f)));
+      if (sf && s && ctxEmpty(sf) && valOf(sf) !== s) { ctxPut(sf, s, "종 목록"); if (mode === "desk") deskDraw(sf); else if (mode === "view") drawField(sf); else fillList(); }
+    }
+  }
+  function spSuggest(q, n) {                          // 앞글자·초성(ㅈㄷㅂㄹ)·자모 앞부분으로 찾기
+    if (!SP.list) return [];
+    const t = xvNorm(q); if (!t) return [];
+    const onlyCho = /^[ㄱ-ㅎ]+$/.test(t), tj = xvJamo(t), out = [], seen = new Set();
+    const push = (i) => { if (!seen.has(i) && out.length < n) { seen.add(i); out.push(SP.list[i]); } };
+    for (let i = 0; i < SP.list.length && out.length < n; i++) { if (onlyCho ? SP.cho[i].startsWith(t) : SP.norm[i].startsWith(t)) push(i); }
+    for (let i = 0; i < SP.list.length && out.length < n; i++) { if (!onlyCho && (SP.norm[i].includes(t) || SP.jamo[i].startsWith(tj))) push(i); }
+    return out;
+  }
+  function spNear(q) {                                // 자모 거리로 가까운 종명 셋 — 길이 차가 크면 거리를 재지 않는다
+    if (!SP.list) return [];
+    const qj = xvJamo(xvNorm(q)), lim = Math.max(2, Math.floor(qj.length / 3)), out = [];
+    for (let i = 0; i < SP.list.length; i++) {
+      if (Math.abs(SP.jamo[i].length - qj.length) > lim) continue;
+      const d = xvEdit(SP.jamo[i], qj);
+      if (d <= lim) out.push([d, SP.list[i]]);
+    }
+    return out.sort((a, b) => a[0] - b[0]).slice(0, 3).map((a) => a[1]);
+  }
+  function spPick(f, row, col, name) {                // 종명을 고르면 학명 칸도(비어 있으면)
+    const sci = SP.sci ? SP.sci.get(xvNorm(name)) || "" : "";
+    if (f.type === "table") {
+      const rows = tableArr(f); while (rows.length <= row) rows.push({}); if (!rows[row]) rows[row] = {};
+      rows[row][colsOf(f)[col]] = name;
+      const sc = colsOf(f).find((c) => (f.col_ctx || {})[c] === "sci");
+      if (sc && sci && !cellStr(rows[row][sc])) rows[row][sc] = sci;
+    } else {
+      S.v[f.key] = name;
+      const sf = ctxF("sci")[0]; if (sf && sci && ctxEmpty(sf)) ctxPut(sf, sci, "종 목록");
+    }
+  }
+  function spAttach(f) {                              // 데스크톱: 종명 입력란에 목록(브라우저가 글자로 걸러 보여 줌)
+    if (!SP.list) return;
+    const B = D.boxes.get(f.key); if (!B) return;
+    if (f.type === "table") B.cells.forEach((row) => row.forEach((el, ci) => { if (spKind(f, ci) === "species") el.setAttribute("list", "spList"); }));
+    else if (f.ctx === "species" && B.ctl && B.ctl.tagName === "INPUT") B.ctl.setAttribute("list", "spList");
+  }
+  function spChips(f, row, col, q) {                  // 휴대전화: 입력 창 아래 추천
+    let box = $("vSugg");
+    if (!SP.list || spKind(f, col) !== "species") { if (box) box.remove(); return; }
+    if (!box) { box = document.createElement("div"); box.id = "vSugg"; box.className = "vchips"; $("vDyn").appendChild(box); }
+    const got = spSuggest(q, 6).filter((x) => xvNorm(x[0]) !== xvNorm(q));
+    box.innerHTML = got.map((x, i) => '<button type="button" class="vchip" data-i="' + i + '">' + esc(x[0]) + (x[1] ? ' <i class="muted">' + esc(x[1]) + "</i>" : "") + "</button>").join("");
+    box.onclick = (e) => { const b = e.target.closest("[data-i]"); if (!b) return; spPick(f, row, col, got[Number(b.dataset.i)][0]); changed(f); showPanel(true); };
+  }
+  // ---- 보내기 전 맥락 검증 → 대조 결과에 '현장 맥락' 항목(r.v = "context", r.msg, r.cands: [{label, apply}])
+  function ctxSplit(s) { const m = String(s).split(/\s*[,/;]\s*|\s{2,}/).filter(Boolean); return m.length === 2 ? m : null; }
+  function ctxM(d) { const a = Math.abs(d); return a >= 1000 ? (a / 1000).toFixed(1) + "km" : Math.round(a) + "m"; }
+  async function ctxRun() {
+    const out = {};
+    const add = (f, msg, cands, row, col) => { out["ctx:" + f.key + (row !== undefined ? "#" + row + "," + col : "")] = { f, row: row || 0, col: col || 0, v: "context", msg, cands: cands || [] }; };
+    const la = ctxF("lat")[0], lo = ctxF("lon")[0], co = ctxF("coord")[0], zf = ctxF("zone")[0], df = ctxF("date")[0];
+    let latS = "", lonS = "", cf = null, pt = null;
+    if (la && lo && shown(la) && shown(lo) && !xvBlank(valOf(la)) && !xvBlank(valOf(lo))) { latS = String(valOf(la)); lonS = String(valOf(lo)); cf = la; }
+    else if (co && shown(co) && !xvBlank(valOf(co))) { const p = ctxSplit(valOf(co)); if (p) { [latS, lonS] = p; cf = co; } else add(co, "좌표를 읽을 수 없습니다 — '위도, 경도' 순으로 적어 주세요."); }
+    const setLL = (a, b) => () => { if (cf === co) S.v[co.key] = a + ", " + b; else { S.v[la.key] = a; S.v[lo.key] = b; } };
+    const zName = zf && shown(zf) ? (xvList(valOf(zf))[0] || "") : "";
+    const zNamed = zName && ZONES.length ? ctxFind(zName, ZONES) : null;
+    if (zName && ZONES.length && !zNamed) {
+      const near = ZONES.map((z) => [xvDist(z.name, zName), z]).sort((a, b) => a[0] - b[0]).slice(0, 3).map((a) => a[1]);
+      add(zf, "등록된 조사구역에 없는 이름입니다.", near.map((z) => ({ label: z.name, apply: () => { const v = ctxNameVal(zf, z.name); if (v) S.v[zf.key] = v; } })));
+    }
+    if (cf) {
+      const lat = ctxParse(latS, "lat"), lon = ctxParse(lonS, "lon");
+      if (lat === null || lon === null) add(cf, "좌표를 읽을 수 없습니다(도·분·초 또는 십진수로).");
+      else if (!ctxKorea(lat, lon)) {
+        const sw = ctxParse(lonS, "lat"), sl = ctxParse(latS, "lon");
+        add(cf, "좌표가 한국 범위 밖입니다(" + lat.toFixed(4) + ", " + lon.toFixed(4) + ").", sw !== null && sl !== null && ctxKorea(sw, sl) ? [{ label: "위도·경도 바꾸기", apply: setLL(lonS, latS) }] : []);
+      } else {
+        pt = { lat, lon };
+        if (ZONES.length) {
+          const fixes = (z) => ctxFix(latS, lonS, z, 3).map((c) => ({ label: c.lat + ", " + c.lon + " (" + c.why + ")", apply: setLL(c.lat, c.lon) }));
+          if (zNamed) {
+            const [st, d] = ctxState(lat, lon, 30, zNamed);
+            if (st === "out") { const other = ctxZonesAt(lat, lon, 30, ZONES)[0]; add(cf, "좌표가 '" + zNamed.name + "' 밖입니다(경계에서 약 " + ctxM(d) + ")" + (other ? " — 좌표는 '" + other.zone.name + "' 안입니다" : "") + ".", fixes(zNamed)); }
+          } else if (!ctxZonesAt(lat, lon, 30, ZONES).length) {
+            const near = ZONES.map((z) => [ctxState(lat, lon, 0, z)[1], z]).sort((a, b) => a[0] - b[0])[0];
+            add(cf, "좌표가 어느 조사구역에도 들지 않습니다(가장 가까운 '" + near[1].name + "'에서 약 " + ctxM(near[0]) + ").", fixes(near[1]));
+          }
+        }
+      }
+    }
+    if (!cf && zNamed && gps && !X.on) {
+      const [st, d] = ctxState(gps.lat, gps.lon, gps.acc || 0, zNamed);
+      if (st === "out") add(zf, "기기 위치(±" + gps.acc + "m)가 '" + zNamed.name + "'에서 약 " + ctxM(d) + " 떨어져 있습니다.", []);
+    }
+    if (df && shown(df)) {
+      const v = String(valOf(df) || "").slice(0, 10);
+      if (/^\d{4}-\d{2}-\d{2}$/.test(v) && v > today()) add(df, "조사일자가 오늘보다 뒤입니다.", [{ label: "오늘(" + today() + ")", apply: () => { S.v[df.key] = df.type === "datetime" ? today() + " " + nowHM() : today(); } }]);
+    }
+    const wf = ctxF("weather")[0];
+    if (def.weather && wf && shown(wf) && !xvBlank(valOf(wf)) && !AUTO.has(wf.key)) {
+      const loc = pt || (gps && !X.on ? gps : null) || (zNamed ? ctxCenter(zNamed) : null);
+      const dv = df && /^\d{4}-\d{2}-\d{2}/.test(String(valOf(df) || "")) ? String(valOf(df)).slice(0, 10) : today();
+      const tf = ctxF("time")[0], tm = tf ? /(\d{1,2}):(\d{2})/.exec(String(valOf(tf) || "")) : null;
+      const tv = tm ? tm[1].padStart(2, "0") + ":" + tm[2] : (dv === today() ? nowHM() : "12:00");
+      if (loc && dv <= today()) {
+        try {
+          const w = await ctxWx(loc.lat, loc.lon, dv + " " + tv);
+          const why = ctxWeatherConflict(xvList(valOf(wf)).join(" "), w.code, w.precip);
+          if (why) {
+            const opt = wf.type === "choice" ? ctxWeatherOpt(w.code, wf.options) : ctxWmo(w.code);
+            add(wf, "그날 그 시각의 기상 관측과 다릅니다(" + dv + " " + tv + " · " + why + ").", opt ? [{ label: opt, apply: () => { S.v[wf.key] = wf.type === "choice" ? [opt] : opt; } }] : []);
+          }
+        } catch (e) { /* 관측을 못 받으면 확인하지 않는다 */ }
+      }
+    }
+    if (SP.list) for (const f of NAV) {
+      if (!shown(f)) continue;
+      const check = (v, row, col) => {
+        if (!v || SP.set.has(xvNorm(v))) return;
+        add(f, "종 목록에 없는 이름입니다(‘" + v + "’).", spNear(v).map((x) => ({ label: x[0] + (x[1] ? " (" + x[1] + ")" : ""), apply: () => spPick(f, row, col, x[0]) })), row, col);
+      };
+      if (f.type === "table") { const cols = colsOf(f); tableArr(f).forEach((r, ri) => cols.forEach((c, ci) => { if (spKind(f, ci) === "species" && r) check(cellStr(r[c]), ri, ci); })); }
+      else if (f.ctx === "species") check(cellStr(valOf(f)), undefined, undefined);
+    }
+    return out;
+  }
 
   // ==================================================================== 화면 바꾸기
   function setMode(m, persist) {
@@ -1823,6 +2782,8 @@ const FORM_SCRIPT = String.raw`
       document.body.classList.remove("kbd");
       renderList();
     }
+    if (X.sheet) { xvSetOrig(X.orig); if (m !== "view") xvPreview(null); else xvPreview(NAV[cur.i], cur.row, cur.col); }
+    xvBadge();
   }
 
   // ==================================================================== 사진 · 위치 · 보내기 · 대기열
@@ -1873,13 +2834,16 @@ const FORM_SCRIPT = String.raw`
     if (!navigator.geolocation) { gpsSay("이 기기에서 위치를 쓸 수 없습니다", "err"); return; }
     if (gpsWatch !== null) { gpsSay("위치를 찾는 중입니다 — 하늘이 트인 곳에서 잠시 기다리세요", "warn"); return; }
     gpsSay("위치 찾는 중… 하늘이 트인 곳에서 잠시 기다리세요", "warn");
-    const t0 = Date.now(), gen = ++gpsGen; let best = null;
+    const t0 = Date.now(), gen = ++gpsGen; let best = null, gpsLoud = false;
     gpsWatch = navigator.geolocation.watchPosition((p) => {
       if (gen !== gpsGen) return;
       const acc = Math.round(p.coords.accuracy || 9999);
       if (!best || acc < best.acc) {
         best = { lat: +p.coords.latitude.toFixed(6), lon: +p.coords.longitude.toFixed(6), acc, t: new Date(p.timestamp || Date.now()).toISOString() };
         gps = best; if (!S.id) S.id = rid(16); draftNow(); gpsLabel();
+        const loud = !gpsLoud && (acc <= 30 || Date.now() - t0 > 20000);   // 맥락 칸 채우기 — 처음 쓸 만한 정확도에서 알리고, 그 뒤엔 조용히 다듬기
+        if (loud) gpsLoud = true;
+        ctxOnGps(best, loud);
         gpsSay("📍 " + gps.lat + ", " + gps.lon + " (±" + acc + "m)" + (acc > 30 ? " — 더 정확해지는 중…" : ""), acc > 30 ? "warn" : "ok");
       }
       if (acc <= 15 || Date.now() - t0 > 90000) stopGps();
@@ -1960,7 +2924,7 @@ const FORM_SCRIPT = String.raw`
     const m = e.meta || {};
     let h = histList().filter((x) => x.id !== e.id);
     const item = { id: e.id, t: ftime(e.created), created: e.created, s: e.summary || "", sender: m.sender || "", rep: m.replaces || "", del: !!m.deleted,
-                   gps: m.gps || null, pk: Object.keys(e.photos || {}).concat(e._keep || []), sv: e._sv, sot: e._sot };
+                   gps: m.gps || null, pk: Object.keys(e.photos || {}).concat(e._keep || []), sv: e._sv, sot: e._sot, sh: m.sheet || "" };
     if (m.replaces) h = h.map((x) => (x.id === m.replaces ? Object.assign({}, x, m.deleted ? { deleted: true } : { fixed: e.id }) : x));
     h.unshift(item);
     if (e.photos && Object.keys(e.photos).length) await store.set("ph_" + e.id, e.photos, true);
@@ -1985,7 +2949,9 @@ const FORM_SCRIPT = String.raw`
     try { [qq, ff] = await Promise.all([loadQ(), loadF()]); } catch (e) {}
     const pend = new Set(qq.concat(ff).map((x) => x.rep).filter(Boolean));
     const h = histList();
-    let html = '<div class="hsend">보낸 사람: <b>' + (sender() ? esc(sender()) : "이름 없음") + '</b> <button type="button" class="vmini" data-act="who">바꾸기</button></div>';
+    let html = PROF && !X.on
+      ? '<div class="hsend">조사자 링크: <b>' + esc(PROF.p.n) + "</b>" + (PROF.p.o ? " · " + esc(PROF.p.o) : "") + ' <button type="button" class="vmini" data-act="forget">이 기기에서 지우기</button></div>'
+      : '<div class="hsend">보낸 사람: <b>' + (sender() ? esc(sender()) : "이름 없음") + '</b> <button type="button" class="vmini" data-act="who">바꾸기</button></div>';
     if (ff.length) html += '<div class="hfail"><b>⚠ 보내지 못한 기록 ' + ff.length + "건</b><div>" + esc(ff[ff.length - 1].reason || "") + '</div><div class="hbtns"><button type="button" class="vmini" data-act="retry">다시 보내기</button><button type="button" class="vmini" data-act="save">파일로 저장</button></div></div>';
     if (qq.length) html += '<div class="hwait">⏳ 전송 대기 ' + qq.length + '건 — 신호가 잡히면 자동으로 보냅니다 <button type="button" class="vmini" data-act="flush">지금 보내기</button></div>';
     html += '<ul class="hist">' + (h.map((x) => {
@@ -2002,6 +2968,11 @@ const FORM_SCRIPT = String.raw`
     const b = e.target.closest && e.target.closest("[data-act]"); if (!b) return;
     const a = b.dataset.act, x = histList().find((y) => y.id === b.dataset.id);
     if (a === "who") askSender(true);
+    else if (a === "forget") {                        // 함께 쓰는 기기 — 조사자 링크 정보를 지운다(다음부터 이 양식은 일반 링크로)
+      if (!confirm("이 기기에 기억한 조사자 링크(" + PROF.p.n + ")를 지울까요?\n지운 뒤에는 이름을 직접 적어 보내고, 조사자 칸도 잠기지 않습니다.")) return;
+      try { localStorage.removeItem(PKEY); } catch (x) {}
+      location.replace(location.pathname + "?k=" + encodeURIComponent(F.key || ""));
+    }
     else if (a === "flush") flush(true);
     else if (a === "retry") retryFailed();
     else if (a === "save") saveFailed();
@@ -2089,8 +3060,24 @@ const FORM_SCRIPT = String.raw`
   async function send() {
     if (sending) return;
     if (F.closed) { status("입력이 닫힌 양식입니다. 담당자에게 문의하세요.", "err"); return; }
-    const miss = validate();
-    if (miss.length) { status("필수 항목 " + miss.length + "개를 채워 주세요 — " + miss.slice(0, 3).map((f) => f.label || f.key).join(", ") + (miss.length > 3 ? " …" : ""), "err"); return; }
+    const xv = !!X.sheet && S.sheet === X.sid;        // 종이 원본을 옮겨 적는 중 — 칸마다 대조하고, 다른 칸을 확인해야 보낸다
+    if (xv) {
+      busy(true);
+      let ok = false;
+      try { ok = await xvGate(true); } finally { busy(false); }   // 종이에 적혀 있는데 비운 필수 칸은 여기서 '누락'으로 잡힌다
+      if (!ok) return;
+      const miss = NAV.filter((f) => f.required && f.type !== "check" && shown(f) && !filled(f));
+      // 남은 빈 필수 칸 = 종이 원본에도 비어 있는 칸 — 옮겨 적는 사람이 지어낼 수 없으니 확인만 받는다
+      if (miss.length && !confirm("필수 항목 " + miss.length + "개가 비어 있습니다 — " + miss.slice(0, 4).map((f) => f.label || f.key).join(", ")
+        + (miss.length > 4 ? " …" : "") + "\n종이 원본에도 비어 있으면 그대로 보낼까요?\n(취소를 누르면 그 칸으로 갑니다)")) { validate(); return; }
+    } else {
+      const miss = validate();
+      if (miss.length) { status("필수 항목 " + miss.length + "개를 채워 주세요 — " + miss.slice(0, 3).map((f) => f.label || f.key).join(", ") + (miss.length > 3 ? " …" : ""), "err"); return; }
+      busy(true);
+      let ok = false;
+      try { ok = await xvGate(false); } finally { busy(false); }  // 현장 맥락(구역 밖 좌표·목록에 없는 이름·관측과 다른 날씨 등)
+      if (!ok) return;
+    }
     const values = collect();
     const any = Object.values(values).some((v) => v === true || typeof v === "number" || (typeof v === "string" && v) || (Array.isArray(v) && v.length));
     const photos = {};
@@ -2099,13 +3086,18 @@ const FORM_SCRIPT = String.raw`
     if (!any && !Object.keys(photos).length && !kept.length) { status("입력한 내용이 없습니다.", "warn"); return; }
     if (Object.keys(photos).length > 8) { status("사진은 기록 하나에 8장까지 보낼 수 있습니다.", "err"); return; }
     if (def.gps && !gps && !S.rep && !confirm("위치를 넣지 않았습니다. 위치 없이 보낼까요?\n(취소를 누르면 지금 위치를 찾습니다)")) { getGps(); return; }
-    askSender(false);
+    if (!PROF || X.on) askSender(false);               // 조사자 링크면 이름을 묻지 않는다(프로필 이름)
     const meta = {};
     if (gps) meta.gps = gps;
-    if (sender()) meta.sender = sender();
+    if (PROF && PROF.p.n && !X.on) meta.sender = PROF.p.n; else if (sender()) meta.sender = sender();
     if (S.rep) meta.replaces = S.rep;
     if (S.rep && S.drop && S.drop.length) meta.drop_photos = S.drop.slice();   // 고칠 때 지운 원래 사진
-    const fixing = !!S.rep;
+    if (S.sheet) meta.sheet = S.sheet;                 // 옮겨 적은 종이 원본
+    if (PROF && PROF.tok && !X.on) meta.tok = PROF.tok;   // 조사자 링크 — 서버가 서명을 확인해 보낸 사람을 인증(옮겨 적기 링크에서는 보내지 않는다)
+    const auto = {}; for (const [k, src] of AUTO) { const f = byKey.get(k); if (f && shown(f) && !xvBlank(valOf(f))) auto[k] = String(src).slice(0, 60); }
+    if (Object.keys(auto).length) meta.auto = auto;    // 칸별 출처 — 기기·외부 자료로 채운 칸(증빙 PDF 의 '자' 표시)
+    if (xv) meta.xv = xvLog();                         // 칸별 대조 기록 — 담당자 PC 의 전사 품질
+    const fixing = !!S.rep, wasSheet = xv;
     const entry = { id: S.id || rid(16), client_id: clientId, created: new Date().toISOString(), values, photos, meta, summary: summary(values),
                     _sv: JSON.parse(JSON.stringify(S.v)), _sot: JSON.parse(JSON.stringify(S.ot)), _keep: kept };
     busy(true);
@@ -2115,8 +3107,15 @@ const FORM_SCRIPT = String.raw`
         const again = Object.assign({}, entry, { id: rid(16), meta: Object.assign({}, meta, { replaces: entry.id }) });
         d = await deliver(again);
       }
-      if (d.r === "sent") { reset(); status(fixing ? "고친 기록을 보냈습니다." : "보냈습니다. 다음 기록을 쓰세요.", "ok"); }
-      else if (d.r === "queued") { reset(); status("신호가 없어 이 기기에 저장했습니다 — 신호가 잡히면 자동으로 보냅니다 (대기 " + d.n + "건)", "warn"); }
+      if (d.r === "sent" || d.r === "queued") {
+        reset();
+        if (d.r === "sent") status(fixing ? "고친 기록을 보냈습니다." : "보냈습니다. 다음 기록을 쓰세요.", "ok");
+        else status("신호가 없어 이 기기에 저장했습니다 — 신호가 잡히면 자동으로 보냅니다 (대기 " + d.n + "건)", "warn");
+        if (wasSheet) {                               // 다음 원본으로(고친 기록이면 원본 닫기)
+          if (fixing) xvClose();
+          else if (await xvNext()) status((d.r === "sent" ? "보냈습니다" : "이 기기에 저장했습니다") + " — 다음 원본을 열었습니다.", d.r === "sent" ? "ok" : "warn");
+        }
+      }
       else if (d.r === "nostore") alert("기기에 저장하지 못했습니다 — 입력한 내용은 지우지 않았습니다.\n사진 수를 줄이거나 신호가 있는 곳에서 다시 보내세요.");
       else status(d.msg, "err");
     } catch (e) {
@@ -2149,6 +3148,9 @@ const FORM_SCRIPT = String.raw`
     if (ph && typeof ph === "object") S.photos = Object.assign({}, ph);
     S.keep = (x.pk || []).filter((k) => !S.photos[k]);   // 기기에 없는 원래 사진 — 담당자 PC 가 원래 기록의 사진을 그대로 쓴다
     S.orig = (x.pk || []).slice();
+    S.sheet = x.sh || null; S.st = Date.now();           // 종이 원본을 옮겨 적은 기록이면 그 원본을 다시 열어 대조
+    AUTO.clear(); OFFER.clear(); ctxStarted = true;      // 고치는 기록은 날짜·시각을 다시 채우지 않고, 자동 표시도 처음부터
+    if (X.on && S.sheet) await xvOpen(S.sheet, true); else if (X.sheet) { const s = S.sheet; xvClose(); S.sheet = s; }
     draftNow(); savePhotos();
     $("vDrawer").hidden = true;
     editLabels(); refreshAll(false);
@@ -2178,15 +3180,18 @@ const FORM_SCRIPT = String.raw`
       savePhotos(); refreshAll(true);
     } });
   }
-  function reset() {
+  function reset(keepSheet) {                       // keepSheet: 같은 종이 원본을 처음부터 다시 옮겨 적기
     stopGps(); gpsGen++;
-    S.v = {}; S.ot = {}; S.photos = {}; S.id = null; S.rep = null; S.repT = ""; S.keep = []; S.drop = []; S.orig = []; gps = null; clearDraft();
-    if (def.gps) gpsLabel();
+    S.v = {}; S.ot = {}; S.photos = {}; S.id = null; S.rep = null; S.repT = ""; S.keep = []; S.drop = []; S.orig = []; S.sheet = null; S.st = 0; gps = null; clearDraft();
+    X.res = null; X.items = {}; X.kept = new Map();
+    ctxStarted = false; AUTO.clear(); OFFER.clear(); ctxLock();   // 새 기록 — 잠긴 칸은 다시 프로필 값으로
+    if (keepSheet && X.sheet) { S.sheet = X.sid; S.st = Date.now(); draftNow(); }
+    if (WANT_GPS) gpsLabel();
     editLabels(); refreshAll(false);
   }
   function askReset() {
-    if (S.rep) { if (confirm("고치기를 그만둘까요? (보낸 기록은 그대로 남습니다)")) reset(); return; }
-    if (!hasContent() || confirm("입력한 내용을 지우고 새로 쓸까요?")) reset();
+    if (S.rep) { if (confirm("고치기를 그만둘까요? (보낸 기록은 그대로 남습니다)")) { reset(); if (X.sheet) xvClose(); } return; }
+    if (!hasContent() || confirm("입력한 내용을 지우고 새로 쓸까요?" + (X.sheet ? "\n(같은 종이 원본을 처음부터 다시 옮겨 적습니다)" : ""))) reset(true);
   }
   $("sendBtn").addEventListener("click", send); $("vSend").addEventListener("click", send);
   $("resetBtn").addEventListener("click", askReset); $("vReset").addEventListener("click", askReset);
@@ -2228,7 +3233,11 @@ const FORM_SCRIPT = String.raw`
 
   (async () => {
     const restored = loadDraft();
+    ctxLock();                                        // 조사자 링크 — 잠긴 칸은 늘 프로필 값
     setMode(mode);
+    spLoad();
+    if (F.profileErr) status("조사자 링크를 확인하지 못했습니다(" + F.profileErr + ") — 담당자에게 새 링크를 받으세요. 지금은 보낸 사람이 인증되지 않습니다.", "warn", 12000);
+    else if (PROF && !X.on) status("조사자: " + PROF.p.n + (PROF.p.o ? " · " + PROF.p.o : "") + " — 조사자 칸은 이 링크로 채우고 잠갔습니다.", "ok", 6000);
     editLabels();
     if (def.gps) gpsLabel();
     try { await withQ(migrateQ); } catch (e) {}
@@ -2236,6 +3245,7 @@ const FORM_SCRIPT = String.raw`
     offlineSetup();
     const dp = await store.get("dp_" + F.id, null);   // 쓰던 기록의 사진(그사이 새로 찍은 사진이 있으면 덮지 않는다)
     if (dp && dp.id && dp.id === S.id && dp.p && Object.keys(dp.p).length && !Object.keys(S.photos).length) { S.photos = dp.p; refreshAll(true); }
+    if (X.on) xvInit();                               // 옮겨 적기 링크 — 종이 원본 목록·이어 쓰던 원본
     if (inAppNotice()) return;
     if (F.closed) { busy(false); status("이 양식은 입력이 닫혔습니다. 담당자에게 문의하세요.", "warn", 8000); }
     else if (S.rep) status("보낸 기록(" + S.repT + ")을 고치던 중입니다 — 이어서 고치거나 '고치기 취소'를 누르세요.", "warn", 6000);

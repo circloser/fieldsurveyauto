@@ -15,5 +15,17 @@
     "bindings": [{ "name": "FORMS", "class_name": "FormRoom" }]
   },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["FormRoom"] }],
-  "observability": { "enabled": true }
+  "observability": { "enabled": true },
+  // 시험 서버(공개하지 않는 주소) — 이 PC 에서만 `npx wrangler@4 deploy --env test` 로 올린다(main 푸시는 공개 서버만 배포).
+  // 시작 페이지·내려받기 대신 빈 안내 페이지(검색 제외), 양식 만들기는 비밀값 PUBLISH_KEY 가 있어야.
+  "env": {
+    "test": {
+      "name": "autodata-test-uivnt40c",
+      "assets": { "directory": "./worker/test_assets" },
+      "durable_objects": {
+        "bindings": [{ "name": "FORMS", "class_name": "FormRoom" }]
+      },
+      "preview_urls": false
+    }
+  }
 }

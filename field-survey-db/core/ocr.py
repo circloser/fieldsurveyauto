@@ -191,6 +191,37 @@ def read_region(pdf_path: str, page_no: int, rect, dpi: int = 300, min_ink: floa
     return " ".join(got)
 
 
+def read_crop(gray, allow: str | None = None) -> tuple[str, float]:
+    """칸 하나만 자른 회색 그림(인쇄된 선·글자는 지운 것)을 읽어 (글자, 신뢰도 0~1) — 종이 원본 대조(core.cross_check).
+    allow: 읽을 글자 목록(숫자 칸은 숫자만 — 손글씨 '1'을 'l'로 읽지 않게). 엔진이 없거나 못 읽으면 ("", 0.0)."""
+    kind = _load_engine()
+    if kind is None or gray is None or getattr(gray, "size", 0) == 0:
+        return "", 0.0
+    import cv2
+
+    big = cv2.copyMakeBorder(gray, 16, 16, 16, 16, cv2.BORDER_CONSTANT, value=255)
+    if kind == "easyocr":
+        kw = {"detail": 1, "paragraph": False, "text_threshold": 0.5, "low_text": 0.3, "min_size": 6}
+        if allow:
+            kw["allowlist"] = allow
+        res = _ENGINE.readtext(cv2.cvtColor(big, cv2.COLOR_GRAY2RGB), **kw)
+        line = max(12.0, big.shape[0] / 6)
+        res.sort(key=lambda r: (round(min(p[1] for p in r[0]) / line), min(p[0] for p in r[0])))
+        parts = [(str(t).strip(), float(c)) for _, t, c in res if str(t).strip()]
+    else:
+        import pytesseract
+        from PIL import Image
+        cfg = "--psm 6" + (f" -c tessedit_char_whitelist={allow.replace(' ', '')}" if allow else "")
+        data = pytesseract.image_to_data(Image.fromarray(big), lang="kor+eng", config=cfg,
+                                         output_type=pytesseract.Output.DICT)
+        parts = [(str(t).strip(), max(0.0, float(c)) / 100) for t, c in zip(data["text"], data["conf"])
+                 if str(t).strip() and float(c) >= 0]
+    if not parts:
+        return "", 0.0
+    n = sum(len(p) for p, _ in parts)
+    return " ".join(p for p, _ in parts), round(sum(len(p) * c for p, c in parts) / max(1, n), 3)
+
+
 def _ocr_easy(png_bytes: bytes, scale: float) -> list[OcrWord]:
     import io
 

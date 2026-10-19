@@ -448,7 +448,7 @@ def forms_publish(payload: dict = Body(...)) -> JSONResponse:
     try:
         form = forms.publish(_FORMS, _forms_client(), name, tpl.get("boxes") or [],
                              pdf if pdf.exists() else None,
-                             title=(payload.get("title") or "").strip(), gps=bool(payload.get("gps")))
+                             title=(payload.get("title") or "").strip(), gps=bool(payload.get("gps")), weather=bool(payload.get("weather")))
     except forms.FormsError as e:
         return _forms_err(e)
     return JSONResponse({"ok": True, "form": form})
@@ -552,7 +552,7 @@ def forms_auto_publish(payload: dict = Body(...)) -> JSONResponse:
         pdf = None
     try:
         form = forms.publish(_FORMS, _forms_client(), name, boxes, pdf if pdf and pdf.exists() else None,
-                             title=(payload.get("title") or "").strip(), gps=bool(payload.get("gps")))
+                             title=(payload.get("title") or "").strip(), gps=bool(payload.get("gps")), weather=bool(payload.get("weather")))
     except forms.FormsError as e:
         return JSONResponse({"error": f"{e} — 템플릿 '{name}' 은 저장해 두었으니 연결되면 아래 '저장된 템플릿으로 만들기'에서 "
                                       f"다시 만들 수 있습니다.", "template": name},
@@ -581,8 +581,11 @@ def forms_entries(form_id: str) -> JSONResponse:
         current, summary = forms.current_records(_FORMS.load_entries(form_id))
     except forms.FormsError as e:
         return _forms_err(e)
+    from core import fieldctx
+    ap = fieldctx.load_approvals(_FORMS, form_id)
     out = []
     for e in current:
+        e["approval"] = fieldctx.approval_of(e, ap)   # 확인자 승인(승인 뒤 고쳐졌으면 valid=False)
         src = e.pop("photo_src", {})        # 고쳐 보낸 기록이 다시 안 보낸 사진은 앞선 기록의 것 — 그 기록 id 로 주소를 만든다
         photos = {k: f"/api/forms/{form_id}/photo/{src.get(k, e['id'])}/{k}" for k, v in (e.get("photos") or {}).items() if v}
         out.append({**e, "photos": photos, "created_local": forms.local_time(e.get("created", ""))})
@@ -662,17 +665,196 @@ def forms_excel(form_id: str):
 
 
 @app.get("/api/forms/{form_id}/pdf")
-def forms_pdf(form_id: str, entry: str = ""):
+def forms_pdf(form_id: str, entry: str = "", proof: int = 0):
     form = _form_or_404(form_id)
     if not form:
         return JSONResponse({"error": "없는 양식입니다."}, status_code=404)
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    out = config.OUTPUT_DIR / f"현장조사표_{forms.safe_name(form.get('title'))}_{stamp}.pdf"
+    out = config.OUTPUT_DIR / f"현장조사표{'_증빙' if proof else ''}_{forms.safe_name(form.get('title'))}_{stamp}.pdf"
     try:
-        forms.export_pdf(_FORMS, form_id, out, entry_id=entry or None)
+        forms.export_pdf(_FORMS, form_id, out, entry_id=entry or None, proof=bool(proof))
     except forms.FormsError as e:
         return _forms_err(e)
     return FileResponse(str(out), filename=out.name, media_type="application/pdf")
+
+
+# ---------------------------------------------------------------- 종이 원본 대조(옮겨 적기) — core/sheets.py
+# 원본 처리(정합·칸 판독)는 쪽마다 수 초가 걸려 작업 스레드에서 돌리고, 화면은 진행을 묻는다.
+_SHEET_JOBS: dict[str, dict] = {}
+_SHEET_EXT = (".pdf", ".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff", ".bmp")
+
+
+@app.post("/api/forms/{form_id}/sheets")
+async def forms_sheets_upload(form_id: str, files: list[UploadFile]) -> JSONResponse:
+    """작성된 종이 조사표(스캔 PDF·사진 여러 개) → 원본 벌마다 정합·칸 신호 → 웹(옮겨 적기 링크). 작업 id 를 돌려준다."""
+    import threading
+
+    from core import sheets
+    if not _form_or_404(form_id):
+        return JSONResponse({"error": "없는 양식입니다."}, status_code=404)
+    data: list[tuple[str, bytes]] = []
+    total = 0
+    for f in files or []:
+        name = Path(f.filename or "원본").name
+        if Path(name).suffix.lower() not in _SHEET_EXT:
+            return JSONResponse({"error": f"{name}: 스캔 PDF 나 사진(JPG·PNG) 파일이어야 합니다."}, status_code=400)
+        b = await f.read()
+        total += len(b)
+        if total > 400 * 1024 * 1024:
+            return JSONResponse({"error": "한 번에 올리는 원본이 너무 큽니다(400MB 까지) — 나누어 올리세요."}, status_code=413)
+        data.append((name, b))
+    if not data:
+        return JSONResponse({"error": "원본 파일을 고르세요."}, status_code=400)
+    job = uuid.uuid4().hex[:10]
+    st = _SHEET_JOBS[job] = {"form": form_id, "state": "run", "done": 0, "total": 0, "msg": "원본을 여는 중…"}
+
+    def work():
+        def prog(i, n, m):
+            st.update(done=i, total=n, msg=m)
+        try:
+            st.update(state="ok", result=sheets.upload(_FORMS, _forms_client(), form_id, data, progress=prog))
+        except forms.FormsError as e:
+            st.update(state="err", error=str(e))
+        except Exception as e:  # noqa: BLE001
+            st.update(state="err", error=f"원본을 처리하지 못했습니다: {e}")
+
+    threading.Thread(target=work, daemon=True, name="sheets-" + job).start()
+    return JSONResponse({"job": job})
+
+
+@app.get("/api/forms/{form_id}/sheets/job/{job}")
+def forms_sheets_job(form_id: str, job: str) -> JSONResponse:
+    st = _SHEET_JOBS.get(job)
+    if not st or st.get("form") != form_id:
+        return JSONResponse({"error": "없는 작업입니다."}, status_code=404)
+    return JSONResponse({k: v for k, v in st.items() if k != "form"})
+
+
+@app.get("/api/forms/{form_id}/sheets")
+def forms_sheets_list(form_id: str) -> JSONResponse:
+    from core import sheets
+    try:
+        return JSONResponse(sheets.list_sheets(_FORMS, _forms_client(), form_id))
+    except forms.FormsError as e:
+        return _forms_err(e)
+
+
+@app.delete("/api/forms/{form_id}/sheets/{sid}")
+def forms_sheets_delete(form_id: str, sid: str) -> JSONResponse:
+    from core import sheets
+    try:
+        sheets.delete_sheet(_FORMS, _forms_client(), form_id, sid)
+    except forms.FormsError as e:
+        return _forms_err(e)
+    return JSONResponse({"ok": True})
+
+
+@app.get("/api/forms/{form_id}/sheets/{sid}/page/{page}")
+def forms_sheets_page(form_id: str, sid: str, page: int):
+    from core import sheets
+    if not _form_or_404(form_id):
+        return JSONResponse({"error": "없는 양식입니다."}, status_code=404)
+    p = sheets.sheet_page(_FORMS, form_id, sid, page)
+    if not p:
+        return JSONResponse({"error": "원본 그림이 없습니다."}, status_code=404)
+    return FileResponse(str(p), media_type="image/jpeg")
+
+
+@app.get("/api/forms/{form_id}/quality")
+def forms_quality(form_id: str) -> JSONResponse:
+    """옮겨 적은 기록의 전사 품질 — 칸별·보낸 사람별 오류율, 주의 칸 후보."""
+    from core import sheets
+    try:
+        return JSONResponse(sheets.quality_report(_FORMS, form_id))
+    except forms.FormsError as e:
+        return _forms_err(e)
+
+
+@app.post("/api/forms/{form_id}/caution")
+def forms_caution(form_id: str, payload: dict = Body(...)) -> JSONResponse:
+    from core import sheets
+    keys = payload.get("keys") if isinstance(payload.get("keys"), list) else []
+    try:
+        return JSONResponse({"ok": True, **sheets.set_caution(_FORMS, _forms_client(), form_id, keys)})
+    except forms.FormsError as e:
+        return _forms_err(e)
+
+
+# ---------------------------------------------------------------- 현장 맥락 — core/fieldctx.py (조사구역·종 목록·조사자 링크·승인)
+
+@app.post("/api/forms/{form_id}/zones")
+async def forms_zones(form_id: str, file: UploadFile) -> JSONResponse:
+    from core import fieldctx
+    if not _form_or_404(form_id):
+        return JSONResponse({"error": "없는 양식입니다."}, status_code=404)
+    data = await file.read()
+    if len(data) > 20 * 1024 * 1024:
+        return JSONResponse({"error": "조사구역 파일이 너무 큽니다(20MB 까지)."}, status_code=413)
+    try:
+        return JSONResponse({"ok": True, **fieldctx.upload_zones(_FORMS, _forms_client(), form_id, data, Path(file.filename or "zones.geojson").name)})
+    except forms.FormsError as e:
+        return _forms_err(e)
+
+
+@app.post("/api/forms/{form_id}/species")
+async def forms_species(form_id: str, file: UploadFile) -> JSONResponse:
+    from core import fieldctx
+    if not _form_or_404(form_id):
+        return JSONResponse({"error": "없는 양식입니다."}, status_code=404)
+    data = await file.read()
+    if len(data) > 30 * 1024 * 1024:
+        return JSONResponse({"error": "종 목록 파일이 너무 큽니다(30MB 까지)."}, status_code=413)
+    try:
+        return JSONResponse({"ok": True, **fieldctx.upload_species(_FORMS, _forms_client(), form_id, data, Path(file.filename or "species.csv").name)})
+    except forms.FormsError as e:
+        return _forms_err(e)
+
+
+@app.post("/api/forms/{form_id}/surveyors")
+def forms_surveyor_issue(form_id: str, payload: dict = Body(...)) -> JSONResponse:
+    from core import fieldctx
+    try:
+        item = fieldctx.issue_surveyor(_FORMS, form_id, payload.get("name"), payload.get("org") or "",
+                                       payload.get("license") or "", int(payload.get("days") or 90))
+    except (ValueError, TypeError):
+        return JSONResponse({"error": "유효 기간(일)은 숫자여야 합니다."}, status_code=400)
+    except forms.FormsError as e:
+        return _forms_err(e)
+    return JSONResponse({"ok": True, "surveyor": item, "form": forms.public_dto(_FORMS.get(form_id) or {})})
+
+
+@app.post("/api/forms/{form_id}/surveyors/{sid}/revoke")
+def forms_surveyor_revoke(form_id: str, sid: str) -> JSONResponse:
+    from core import fieldctx
+    try:
+        fieldctx.revoke_surveyor(_FORMS, _forms_client(), form_id, sid)
+    except forms.FormsError as e:
+        return _forms_err(e)
+    return JSONResponse({"ok": True, "form": forms.public_dto(_FORMS.get(form_id) or {})})
+
+
+@app.get("/api/forms/{form_id}/surveyors/{sid}/qr.svg")
+def forms_surveyor_qr(form_id: str, sid: str):
+    form = _form_or_404(form_id)
+    s = next((x for x in (form or {}).get("surveyors") or [] if x.get("sid") == sid), None)
+    if not s:
+        return JSONResponse({"error": "없는 조사자 링크입니다."}, status_code=404)
+    return Response(forms.qr_svg(s["url"]), media_type="image/svg+xml", headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/forms/{form_id}/approve")
+def forms_approve(form_id: str, payload: dict = Body(...)) -> JSONResponse:
+    """확인자 승인 — 승인 뒤 값이 바뀌면 무효. unapprove: true 면 승인 취소."""
+    from core import fieldctx
+    if not _form_or_404(form_id):
+        return JSONResponse({"error": "없는 양식입니다."}, status_code=404)
+    try:
+        if payload.get("unapprove"):
+            fieldctx.unapprove(_FORMS, form_id, str(payload.get("entry") or ""))
+            return JSONResponse({"ok": True, "approval": None})
+        return JSONResponse({"ok": True, "approval": fieldctx.approve(_FORMS, form_id, str(payload.get("entry") or ""), payload.get("name"))})
+    except forms.FormsError as e:
+        return _forms_err(e)
 
 
 def _unread_scan_pages(doc) -> int:

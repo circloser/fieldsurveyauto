@@ -211,9 +211,60 @@ def _is_checked(v) -> bool:
     return v is True or str(v).strip().lower() in ("true", "1", "√", "v", "o", "예", "yes")
 
 
+PROV = {"자": (0.05, 0.52, 0.60), "인": (0.10, 0.39, 0.67), "대": (0.18, 0.60, 0.27), "고": (0.94, 0.50, 0.0), "확": (0.44, 0.28, 0.91)}
+PROV_LEGEND = "칸 출처 — 자: 기기·외부 자료로 자동 · 인: 조사자 링크 인증 · 대: 종이 원본과 대조해 맞음 · 고: 대조 뒤 고침 · 확: 대조 뒤 쓴 값 확인"
+
+
+def _prov_mark(page, font, rect, label: str) -> None:
+    """칸 오른쪽 위 모서리에 출처 표시(작은 색 네모 + 한 글자) — 증빙판 PDF."""
+    import fitz
+    color = PROV.get(label)
+    if not color:
+        return
+    r = fitz.Rect(rect.x1 - 8.2, rect.y0 + 0.6, rect.x1 - 0.6, rect.y0 + 8.2)
+    page.draw_rect(r, color=color, fill=color, width=0)
+    tw = fitz.TextWriter(page.rect, color=(1, 1, 1))
+    try:
+        tw.append((r.x0 + 1.15, r.y1 - 1.55), label, font=font, fontsize=5.6)
+        tw.write_text(page)
+    except (ValueError, RuntimeError):
+        pass
+
+
+def _proof_page(out, font, item: dict) -> None:
+    """종이 원본 대조 증빙 쪽 — 펴 놓은 원본 그림 위에 같은 칸 좌표로 대조 결과를 그린다.
+    item: {title, image(경로), marks: [(r[0~1 비율], 출처 글자)]}"""
+    import fitz
+    page = out.new_page(width=595, height=842)
+    tw = fitz.TextWriter(page.rect, color=(0.1, 0.1, 0.1))
+    tw.append((28, 30), item.get("title", "종이 원본 대조"), font=font, fontsize=10)
+    tw.write_text(page)
+    try:
+        with open(item["image"], "rb") as f:
+            data = f.read()
+        im = fitz.open(stream=data, filetype="jpg")
+        iw, ih = im[0].rect.width, im[0].rect.height
+        im.close()
+    except Exception:  # noqa: BLE001
+        return
+    box = fitz.Rect(28, 40, 567, 812)
+    k = min(box.width / iw, box.height / ih)
+    ir = fitz.Rect(box.x0, box.y0, box.x0 + iw * k, box.y0 + ih * k)
+    page.insert_image(ir, stream=data)
+    for r, lab in item.get("marks") or []:
+        color = PROV.get(lab)
+        if not color:
+            continue
+        rr = fitz.Rect(ir.x0 + r[0] * ir.width, ir.y0 + r[1] * ir.height, ir.x0 + r[2] * ir.width, ir.y0 + r[3] * ir.height)
+        page.draw_rect(rr, color=color, width=1.6 if lab in ("고", "확") else 0.8)
+        _prov_mark(page, font, rr, lab)
+    _footer(page, font, PROV_LEGEND)
+
+
 def fill_pdf(template_pdf: str, boxes: list[dict], entries: list[dict], out_path: str, *,
-             photo_path=None, gps: bool = False, footer: bool = True) -> dict:
-    """entries 하나마다 양식 전체 쪽을 복사해 값을 써 넣고 한 파일로 저장. photo_path(entry, field) → 파일 경로."""
+             photo_path=None, gps: bool = False, footer: bool = True, provenance=None, appendix=None) -> dict:
+    """entries 하나마다 양식 전체 쪽을 복사해 값을 써 넣고 한 파일로 저장. photo_path(entry, field) → 파일 경로.
+    증빙판: provenance(entry) → {항목: 출처 글자(자·인·대·고·확)} 를 칸 모서리에, appendix(entry) → [종이 원본 대조 쪽]."""
     import fitz
     from core.forms import local_time
 
@@ -227,6 +278,7 @@ def fill_pdf(template_pdf: str, boxes: list[dict], entries: list[dict], out_path
         start = out.page_count
         out.insert_pdf(tpl)
         values = e.get("values") or {}
+        prov = (provenance(e) if provenance else None) or {}
         for b in ordered:
             pno = int(b.get("page", 0) or 0)
             mode = b.get("mode") or "text"
@@ -264,6 +316,8 @@ def fill_pdf(template_pdf: str, boxes: list[dict], entries: list[dict], out_path
                     _clear(page, rect)                  # 값이 있으면 예시 값을 덮고 쓴다(없으면 양식 그대로)
                 if text and not _write_text(page, font, rect, text):
                     warnings.append(f"기록 {e.get('seq')} '{key}': 값이 길어 칸에 일부만 들어갔습니다.")
+            if prov.get(key):
+                _prov_mark(page, font, rect, prov[key])
         if footer:
             g = ((e.get("meta") or {}).get("gps") or {}) if gps else {}
             if not isinstance(g, dict):
@@ -272,7 +326,10 @@ def fill_pdf(template_pdf: str, boxes: list[dict], entries: list[dict], out_path
             who = str((e.get("meta") or {}).get("sender") or "").strip()[:40]      # 휴대전화에 적어 둔 보낸 사람
             who = f" · 보낸 사람 {who}" if who else ""
             _footer(out[start], font,
-                    f"오토다타 디지털 입력 · 기록 {e.get('seq')} · {local_time(e.get('created', ''))}{who}{loc}")
+                    f"오토다타 디지털 입력 · 기록 {e.get('seq')} · {local_time(e.get('created', ''))}{who}{loc}"
+                    + (" · " + PROV_LEGEND if prov else ""))
+        for item in (appendix(e) if appendix else None) or []:
+            _proof_page(out, font, item)
     try:
         out.subset_fonts()                     # CJK 글꼴 전체(3MB)가 아니라 쓴 글자만 넣는다(fontTools)
     except Exception:  # noqa: BLE001

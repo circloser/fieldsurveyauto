@@ -34,6 +34,23 @@
     .badge { display: inline-block; font-size: 10.5px; line-height: 1.5; padding: 0 6px; border-radius: 999px; vertical-align: 1px; white-space: nowrap; font-weight: 600; }
     .badge.fix { background: #e3efff; color: #1f5fae; }
     .badge.late { background: #fff4d6; color: #7a5b00; }
+    .badge.xv { background: #eef7e5; color: #2f6e18; }
+    .badge.xvw { background: #fff1e0; color: #a14d00; }
+    .sheet-drop { margin: 10px 0 4px; padding: 14px; border: 2px dashed #e3c79a; border-radius: 12px; background: #fffaf2; text-align: center; }
+    .sheet-drop.over { border-color: #f08c00; background: #fff1dc; }
+    .sheet-prog { margin-top: 10px; display: flex; flex-direction: column; gap: 4px; align-items: stretch; }
+    .sheet-prog .bar { height: 8px; border-radius: 99px; background: #f1e6d4; overflow: hidden; }
+    .sheet-prog .bar span { display: block; height: 100%; width: 0; background: #f08c00; transition: width .3s; }
+    .sheet-thumb { width: 54px; height: 76px; object-fit: cover; border: 1px solid #ddd; border-radius: 4px; background: #fff; }
+    .score-low { color: #b42323; font-weight: 700; }
+    .ctx-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 10px; }
+    .ctx-box { border: 1px solid #e3e8dc; border-radius: 10px; padding: 10px 12px; background: #fbfcf9; display: flex; flex-direction: column; gap: 6px; align-items: flex-start; }
+    .sv-row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+    .sv-row input { padding: 6px 8px; border: 1px solid #d8dfd0; border-radius: 8px; font: inherit; font-size: 13px; }
+    .badge.auth { background: #e7f5ff; color: #1864ab; }
+    .badge.ok { background: #e6fcf5; color: #087f5b; }
+    .badge.bad { background: #ffe3e3; color: #b42323; }
+    .ap-btn { font-size: 11px; padding: 1px 6px; border: 1px solid #c9d8bd; border-radius: 6px; background: #fff; cursor: pointer; }
     .thumb { width: 56px; height: 42px; object-fit: cover; border-radius: 4px; vertical-align: middle; border: 1px solid #dfe5da; }
     .form-state { font-size: 11px; padding: 2px 8px; border-radius: 999px; background: #eef7e5; color: #2f6e18; white-space: nowrap; }
     .form-state.closed { background: #fff4d6; color: #7a5b00; }
@@ -113,6 +130,7 @@
           <input type="text" id="titleInput" placeholder="비우면 조사표 제목·템플릿 이름 (예: 2026년 가을 저어새 현지 조사)" />
         </div>
         <label class="chk-row"><input type="checkbox" id="gpsChk" /> 📍 양식에 ‘현재 위치 넣기’ 버튼을 둔다 (위도·경도가 기록에 함께 저장)</label>
+        <label class="chk-row"><input type="checkbox" id="wxChk" /> 🌤 날씨 칸을 그 자리·그 시각의 기상 관측으로 자동 선택하고, 옮겨 적은 날씨를 관측과 대조한다 (위치가 기상 정보 서비스 Open-Meteo 로 전달됨)</label>
 
         <div class="auto-drop" id="autoDrop">
           <input type="file" id="autoFile" accept=".pdf,.hwpx,.hwp" hidden />
@@ -192,12 +210,68 @@
         <div class="entry-scroll"><table class="preview" id="entryTable"></table></div>
       </div>
 
+      <div class="step-card" id="sheetCard" hidden>
+        <h2>종이 원본 대조 · 옮겨 적기 <span class="pill" id="sheetPill">0벌</span></h2>
+        <p class="desc">현장에서 <b>종이 조사표에 적어 온 원본</b>(스캔 PDF·휴대전화 사진)을 올리면, 양식의 칸 자리에 맞춰 펴고 칸마다 손글씨가 있는지·무엇으로 읽히는지를 미리 구해 둡니다.
+          아래 <b>옮겨 적기 링크</b>로 연 입력 화면은 지금 칸의 손글씨를 크게 보여 주고, ‘기록 보내기’를 누르면 칸마다 원본과 대조해 <b>빠뜨린 칸·종이에 없는 값·다르게 적은 값·√ 위치</b>를 그 칸에 표시합니다(확인해야 보내짐).
+          옮겨 적기 링크로는 원본(손글씨)을 볼 수 있으니 옮겨 적는 사람에게만 주세요.</p>
+        <div class="sheet-drop" id="sheetDrop">
+          <b>원본 올리기</b> — 스캔 PDF·사진(JPG·PNG)을 끌어다 놓거나 <button class="mini-btn" id="sheetPick" type="button">파일 고르기</button>
+          <input type="file" id="sheetFile" accept=".pdf,.jpg,.jpeg,.png,.webp,.tif,.tiff,.bmp,application/pdf,image/*" multiple hidden />
+          <div class="muted" style="margin-top:4px">여러 장이면 한 PDF 에 모아도 됩니다(양식이 2쪽이면 1·2쪽 차례로). 양식과 맞지 않는 쪽(현장 사진 등)은 건너뜁니다.</div>
+          <div class="sheet-prog" id="sheetProg" hidden><div class="bar"><span id="sheetBar"></span></div><span class="muted" id="sheetMsg"></span></div>
+        </div>
+        <div class="share-link-row" id="tLinkRow" hidden style="margin-top:10px">
+          <input type="text" id="tLink" readonly />
+          <button class="mini-btn" id="tCopy">📋 복사</button>
+          <a class="mini-btn" id="tOpen" target="_blank" rel="noopener">↗ 옮겨 적기 열기</a>
+        </div>
+        <div class="entry-scroll" style="margin-top:10px"><table class="preview" id="sheetTable"></table></div>
+        <details class="tpl-alt" id="qualityBox" style="margin-top:12px">
+          <summary>전사 품질 — 칸별·보낸 사람별 오류율과 주의 칸</summary>
+          <p class="muted">원본을 보며 옮겨 적은 기록마다 남은 대조 기록으로 계산합니다. <b>고침</b> = 대조에서 표시된 뒤 값을 바꾼 칸(옮겨 적기 실수), <b>그대로</b> = 쓴 값이 맞다고 확인한 칸(판독·잉크 쪽 오류).
+            오류가 잦은 칸을 <b>주의 칸</b>으로 정하면 입력 화면이 그 칸 모서리에 주황 표시를 합니다.</p>
+          <div class="entry-scroll"><table class="preview" id="qualityFields"></table></div>
+          <div class="entry-scroll" style="margin-top:8px"><table class="preview" id="qualitySenders"></table></div>
+          <div class="entry-note" id="qualityMore" hidden style="margin-top:8px"></div>
+          <div class="export-row" style="margin-top:8px"><button class="mini-btn" id="cautionSave">⚠ 고른 칸을 주의 칸으로</button><span class="muted" id="qualityMsg"></span></div>
+        </details>
+      </div>
+
+      <div class="step-card" id="ctxCard" hidden>
+        <h2>현장 맥락 · 조사구역 · 조사자 링크</h2>
+        <p class="desc">양식의 칸마다 <b>어디서·언제·누가</b>를 채우는 출처를 라벨로 정해 두었습니다. 현장 입력 화면은 위치를 받으면 조사구역·좌표 칸을, 처음 쓰기 시작하면 날짜·시각을 채우고(사람이 쓴 칸은 덮지 않음),
+          보내기 전에 좌표가 조사구역 밖이면 한 자리 고친 좌표 후보를, 목록에 없는 구역·종명이면 비슷한 이름을 보여 줍니다.</p>
+        <div class="muted" id="ctxFields" style="margin:0 0 10px"></div>
+        <div class="ctx-grid">
+          <div class="ctx-box">
+            <b>🗺 조사구역</b> <span class="muted" id="zoneInfo"></span>
+            <div class="muted">조사구역 경계(GeoJSON·KML — 다각형, 하천 구간은 중심선 + 완충 폭, 지점은 점 + 반경)와 이름·코드</div>
+            <button class="mini-btn" id="zonePick" type="button">파일 올리기</button><input type="file" id="zoneFile" accept=".geojson,.json,.kml" hidden />
+          </div>
+          <div class="ctx-box">
+            <b>🌿 종 목록</b> <span class="muted" id="spInfo"></span>
+            <div class="muted">국명·학명 열이 있는 CSV·엑셀(예: 국가생물종목록에서 받은 파일) — 종명 칸 추천·학명 자동·목록에 없는 이름 확인</div>
+            <button class="mini-btn" id="spPick" type="button">파일 올리기</button><input type="file" id="spFile" accept=".csv,.txt,.xlsx" hidden />
+          </div>
+        </div>
+        <div class="ctx-box" style="margin-top:10px">
+          <b>🔒 조사자 링크</b>
+          <div class="muted">조사자마다 따로 주는 링크 — 조사자·조사 기관 칸을 그 사람의 정보로 채우고 잠그며, 웹이 서명을 확인해 '보낸 사람'을 인증합니다. 링크를 잃어버리면 취소하고 새로 발급하세요.</div>
+          <div class="sv-row"><input id="svName" placeholder="이름" maxlength="40" /><input id="svOrg" placeholder="소속 기관" maxlength="60" /><input id="svLic" placeholder="자격 번호(선택)" maxlength="40" />
+            <input id="svDays" type="number" min="1" max="730" value="90" title="유효 기간(일)" style="width:80px" /><span class="muted">일</span><button class="mini-btn" id="svIssue" type="button">발급</button></div>
+          <div class="entry-scroll"><table class="preview" id="svTable"></table></div>
+        </div>
+        <p class="muted" id="ctxMsg"></p>
+      </div>
+
       <div class="step-card" id="exportCard" hidden>
         <h2>4. 내보내기</h2>
         <p class="desc">받아 둔 기록을 <b>엑셀</b>(표 기록은 줄마다 한 행, 사진은 그림으로, 숫자는 수로) 또는 <b>현장조사표 PDF</b>(기록마다 양식 한 벌씩 채움)로 만듭니다. 고쳐 보낸 기록은 최신 값만, 삭제를 요청한 기록은 빼고 내보냅니다. 파일은 data/output 에도 남습니다.</p>
         <div class="export-row">
           <a class="btn btn-download" id="excelBtn" href="#">📊 엑셀 내려받기</a>
           <a class="btn outline" id="pdfBtn" href="#">📄 현장조사표 PDF 내려받기</a>
+          <a class="btn outline" id="proofBtn" href="#" title="칸 모서리에 출처(자동·인증·원본 대조·고침·확인)를 표시하고, 종이 원본을 옮겨 적은 기록은 원본 대조 쪽을 뒤에 붙입니다">🧾 증빙판 PDF</a>
         </div>
         <p class="muted" id="exportMsg"></p>
       </div>

@@ -103,7 +103,7 @@ def dedup_boxes(boxes: list[dict]) -> list[dict]:
     return out
 
 
-def build_definition(name: str, boxes: list[dict], *, title: str = "", gps: bool = False) -> dict:
+def build_definition(name: str, boxes: list[dict], *, title: str = "", gps: bool = False, weather: bool = False) -> dict:
     """박스 목록 → 휴대전화 입력 페이지가 그리는 양식 정의. 좌표는 넣지 않는다(PDF 채우기는 이 PC의 스냅숏으로).
 
     박스 이름은 dedup_boxes 로 먼저 유일하게 해 두어야 기록값이 박스와 1:1 로 맞는다.
@@ -141,8 +141,12 @@ def build_definition(name: str, boxes: list[dict], *, title: str = "", gps: bool
             del f["show_if"]
     if not any(f["type"] != "title" for f in fields):
         raise FormsError("템플릿에 입력할 항목(박스)이 없습니다. 템플릿 디자이너에서 박스를 지정해 저장하세요.")
-    return {"title": (title or name).strip() or name, "template": name, "gps": bool(gps),
-            "fields": fields, "created": time.strftime("%Y-%m-%dT%H:%M:%S")}
+    from core.context import annotate
+    d = {"title": (title or name).strip() or name, "template": name, "gps": bool(gps),
+         "fields": fields, "created": time.strftime("%Y-%m-%dT%H:%M:%S")}
+    if weather:
+        d["weather"] = True        # 날씨 칸을 위치·시각의 기상 관측(Open-Meteo, 웹이 중계)으로 자동 선택·검증
+    return annotate(d)             # 항목마다 맥락 출처(조사구역·좌표·날짜·날씨·조사자…) — core/context.py
 
 
 # ---------------------------------------------------------------- 오토다타 웹(클라우드) 호출
@@ -210,6 +214,29 @@ class CloudClient:
         _, ct, payload = self._request("GET", f"/api/forms/{form_id}/photos/{entry_id}/{urllib.parse.quote(field)}",
                                        headers={"x-admin-key": admin_key})
         return ct.split(";")[0].strip(), payload
+
+    # ---- 종이 원본 대조(core/sheets.py)
+    def add_sheet(self, form_id: str, admin_key: str, body: dict) -> dict:
+        return self._json("POST", f"/api/forms/{form_id}/sheets", body, {"x-admin-key": admin_key})
+
+    def sheets(self, form_id: str, admin_key: str) -> dict:
+        return self._json("GET", f"/api/forms/{form_id}/sheets", headers={"x-admin-key": admin_key})
+
+    def delete_sheet(self, form_id: str, admin_key: str, sid: str) -> dict:
+        return self._json("DELETE", f"/api/forms/{form_id}/sheets/{sid}", headers={"x-admin-key": admin_key})
+
+    def set_caution(self, form_id: str, admin_key: str, keys: list[str]) -> dict:
+        return self._json("POST", f"/api/forms/{form_id}/caution", {"keys": keys}, {"x-admin-key": admin_key})
+
+    # ---- 현장 맥락(core/fieldctx.py)
+    def set_zones(self, form_id: str, admin_key: str, zones: list) -> dict:
+        return self._json("POST", f"/api/forms/{form_id}/zones", {"zones": zones}, {"x-admin-key": admin_key})
+
+    def set_species(self, form_id: str, admin_key: str, species: list) -> dict:
+        return self._json("POST", f"/api/forms/{form_id}/species", {"species": species}, {"x-admin-key": admin_key})
+
+    def revoke(self, form_id: str, admin_key: str, sid: str, exp: int = 0) -> dict:
+        return self._json("POST", f"/api/forms/{form_id}/revoke", {"sid": sid, "exp": int(exp or 0)}, {"x-admin-key": admin_key})
 
     def set_closed(self, form_id: str, admin_key: str, closed: bool) -> dict:
         return self._json("POST", f"/api/forms/{form_id}/{'close' if closed else 'open'}",
@@ -371,10 +398,10 @@ def public_dto(form: dict) -> dict:
 # ---------------------------------------------------------------- 만들기 · 가져오기
 
 def publish(registry: FormRegistry, client: CloudClient, name: str, boxes: list[dict],
-            template_pdf: str | Path | None, *, title: str = "", gps: bool = False) -> dict:
+            template_pdf: str | Path | None, *, title: str = "", gps: bool = False, weather: bool = False) -> dict:
     from core.form_auto import enrich_light
     boxes = enrich_light(dedup_boxes(boxes))     # 유형·필수가 비어 있는 박스만 라벨로 채운다(정해 둔 값은 그대로)
-    definition = build_definition(name, boxes, title=title, gps=gps)
+    definition = build_definition(name, boxes, title=title, gps=gps, weather=weather)
     images: list = []
     if template_pdf and Path(template_pdf).exists():
         # 조사표 보며 입력 — 종이 양식 쪽 그림 + 입력 칸 자리(스캔 양식도 그림 그대로). 못 만들면 목록 입력만
@@ -551,7 +578,7 @@ def current_records(entries: list[dict]) -> tuple[list[dict], dict]:
                     src[k] = cur
             if not meta.get("gps") and _meta(root).get("gps"):
                 meta["gps"] = _meta(root)["gps"]
-        rec = {**e, "meta": meta, "photos": photos, "photo_src": src, "corrected": eid in edge}
+        rec = {**e, "meta": meta, "photos": photos, "photo_src": src, "corrected": eid in edge, "root": root.get("id")}
         if root is not e and root.get("created"):
             rec["corrected_at"] = e.get("created")
             rec["created"] = root["created"]
@@ -677,7 +704,8 @@ def _photo_file(registry: FormRegistry, form_id: str, entry: dict, field: str) -
 
 
 def entry_rows(registry: FormRegistry, form_id: str, definition: dict,
-               entries: list[dict]) -> tuple[list[str], list[dict], list[str]]:
+               entries: list[dict], approvals: dict | None = None) -> tuple[list[str], list[dict], list[str]]:
+    # approvals: {기록 id: 승인(core/fieldctx.approval_of — 확인자 칸을 채우기 전 값으로 판정한 것)} — 승인이 하나라도 있으면 '승인' 열
     """기록 → 엑셀 행. 표(여러 행) 값은 일괄 처리와 같은 방식으로 줄마다 한 행으로 펼친다.
     entries 는 current_records() 가 준 '현재 기록'이어야 한다(고쳐진·삭제된 기록이 행으로 나가지 않게)."""
     from core.table_rows import TABLE_MARK, explode_rows
@@ -686,7 +714,8 @@ def entry_rows(registry: FormRegistry, form_id: str, definition: dict,
     gps = bool(definition.get("gps"))
     base = ["기록일시"] + (["위도", "경도", "위치오차m"] if gps else [])
     # '보낸 사람'은 맨 끝 — 예전 엑셀의 열 자리(매크로·수식)가 밀리지 않게
-    fields = base + [f["key"] for f in definition.get("fields", [])] + ["보낸 사람"]
+    approvals = {k: v for k, v in (approvals or {}).items() if v}
+    fields = base + [f["key"] for f in definition.get("fields", [])] + ["보낸 사람"] + (["승인"] if approvals else [])
     num_fields = ["위도", "경도", "위치오차m"] if gps else []
     num_fields += [f["key"] for f in definition.get("fields", []) if f.get("type") == "number"]
     out_fields: list[str] = []
@@ -694,7 +723,10 @@ def entry_rows(registry: FormRegistry, form_id: str, definition: dict,
     for e in entries:
         values = e.get("values") or {}
         row: dict = {"_파일명": f"기록 {e.get('seq', '')}", "기록일시": local_time(e.get("created", "")),
-                     "보낸 사람": _text(_meta(e).get("sender"))[:40]}
+                     "보낸 사람": _text(_meta(e).get("sender"))[:40] + (" (인증)" if isinstance(_meta(e).get("auth"), dict) else "")}
+        if approvals:                                  # 확인자 승인(core/fieldctx) — 승인 뒤 고쳐진 기록은 '무효'
+            a = approvals.get(e.get("id"))
+            row["승인"] = "" if not a else (f"{a['name']} {a['at']}" if a["valid"] else f"무효(승인 뒤 고쳐짐 · {a['name']})")
         if gps:
             g = _meta(e).get("gps") or {}
             row["위도"] = "" if g.get("lat") is None else str(g["lat"])
@@ -749,14 +781,19 @@ def export_excel(registry: FormRegistry, form_id: str, out_path: str | Path) -> 
         raise FormsError("없는 양식입니다.")
     definition = form.get("definition") or registry.load_snapshot(form_id).get("definition") or {}
     entries, _ = current_records(registry.load_entries(form_id))       # 고쳐진·삭제된 기록은 빼고
-    fields, rows, nums = entry_rows(registry, form_id, definition, entries)
+    from core.fieldctx import approval_of, load_approvals, with_approvals
+    ap = load_approvals(registry, form_id)
+    info = {e.get("id"): approval_of(e, ap) for e in entries}          # 확인자 칸을 채우기 전 값으로 판정
+    fields, rows, nums = entry_rows(registry, form_id, definition, with_approvals(definition, entries, ap), info)
     write_bundle_excel([{"label": form.get("title") or "디지털입력", "fields": fields, "rows": rows,
                          "num_fields": nums}], str(out_path), first_col="기록")
     return str(out_path)
 
 
-def export_pdf(registry: FormRegistry, form_id: str, out_path: str | Path, entry_id: str | None = None) -> dict:
-    """기록마다 양식 한 벌씩 채운 현장조사표 PDF. entry_id 를 주면 그 기록 하나만."""
+def export_pdf(registry: FormRegistry, form_id: str, out_path: str | Path, entry_id: str | None = None,
+               proof: bool = False) -> dict:
+    """기록마다 양식 한 벌씩 채운 현장조사표 PDF. entry_id 를 주면 그 기록 하나만.
+    proof: 증빙판 — 칸 모서리에 출처(자·인·대·고·확), 종이 원본을 옮겨 적은 기록은 원본 대조 쪽을 뒤에 붙인다."""
     from core.form_fill import fill_pdf
     form = registry.get(form_id)
     if not form:
@@ -776,9 +813,15 @@ def export_pdf(registry: FormRegistry, form_id: str, out_path: str | Path, entry
         entries = picked
     if not entries:
         raise FormsError("아직 받은 기록이 없습니다.")
+    from core.fieldctx import load_approvals, with_approvals      # 승인된 기록은 확인자 칸에 승인자
+    definition = form.get("definition") or snap.get("definition") or {}
+    entries = with_approvals(definition, entries, load_approvals(registry, form_id))
+    from core.fieldctx import proof_pages, provenance_of
     return fill_pdf(str(tpl_pdf), boxes, entries, str(out_path),
                     photo_path=lambda e, field: _photo_file(registry, form_id, e, field),
-                    gps=bool(form.get("gps")))
+                    gps=bool(form.get("gps")),
+                    provenance=(lambda e: provenance_of(definition, e)) if proof else None,
+                    appendix=(lambda e: proof_pages(registry, form_id, definition, e)) if proof else None)
 
 
 def qr_svg(url: str) -> str:
