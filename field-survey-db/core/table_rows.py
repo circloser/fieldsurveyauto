@@ -443,6 +443,80 @@ def _ink_fraction(pdf_path: str, page_no: int, cells: list[Cell], dpi: int = 100
     return out
 
 
+_ROWNO_HEAD = re.compile(r"^(no\.?|번호|순번|연번|#|n\.?)$", re.I)
+
+
+def _int_or_none(t: str):
+    t = (t or "").strip().rstrip(".")
+    return int(t) if re.fullmatch(r"\d{1,3}", t) else None
+
+
+def embedded_lists(cs: list[Cell], tol: float = 3.0) -> list[dict]:
+    """큰 표 안에 든 목록형 표 — 조사표 한 쪽이 선으로 이어져 표 하나로 잡히면(위 정보 칸 + 아래 목록) 첫 줄을 머리글로 볼 수 없다.
+
+    같은 칸 배치(칸 경계가 같은 줄)가 머리글 1줄 + 데이터 2줄 이상 이어지는 띠를 찾고,
+      · 머리글이 되풀이되면(No.|종명|개체수|비고|No.|종명|개체수|비고) 좌우로 나란한 목록 — 되풀이마다 따로
+      · 묶음의 첫 열이 줄 번호(1, 2, 3… 이어지는 수 · 머리글 No./번호/순번)면 인쇄된 번호라 입력 열에서 뺀다
+      · 번호 열이 없으면 데이터 칸의 절반 이상이 비었거나 수일 때만(라벨·값 칸이 번갈아 있는 서식과 구분)
+    실제 사례: SCE 연계 종적조사표 어류 현장 조사표 — '대권역…' 정보 칸과 어류 목록(1~15·16~30), 전장 격자가 한 표.
+    돌려주는 것: [{columns, x0, y0, x1, y1, rows: 데이터 줄 수, numbers: (첫 번호, 끝 번호) | None, cover_x0: 번호 열까지 덮는 왼쪽}]"""
+    if len(cs) < 9:
+        return []
+    ys = _cluster([c.y0 for c in cs] + [c.y1 for c in cs], tol)
+    xs = _cluster([c.x0 for c in cs] + [c.x1 for c in cs], tol)
+
+    def xi(v):
+        return min(range(len(xs)), key=lambda k: abs(xs[k] - v))
+
+    bands = []                                      # 줄 띠마다 그 띠 하나만 차지하는 칸(왼쪽부터)과 칸 배치
+    for r in range(len(ys) - 1):
+        row = sorted((c for c in cs if abs(c.y0 - ys[r]) <= tol and abs(c.y1 - ys[r + 1]) <= tol), key=lambda c: c.x0)
+        bands.append((row, tuple((xi(c.x0), xi(c.x1)) for c in row)))
+    out: list[dict] = []
+    r = 0
+    while r < len(bands):
+        row, sig = bands[r]
+        e = r + 1
+        while e < len(bands) and bands[e][1] == sig and sig:
+            e += 1
+        if e - r >= 3 and len(row) >= 2:            # 머리글 + 데이터 2줄 이상
+            head = [normalize(c.text or "").strip() for c in row]
+            data = [bands[k][0] for k in range(r + 1, e)]
+            hh = ys[r + 1] - ys[r]
+            dh = statistics.median(ys[k + 1] - ys[k] for k in range(r + 1, e))
+            # 사진 칸 격자(사진 제목 줄 + 큰 사진 칸)·√ 고르기 줄('계단식 | √')은 목록이 아니다
+            photo_like = dh > 40 or dh > 2.5 * max(hh, 1.0)
+            mark_head = any(re.fullmatch(r"[√✓✔VvOo○●□■☑]", h) for h in head)
+            if all(head) and all(len(h) <= 12 for h in head) and not any(re.search(r"\d{2,}", h) for h in head) \
+                    and not photo_like and not mark_head:
+                n = len(head)
+                period = next((p for p in range(1, n) if n % p == 0
+                               and all(re.sub(r"\W", "", head[i]).lower() == re.sub(r"\W", "", head[i % p]).lower() for i in range(n))), n)
+                for g in range(n // period):
+                    lo, hi = g * period, g * period + period
+                    first = [_int_or_none(d[lo].text) for d in data]
+                    seq = sum(1 for a, b in zip(first, first[1:]) if a is not None and b is not None and b == a + 1)
+                    numbered = (_ROWNO_HEAD.match(head[lo]) is not None or seq >= 0.6 * (len(data) - 1)) and seq >= max(1, 0.6 * (len(data) - 1))
+                    start = lo + 1 if numbered else lo
+                    if hi - start < 2:
+                        continue
+                    def plain(c):
+                        t = (c.text or "").strip()
+                        return not t or re.fullmatch(r"[\d.,\-~/ ]+", t) is not None
+                    # 번호 열이 없으면 열마다 데이터 칸의 절반 이상이 비었거나 수여야 한다 — 한 열이라도 글자(라벨·선택지 이름)로
+                    # 차 있으면 라벨·값이 번갈아 있는 서식(조사지역 | 값 | 조사일자 | 값)이나 선택지 줄일 수 있다
+                    if not numbered and any(sum(1 for d in data if plain(d[k])) < 0.5 * len(data) for k in range(start, hi)):
+                        continue
+                    nums = [x for x in first if x is not None] if numbered else []
+                    out.append({"columns": head[start:hi], "x0": row[start].x0, "y0": row[start].y0,
+                                "x1": row[hi - 1].x1, "y1": data[-1][hi - 1].y1, "rows": len(data),
+                                "numbers": (nums[0], nums[-1]) if nums else None, "cover_x0": row[lo].x0})
+            r = e
+        else:
+            r += 1
+    return out
+
+
 def suggest_table_boxes(pdf_path: str, page: PdfPage) -> list[dict]:
     """머리글 한 줄 + 데이터 줄들인 '목록형 표'를 표 박스로 제안(열 3개 이상).
 
@@ -456,32 +530,16 @@ def suggest_table_boxes(pdf_path: str, page: PdfPage) -> list[dict]:
         cols, rows = table_rows(cs)
         if len(cols) < 3:
             continue
-        ys = _cluster([c.y0 for c in cs] + [c.y1 for c in cs], 3.0)
-        n_data = len(ys) - 2           # 머리글 한 줄 제외
-        if n_data < 1:
-            continue
-        real = [c for c in cols if not c.startswith("열")]
-        if len(real) < max(2, int(0.6 * len(cols))) or any(re.search(r"\d", c) for c in real) \
-                or any(len(c) > 12 for c in real):
-            continue
-        try:
-            ink = _ink_fraction(pdf_path, page.page_no, cs)
-        except Exception:  # noqa: BLE001
-            ink = [0.0] * len(cs)
-        top = ys[0]
-        head_idx = [i for i, c in enumerate(cs) if abs(c.y0 - top) <= 3.0 and (c.y1 - top) <= (ys[1] - top) + 3.0]
-        data_idx = [i for i in range(len(cs)) if i not in head_idx]
-        hd = (sum(ink[i] for i in head_idx) / len(head_idx)) if head_idx else 0.0
-        dd = (sum(ink[i] for i in data_idx) / len(data_idx)) if data_idx else 0.0
-        blank_rows = n_data - len(rows)
-        digit_rows = sum(1 for r in rows if any(re.search(r"\d{2,}", v) for v in r.values()))
-        if len(head_idx) >= 3 and hd >= 0.03 and hd >= 4 * max(dd, 0.003):
-            ok = True          # 머리글 줄만 굵은 글씨·음영, 데이터 칸은 가볍다 → 목록형 표
-        elif hd >= 0.03 and dd >= 0.6 * hd and n_data < 3:
-            ok = False         # 줄마다 굵은 이름표 칸 → 항목–값 서식
-        else:
-            ok = n_data >= 2 and (blank_rows >= 1 or digit_rows >= 1)
-        if not ok:
+        if not _list_table(pdf_path, page, cs, cols, rows):
+            for t in embedded_lists(cs):            # 표 전체는 목록이 아니어도 그 안에 목록 표가 들어 있을 수 있다
+                rng = f" {t['numbers'][0]}~{t['numbers'][1]}" if t["numbers"] else ""
+                # 이름은 머리글로('종명 목록 1~15') — 표 위 칸은 같은 큰 표의 정보 칸이라 제목으로 쓰지 않는다
+                name = f"{t['columns'][0]} 목록{rng}"
+                out.append({"field": name, "page": page.page_no, "mode": "table", "columns": t["columns"], "header_rows": 1,
+                            "x0": t["x0"], "y0": t["y0"], "x1": t["x1"], "y1": t["y1"],
+                            "use_anchor": False, "suggested": True, "anchor": None,
+                            "form": {"label": name, **({"hint": f"번호{rng}"} if rng else {})},
+                            "_cover": [t["cover_x0"], t["y0"], t["x1"], t["y1"]]})   # 번호 열까지 — 그 칸들은 따로 박스를 만들지 않게
             continue
         out.append({
             "field": "표", "page": page.page_no, "mode": "table", "columns": cols,
@@ -490,6 +548,34 @@ def suggest_table_boxes(pdf_path: str, page: PdfPage) -> list[dict]:
             "use_anchor": False, "suggested": True, "anchor": None,
         })
     return out
+
+
+def _list_table(pdf_path: str, page: PdfPage, cs: list[Cell], cols: list[str], rows: list[dict]) -> bool:
+    """표 전체가 목록형 표(머리글 한 줄 + 데이터 줄들)인가 — suggest_table_boxes 의 판정(위 설명)."""
+    ys = _cluster([c.y0 for c in cs] + [c.y1 for c in cs], 3.0)
+    n_data = len(ys) - 2           # 머리글 한 줄 제외
+    if n_data < 1:
+        return False
+    real = [c for c in cols if not c.startswith("열")]
+    if len(real) < max(2, int(0.6 * len(cols))) or any(re.search(r"\d", c) for c in real) \
+            or any(len(c) > 12 for c in real):
+        return False
+    try:
+        ink = _ink_fraction(pdf_path, page.page_no, cs)
+    except Exception:  # noqa: BLE001
+        ink = [0.0] * len(cs)
+    top = ys[0]
+    head_idx = [i for i, c in enumerate(cs) if abs(c.y0 - top) <= 3.0 and (c.y1 - top) <= (ys[1] - top) + 3.0]
+    data_idx = [i for i in range(len(cs)) if i not in head_idx]
+    hd = (sum(ink[i] for i in head_idx) / len(head_idx)) if head_idx else 0.0
+    dd = (sum(ink[i] for i in data_idx) / len(data_idx)) if data_idx else 0.0
+    blank_rows = n_data - len(rows)
+    digit_rows = sum(1 for r in rows if any(re.search(r"\d{2,}", v) for v in r.values()))
+    if len(head_idx) >= 3 and hd >= 0.03 and hd >= 4 * max(dd, 0.003):
+        return True            # 머리글 줄만 굵은 글씨·음영, 데이터 칸은 가볍다 → 목록형 표
+    if hd >= 0.03 and dd >= 0.6 * hd and n_data < 3:
+        return False           # 줄마다 굵은 이름표 칸 → 항목–값 서식
+    return n_data >= 2 and (blank_rows >= 1 or digit_rows >= 1)
 
 
 # ---------- 추출 결과 펼치기 ----------

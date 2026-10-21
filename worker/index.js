@@ -112,6 +112,15 @@ export class FormRoom extends DurableObject {
     this.ctx.storage.sql.exec("INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)", k, v);
   }
 
+  /** 기록 수 — COUNT(*) 는 기록 전체를 읽으므로(무료 플랜은 하루 500만 줄까지) 메타에 적어 두고 쓴다. 처음 한 번만 센다. */
+  _count() {
+    const v = this._meta("n_entries");
+    if (v !== null) return Number(v) || 0;
+    const n = this.ctx.storage.sql.exec("SELECT COUNT(*) AS n FROM entries").one().n;
+    this._setMeta("n_entries", String(n));
+    return n;
+  }
+
   exists() {
     return this._meta("definition") !== null;
   }
@@ -296,6 +305,18 @@ export class FormRoom extends DurableObject {
     const values = entry.values && typeof entry.values === "object" ? entry.values : {};
     const meta = entry.meta && typeof entry.meta === "object" ? entry.meta : {};
     delete meta.tok; delete meta.auth; delete meta.auth_err;   // 인증 결과는 서버만 쓴다
+    if (meta.photo_gps !== undefined) {                       // 사진의 촬영 위치(EXIF GPS) — 사진 칸마다 숫자만 남긴다
+      const src = meta.photo_gps && typeof meta.photo_gps === "object" && !Array.isArray(meta.photo_gps) ? meta.photo_gps : {}, pg = {};
+      for (const [k, g] of Object.entries(src).slice(0, 16)) {
+        const lat = Number(g && g.lat), lon = Number(g && g.lon);
+        if (!g || typeof g !== "object" || !isFinite(lat) || !isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180) continue;
+        const o = { lat, lon };
+        if (g.alt !== null && g.alt !== undefined && g.alt !== "" && isFinite(Number(g.alt))) o.alt = Number(g.alt);
+        if (typeof g.t === "string" && g.t) o.t = g.t.slice(0, 25);
+        pg[String(k).slice(0, 200)] = o;
+      }
+      if (Object.keys(pg).length) meta.photo_gps = pg; else delete meta.photo_gps;
+    }
     // 종이 원본 표시는 옮겨 적기 링크(전사 키)로 보낸 기록의, 있는 원본만 — 아니면 원본·대조 기록을 떼고 잠긴 칸을 강제한다
     if (meta.sheet !== undefined) {
       const sid = typeof meta.sheet === "string" ? meta.sheet.slice(0, 32) : "";
@@ -320,12 +341,14 @@ export class FormRoom extends DurableObject {
     }
     const now = new Date().toISOString();
     const created = typeof entry.created === "string" && entry.created.length <= 40 ? entry.created : now;
+    const n0 = this._count();                         // 넣기 전에 센다(처음이면 COUNT 가 새 기록을 빼고 세도록)
     const seq = this.ctx.storage.sql.exec(
       "INSERT INTO entries (id, created, received, client_id, values_json, meta_json) VALUES (?, ?, ?, ?, ?, ?) RETURNING seq",
       id, created, now, String(entry.client_id || "").slice(0, 64), JSON.stringify(values), JSON.stringify(meta)).one().seq;
     for (const [field, mime, buf] of photoRows) {
       this.ctx.storage.sql.exec("INSERT OR REPLACE INTO photos (entry_id, field, mime, data) VALUES (?, ?, ?, ?)", id, field, mime, buf);
     }
+    this._setMeta("n_entries", String(n0 + 1));
     if (typeof meta.sheet === "string" && meta.sheet) {   // 종이 원본을 옮겨 적은 기록 — 원본에 표시(고친 기록이면 새 기록으로)
       this.ctx.storage.sql.exec("UPDATE sheets SET record = ?, done = ? WHERE sid = ?", id, now, meta.sheet.slice(0, 32));
     } else if (meta.deleted && typeof meta.replaces === "string") {   // 지우기 요청 — 그 기록으로 옮겨 적은 원본은 다시 '옮겨 적을 것'(그 기록을 보낸 기기만)
@@ -344,13 +367,15 @@ export class FormRoom extends DurableObject {
       Number(since) || 0).toArray();
     const entries = rows.map((r) => ({ seq: r.seq, id: r.id, created: r.created, received: r.received, client_id: r.client_id,
                                        values: JSON.parse(r.values_json), meta: JSON.parse(r.meta_json), photos: [] }));
-    if (entries.length) {
+    if (entries.length) {                             // 이번에 주는 기록의 사진만 — 쌓인 사진 전체를 훑지 않게(번호 범위 + 사진 표의 기록 id 색인)
       const byId = new Map(entries.map((e) => [e.id, e]));
-      const ph = this.ctx.storage.sql.exec("SELECT entry_id, field, mime, length(data) AS size FROM photos").toArray();
+      const ph = this.ctx.storage.sql.exec(
+        "SELECT p.entry_id, p.field, p.mime, length(p.data) AS size FROM entries e JOIN photos p ON p.entry_id = e.id WHERE e.seq > ? AND e.seq <= ?",
+        Number(since) || 0, entries[entries.length - 1].seq).toArray();
       for (const p of ph) { const e = byId.get(p.entry_id); if (e) e.photos.push({ field: p.field, mime: p.mime, size: p.size }); }
     }
-    const total = this.ctx.storage.sql.exec("SELECT COUNT(*) AS n, COALESCE(MAX(seq), 0) AS last FROM entries").one();
-    return { entries, total: total.n, last_seq: total.last, closed: this._meta("closed") === "1",
+    const last = this.ctx.storage.sql.exec("SELECT COALESCE(MAX(seq), 0) AS last FROM entries").one().last;
+    return { entries, total: this._count(), last_seq: last, closed: this._meta("closed") === "1",
              closed_at: this._meta("closed_at") || null,
              definition: JSON.parse(this._meta("definition")), created: this._meta("created") };
   }
@@ -713,8 +738,11 @@ function shellHtml(title, body, script = "", outside = "", head = "") {
   textarea { min-height:72px; resize:vertical; }
   .chk { display:flex; align-items:center; gap:10px; padding:10px 12px; border:1px solid var(--line); border-radius:10px; font-size:15px; }
   .chk input { width:22px; height:22px; }
-  .photo { display:flex; align-items:center; gap:10px; }
+  .photo { display:flex; align-items:center; gap:10px; border-radius:12px; }
   .photo img { width:84px; height:84px; object-fit:cover; border-radius:10px; border:1px solid var(--line); background:#f6f6f6; }
+  .pgps { font-size:13px; color:var(--muted); margin-top:4px; }
+  .dragon { outline:3px dashed var(--green) !important; outline-offset:2px; background:rgba(78,159,47,.1) !important; }
+  .drophint { font-size:12px; color:var(--muted); }
   .photo .pbtn { flex:1; }
   .btn { display:inline-flex; align-items:center; justify-content:center; gap:6px; padding:12px 16px; border-radius:12px; border:1px solid var(--green); background:var(--green); color:#fff; font:inherit; font-weight:700; cursor:pointer; }
   .btn.ghost { background:#fff; color:var(--green-dark); }
@@ -736,6 +764,8 @@ function shellHtml(title, body, script = "", outside = "", head = "") {
   .hist .muted { margin-left:4px; }
   .hbtns { display:flex; gap:6px; flex-wrap:wrap; }
   .hsend { font-size:14px; margin:0 0 8px; display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+  .hcopy { margin:0 0 10px; }
+  .hcopy .btn { width:100%; }
   .hfail { background:var(--err); color:#b42323; border-radius:10px; padding:10px 12px; margin:0 0 8px; font-size:14px; display:flex; flex-direction:column; gap:6px; }
   .hwait { background:var(--warn); color:#7a5b00; border-radius:10px; padding:10px 12px; margin:0 0 8px; font-size:14px; }
   .tact { margin-left:10px; border:1px solid currentColor; background:#fff; color:inherit; border-radius:8px; padding:6px 10px; font:inherit; font-weight:700; cursor:pointer; }
@@ -791,6 +821,9 @@ function shellHtml(title, body, script = "", outside = "", head = "") {
   .vb.t-check { justify-content:center; font-weight:800; }
   .vb.t-image { justify-content:center; padding:0; }
   .vb.t-image img { width:100%; height:100%; object-fit:contain; }
+  .vb.t-image .vpg, .dbox > .dphoto .vpg { position:absolute; left:0; right:0; bottom:0; padding:1px 4px; background:rgba(255,255,255,.86); color:#1f3b73;
+        font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; text-align:center; line-height:1.3; }
+  .dbox > .dphoto .vpg { font-size:12px; }
   .vb.need::after { content:"*"; position:absolute; top:-.05em; right:.18em; color:#e03131; font-weight:800; font-size:max(14px, .7em); }
   .vb.cur { background:rgba(255,212,92,.32); box-shadow:inset 0 0 0 3px #f08c00, 0 0 0 3px rgba(240,140,0,.28); z-index:3; }
   .vb.cur.has { background:rgba(255,246,219,.96); }
@@ -828,7 +861,9 @@ function shellHtml(title, body, script = "", outside = "", head = "") {
   .vchip.on::before { content:"√ "; }
   .vbig { width:100%; border:1px solid var(--line); background:#fff; border-radius:12px; padding:11px; font:inherit; font-size:17px; cursor:pointer; text-align:left; }
   .vbig.on { background:var(--soft); border-color:var(--green); color:var(--green-dark); font-weight:700; }
-  .vphoto { display:flex; gap:8px; align-items:center; }
+  .vphoto { display:flex; gap:8px; align-items:center; flex-wrap:wrap; border-radius:10px; }
+  .vphoto .pgps { flex-basis:100%; margin:0; }
+  .vsel { width:100%; font:inherit; font-size:16px; padding:10px; border:1px solid var(--line); border-radius:10px; background:#fff; }
   .vphoto img { width:56px; height:56px; object-fit:cover; border-radius:8px; border:1px solid var(--line); }
   .vtbl-tools { display:flex; gap:6px; flex-wrap:wrap; }
   .vbar { flex:none; display:flex; gap:8px; padding:8px 10px calc(8px + env(safe-area-inset-bottom)); background:#fff; border-top:1px solid var(--line); }
@@ -1114,9 +1149,22 @@ const FORM_SCRIPT = String.raw`
   // S.id: 이 기록의 id(쓰기 시작할 때 정해 임시 저장 — 다시 열어 보내도 서버가 같은 기록으로 안다), S.rep: 고쳐 보내는 원래 기록 id
   // S.keep: 고칠 때 기기에 없는 원래 사진 칸(담당자 PC 가 원래 사진을 쓴다), S.drop: 고칠 때 지운 원래 사진 칸, S.orig: 원래 기록의 사진 칸
   // S.sheet: 옮겨 적는 종이 원본 id(옮겨 적기 링크), S.st: 그 원본을 연 시각(전사 시간 기록)
-  const S = { v: {}, ot: {}, photos: {}, id: null, rep: null, repT: "", keep: [], drop: [], orig: [], sheet: null, st: 0 };
+  const FINE = !!(window.matchMedia && window.matchMedia("(pointer: fine)").matches);   // 마우스(컴퓨터) — 사진 끌어 놓기 안내
+  // S.pg[key]: 사진의 촬영 위치(EXIF GPS — {lat, lon, alt?, t?}). 사진 아래에 글로 보이고 기록에는 meta.photo_gps 로 따로 간다
+  const S = { v: {}, ot: {}, photos: {}, pg: {}, id: null, rep: null, repT: "", keep: [], drop: [], orig: [], sheet: null, st: 0 };
   let gps = null;
   const colsOf = (f) => (f.columns && f.columns.length ? f.columns : ["값"]);
+  // 표 열의 목록(담당자가 정한 값만 — 예: 행동 열 '휴식·먹이·비행') → 그 열은 고르는 칸
+  function colOpts(f, c) { const o = (f.col_opts || {})[c]; return Array.isArray(o) && o.length ? o : null; }
+  function optsHtml(list, v) {                        // 값이 목록에 없으면(예전 기록·원본 대조로 채운 값) 그 값도 남겨 보인다
+    const cur = cellStr(v), all = cur && list.indexOf(cur) < 0 ? list.concat([cur]) : list;
+    return '<option value=""></option>' + all.map((o) => '<option value="' + esc(o) + '"' + (o === cur ? " selected" : "") + ">" + esc(o) + "</option>").join("");
+  }
+  function selSet(el, v) {                            // 고르는 칸에 값 넣기(목록에 없는 값이면 칸에 더한다)
+    const cur = cellStr(v);
+    if (cur && !Array.from(el.options).some((o) => o.value === cur)) { const o = document.createElement("option"); o.value = cur; o.textContent = cur; el.appendChild(o); }
+    el.value = cur;
+  }
   function tableArr(f) { if (!Array.isArray(S.v[f.key])) S.v[f.key] = []; return S.v[f.key]; }
   function cellStr(x) { return x == null ? "" : String(x).trim(); }
   function rowAny(f, r) { return !!r && colsOf(f).some((c) => cellStr(r[c])); }
@@ -1173,7 +1221,7 @@ const FORM_SCRIPT = String.raw`
                                                      auto: Object.fromEntries(AUTO), started: ctxStarted, gps, t: Date.now() })); } catch (e) {}
   }
   function saveDraft() { if (!S.id) S.id = rid(16); clearTimeout(draftT); draftT = setTimeout(draftNow, 300); }
-  function savePhotos() { if (!S.id) S.id = rid(16); draftNow(); store.set("dp_" + F.id, { id: S.id, p: S.photos }, true); }
+  function savePhotos() { if (!S.id) S.id = rid(16); draftNow(); store.set("dp_" + F.id, { id: S.id, p: S.photos, g: S.pg }, true); }
   function loadDraft() {
     try {
       const d = JSON.parse(localStorage.getItem(DKEY) || "null");
@@ -1225,7 +1273,7 @@ const FORM_SCRIPT = String.raw`
   function choiceHtml(f) {
     const k = esc(f.key), opts = f.options || [], multi = !!f.multiple, name = "c_" + k, oth = hasOther(f);
     let h;
-    if (!multi && opts.length > 8) {
+    if (!multi && (opts.length > 8 || f.display === "list")) {   // 목록에서 고르기(담당자가 정한 값만) · 선택지가 많을 때
       h = '<select data-k="' + k + '"><option value="">— 고르세요 —</option>' + opts.map((o) => '<option value="' + esc(o) + '">' + esc(o) + "</option>").join("")
         + (oth ? '<option value="' + OTHER + '">' + esc(f.other) + "</option>" : "") + "</select>";
     } else {
@@ -1258,9 +1306,11 @@ const FORM_SCRIPT = String.raw`
       else if (f.type === "time") inner = labelHtml(f) + '<input type="time" data-k="' + k + '">';
       else if (f.type === "datetime") inner = labelHtml(f) + '<input type="datetime-local" data-k="' + k + '">';
       else if (f.type === "choice") inner = labelHtml(f, "gl") + (f.multiple ? '<div class="hint">여러 개 고를 수 있습니다</div>' : "") + choiceHtml(f);
-      else if (f.type === "image") inner = labelHtml(f) + '<div class="photo"><img data-prev="' + k + '" alt="">'
+      else if (f.type === "image") inner = labelHtml(f) + '<div class="photo" data-pdrop="' + k + '"><img data-prev="' + k + '" alt="">'
         + '<label class="btn ghost small pbtn">📷 촬영<input type="file" accept="image/*" capture="environment" data-photo="' + k + '" hidden></label>'
-        + '<label class="btn ghost small pbtn">🖼 앨범<input type="file" accept="image/*" data-photo="' + k + '" hidden></label></div>';
+        + '<label class="btn ghost small pbtn">🖼 앨범<input type="file" accept="image/*" data-photo="' + k + '" hidden></label></div>'
+        + (FINE ? '<div class="drophint">컴퓨터에서는 사진 파일을 여기에 끌어 놓아도 됩니다</div>' : "")
+        + '<div class="pgps" data-pg="' + k + '" hidden></div>';
       else if (f.type === "table") {
         inner = labelHtml(f) + '<table class="tbl" data-table="' + k + '"><thead><tr>' + colsOf(f).map((c) => "<th>" + esc(c) + "</th>").join("") + '<th></th></tr></thead><tbody></tbody></table><button type="button" class="btn ghost small" data-addrow="' + k + '" style="margin-top:6px">＋ 줄 추가</button>';
       } else {
@@ -1291,6 +1341,7 @@ const FORM_SCRIPT = String.raw`
     fillList();
     form.querySelectorAll("[data-addrow]").forEach((b) => b.addEventListener("click", () => { addRow(b.dataset.addrow); readList(byKey.get(b.dataset.addrow)); }));
     form.querySelectorAll("[data-photo]").forEach((inp) => inp.addEventListener("change", () => takePhoto(inp.dataset.photo, inp)));
+    form.querySelectorAll("[data-pdrop]").forEach((el) => photoDrop(el, el.dataset.pdrop));
     const tv = $("toView"); if (tv) tv.addEventListener("click", () => setMode(deskWide() ? "desk" : "view"));
     const g = $("gpsBtn"); if (g) g.addEventListener("click", getGps);
     listShowIf();
@@ -1299,7 +1350,9 @@ const FORM_SCRIPT = String.raw`
     const f = byKey.get(key), ct = f.col_types || {};
     const tb = qk("data-table", key).querySelector("tbody");
     const tr = document.createElement("tr");
-    tr.innerHTML = colsOf(f).map((c) => ct[c] === "number"
+    tr.innerHTML = colsOf(f).map((c) => colOpts(f, c)
+      ? '<td><select data-col="' + esc(c) + '">' + optsHtml(colOpts(f, c), "") + "</select></td>"
+      : ct[c] === "number"
       ? '<td><input type="number" inputmode="decimal" step="any" data-col="' + esc(c) + '"></td>'
       : '<td><input type="text" data-col="' + esc(c) + '"></td>').join("") + '<td><button type="button" class="row-x" title="줄 삭제">✕</button></td>';
     tr.querySelector(".row-x").addEventListener("click", () => undoable("줄을 지웠습니다.", key, () => { tr.remove(); readList(f); }));
@@ -1311,16 +1364,20 @@ const FORM_SCRIPT = String.raw`
       const v = S.v[f.key];
       if (f.type === "table") {
         const rows = tableArr(f);
-        qk("data-table", f.key).querySelectorAll("tbody tr").forEach((tr, i) => tr.querySelectorAll("input[data-col]").forEach((inp) => { inp.value = rows[i] ? cellStr(rows[i][inp.dataset.col]) : ""; }));
+        qk("data-table", f.key).querySelectorAll("tbody tr").forEach((tr, i) => tr.querySelectorAll("[data-col]").forEach((inp) => {
+          const t = rows[i] ? cellStr(rows[i][inp.dataset.col]) : "";
+          if (inp.tagName === "SELECT") selSet(inp, t); else inp.value = t;
+        }));
       } else if (f.type === "choice") {
         const sel = Array.isArray(v) ? v : (v ? [v] : []);
         const ot = S.ot[f.key];
         const s = q('select[data-k="' + CSS.escape(f.key) + '"]');
-        if (s) s.value = ot !== undefined ? OTHER : (sel[0] || "");
+        if (s) { if (ot !== undefined) s.value = OTHER; else selSet(s, sel[0] || ""); }
         form.querySelectorAll('[data-c="' + CSS.escape(f.key) + '"]').forEach((inp) => { inp.checked = inp.value === OTHER ? ot !== undefined : sel.includes(inp.value); inp.dataset.on = inp.checked ? "1" : ""; });
         const o = qk("data-o", f.key); if (o) { o.hidden = ot === undefined; o.value = ot || ""; }
       } else if (f.type === "image") {
-        const im = q('img[data-prev="' + CSS.escape(f.key) + '"]'); if (im && S.photos[f.key]) im.src = S.photos[f.key];
+        const im = q('img[data-prev="' + CSS.escape(f.key) + '"]'); if (im) { if (S.photos[f.key]) im.src = S.photos[f.key]; else im.removeAttribute("src"); }
+        const cap = qk("data-pg", f.key); if (cap) { const t = S.photos[f.key] ? pgText(S.pg[f.key]) : ""; cap.textContent = t; cap.hidden = !t; }
       } else {
         const el = qk("data-k", f.key); if (!el) continue;
         if (f.type === "check") el.checked = v === true; else el.value = v == null ? "" : String(v);
@@ -1332,7 +1389,7 @@ const FORM_SCRIPT = String.raw`
     if (!f) return;
     if (f.type === "table") {
       const rows = [];
-      qk("data-table", f.key).querySelectorAll("tbody tr").forEach((tr) => { const r = {}; tr.querySelectorAll("input[data-col]").forEach((i) => { r[i.dataset.col] = i.value; }); rows.push(r); });
+      qk("data-table", f.key).querySelectorAll("tbody tr").forEach((tr) => { const r = {}; tr.querySelectorAll("[data-col]").forEach((i) => { r[i.dataset.col] = i.value; }); rows.push(r); });
       S.v[f.key] = rows;
     } else if (f.type === "choice") {
       const s = q('select[data-k="' + CSS.escape(f.key) + '"]');
@@ -1450,7 +1507,7 @@ const FORM_SCRIPT = String.raw`
           const me = document.createElement("div"); me.className = "vmk" + (m.circle ? " circle" : ""); me.dataset.label = m.label;
           const r = m.circle ? [m.r[0] - 0.006, m.r[1] - 0.004, m.r[2] + 0.006, m.r[3] + 0.004] : m.r;
           place(me, r); if (!m.circle) me.textContent = "√";
-          me.style.fontSize = Math.max(14, (m.r[3] - m.r[1]) * P.h * 1.25) + "px";
+          me.style.fontSize = Math.min(40, Math.max(14, (m.r[3] - m.r[1]) * P.h * 1.25)) + "px";   // 칸 전체를 고르는 자리(묶은 칸)도 √ 가 너무 커지지 않게
           P.el.appendChild(me); E.marks.push(me);
         }
         V.hit.push(Object.assign({ key: f.key, row: 0, col: 0 }, rectPx(P, it.r)));
@@ -1480,7 +1537,15 @@ const FORM_SCRIPT = String.raw`
       E.box.textContent = sel.filter((x) => !E.marks.some((me) => me.dataset.label === x)).join(", ");
     } else if (f.type === "image") {
       E.box.textContent = "";
-      if (S.photos[f.key]) { const im = document.createElement("img"); im.alt = ""; im.src = S.photos[f.key]; E.box.appendChild(im); }
+      if (S.photos[f.key]) {
+        const im = document.createElement("img"); im.alt = ""; im.src = S.photos[f.key]; E.box.appendChild(im);
+        const t = pgText(S.pg[f.key]);
+        if (t) {                                        // 촬영 위치 — 사진 아래에 글로
+          const it = itemOf(f), cap = document.createElement("div"); cap.className = "vpg"; cap.textContent = t;
+          if (it) cap.style.fontSize = Math.max(8, Math.min(16, (it.r[2] - it.r[0]) * 1000 / 30)) + "px";
+          E.box.appendChild(cap);
+        }
+      }
       else if (S.rep && S.keep.includes(f.key)) E.box.textContent = "원래 사진";
     } else if (f.type === "check") {
       if (E.sq) { E.sq.classList.toggle("on", valOf(f)); E.box.textContent = ""; }
@@ -1733,8 +1798,12 @@ const FORM_SCRIPT = String.raw`
     let el = null;
     ctlEl = null;
     if (f.type === "table") {
-      const num = (f.col_types || {})[colsOf(f)[cur.col]] === "number";
-      show(num ? "vRowNum" : "vRowText"); el = $(num ? "vNum" : "vText"); el.value = curVal(); el.placeholder = ""; $(num ? "vUnitN" : "vUnitT").textContent = "";
+      const num = (f.col_types || {})[colsOf(f)[cur.col]] === "number", co = colOpts(f, colsOf(f)[cur.col]);
+      if (co) {                                       // 목록으로 정한 열 — 정해 둔 값에서 고른다
+        const s = document.createElement("select"); s.className = "vsel"; s.setAttribute("aria-label", colsOf(f)[cur.col]);
+        s.innerHTML = optsHtml(co, curVal()); s.addEventListener("change", () => setCur(s.value));
+        dyn.appendChild(s); ctlEl = s;
+      } else { show(num ? "vRowNum" : "vRowText"); el = $(num ? "vNum" : "vText"); el.value = curVal(); el.placeholder = ""; $(num ? "vUnitN" : "vUnitT").textContent = ""; }
       const tools = document.createElement("div"); tools.className = "vtbl-tools";
       tools.innerHTML = '<button type="button" class="vmini" data-a="clr">이 줄 지우기</button><button type="button" class="vmini" data-a="out">⤵ 표 다음 항목</button>'
         + (cur.row + 1 >= paperRows(f) ? '<span class="vhint">종이 칸보다 많은 줄은 조사표 PDF 의 표 아래에 작게 적힙니다</span>' : "");
@@ -1753,6 +1822,20 @@ const FORM_SCRIPT = String.raw`
       b.className = "vbig" + (on ? " on" : ""); b.textContent = (on ? "☑ " : "☐ ") + (f.label || f.key);
       b.addEventListener("click", () => { S.v[f.key] = !valOf(f); changed(f); showPanel(); });
       dyn.appendChild(b);
+    } else if (f.type === "choice" && !f.multiple && f.display === "list" && !(itemOf(f) || {}).marks) {   // 목록에서 고르기 — 정해 둔 값만
+      const s = document.createElement("select"); s.className = "vsel"; s.setAttribute("aria-label", f.label || f.key);
+      s.innerHTML = '<option value="">— 고르세요 —</option>' + (f.options || []).map((o) => '<option value="' + esc(o) + '">' + esc(o) + "</option>").join("")
+        + (hasOther(f) ? '<option value="' + OTHER + '">' + esc(f.other) + "…</option>" : "");
+      const sv = Array.isArray(S.v[f.key]) ? S.v[f.key][0] : S.v[f.key];
+      if (S.ot[f.key] !== undefined) s.value = OTHER; else selSet(s, sv || "");   // 목록에 없는 값(예전 기록 등)도 보이게
+      s.addEventListener("change", () => {
+        const v = s.value;
+        if (v === OTHER) { S.v[f.key] = []; if (S.ot[f.key] === undefined) S.ot[f.key] = ""; }
+        else { S.v[f.key] = v ? [v] : []; delete S.ot[f.key]; }
+        changed(f); showPanel(v === OTHER);
+      });
+      dyn.appendChild(s); ctlEl = s;
+      if (S.ot[f.key] !== undefined) { show("vRowText"); el = $("vText"); el.value = S.ot[f.key]; el.placeholder = "직접 적기"; $("vUnitT").textContent = ""; }
     } else if (f.type === "choice") {
       const box = document.createElement("div"); box.className = "vchips";
       const sel = Array.isArray(S.v[f.key]) ? S.v[f.key] : (S.v[f.key] ? [S.v[f.key]] : []);
@@ -1779,12 +1862,15 @@ const FORM_SCRIPT = String.raw`
       w.innerHTML = (has ? '<img alt="">' : (kept ? '<span class="vhint">원래 사진을 그대로 씁니다</span>' : ""))
         + '<label class="btn ghost small">📷 ' + (has || kept ? "다시 촬영" : "촬영") + '<input type="file" accept="image/*" capture="environment" hidden></label>'
         + '<label class="btn ghost small">🖼 앨범<input type="file" accept="image/*" hidden></label>'
-        + (has || kept ? '<button type="button" class="vmini" data-a="del">지우기</button>' : "");
+        + (has || kept ? '<button type="button" class="vmini" data-a="del">지우기</button>' : "")
+        + (has && pgText(S.pg[f.key]) ? '<div class="pgps"></div>' : "");
       if (has) w.querySelector("img").src = S.photos[f.key];
+      const pc = w.querySelector(".pgps"); if (pc) pc.textContent = pgText(S.pg[f.key]);
       w.querySelectorAll("input").forEach((inp) => inp.addEventListener("change", (e) => takePhoto(f.key, e.target)));
+      photoDrop(w, f.key);
       const del = w.querySelector('[data-a="del"]');
       if (del) del.addEventListener("click", () => undoable("사진을 지웠습니다.", f.key, () => {
-        delete S.photos[f.key];
+        delete S.photos[f.key]; delete S.pg[f.key];
         S.keep = S.keep.filter((k) => k !== f.key);
         if (S.rep && S.orig.includes(f.key) && !S.drop.includes(f.key)) S.drop.push(f.key);   // 고칠 때 지운 원래 사진 — 담당자 PC 에서도 뺀다
         savePhotos(); changed(f); showPanel();
@@ -1967,11 +2053,12 @@ const FORM_SCRIPT = String.raw`
       inp.addEventListener("change", () => takePhoto(f.key, inp));
       ctl.addEventListener("click", () => inp.click());
       box.appendChild(inp);
+      photoDrop(box, f.key);                          // 사진 파일을 칸에 끌어 놓기
       const x = document.createElement("button"); x.type = "button"; x.className = "dx"; x.textContent = "✕"; x.title = "사진 지우기"; x.hidden = true;
       x.addEventListener("click", (e) => {
         e.stopPropagation();
         undoable("사진을 지웠습니다.", f.key, () => {
-          delete S.photos[f.key]; S.keep = S.keep.filter((k) => k !== f.key);
+          delete S.photos[f.key]; delete S.pg[f.key]; S.keep = S.keep.filter((k) => k !== f.key);
           if (S.rep && S.orig.includes(f.key) && !S.drop.includes(f.key)) S.drop.push(f.key);
           savePhotos(); deskChanged(f);
         });
@@ -2008,10 +2095,12 @@ const FORM_SCRIPT = String.raw`
         if (!cols[ci]) return;
         const r = [cx[0], ry[0], cx[1], ry[1]];
         const cb = dbox(P, r, "dcellbox"); cb.style.fontSize = dfont(P.pg, r);
-        const inp = document.createElement("input"); inp.type = "text"; inp.className = "dc"; inp.autocomplete = "off";
+        const co = colOpts(f, cols[ci]);
+        const inp = document.createElement(co ? "select" : "input"); inp.className = "dc";
+        if (co) inp.innerHTML = optsHtml(co, ""); else { inp.type = "text"; inp.autocomplete = "off"; }
         inp.setAttribute("aria-label", (f.label || f.key) + " " + (ri + 1) + "줄 " + cols[ci]);
-        if (ct[cols[ci]] === "number") inp.inputMode = "decimal";
-        inp.addEventListener("input", () => {
+        if (ct[cols[ci]] === "number" && !co) inp.inputMode = "decimal";
+        inp.addEventListener(co ? "change" : "input", () => {
           const rows = tableArr(f); while (rows.length <= ri) rows.push({}); if (!rows[ri]) rows[ri] = {};
           rows[ri][cols[ci]] = inp.value; deskChanged(f);
         });
@@ -2054,11 +2143,13 @@ const FORM_SCRIPT = String.raw`
       const rows = tableArr(f), n = Math.max(rows.length, from + 1);
       let h = '<table class="tbl"><thead><tr><th>#</th>' + cols.map((c) => "<th>" + esc(c) + "</th>").join("") + "</tr></thead><tbody>";
       for (let i = from; i < n; i++) {
-        h += "<tr><td>" + (i + 1) + "</td>" + cols.map((c) => '<td><input type="text" data-r="' + i + '" data-c="' + esc(c) + '"' + (ct[c] === "number" ? ' inputmode="decimal"' : "")
+        h += "<tr><td>" + (i + 1) + "</td>" + cols.map((c) => colOpts(f, c)
+          ? '<td><select data-r="' + i + '" data-c="' + esc(c) + '">' + optsHtml(colOpts(f, c), rows[i] ? rows[i][c] : "") + "</select></td>"
+          : '<td><input type="text" data-r="' + i + '" data-c="' + esc(c) + '"' + (ct[c] === "number" ? ' inputmode="decimal"' : "")
           + ' value="' + esc(rows[i] ? cellStr(rows[i][c]) : "") + '"></td>').join("") + "</tr>";
       }
       body.innerHTML = h + '</tbody></table><button type="button" class="btn ghost small" id="dAddRow" style="margin-top:8px">＋ 줄 추가</button>';
-      $("dAddRow").addEventListener("click", () => { tableArr(f).push({}); render(); const ins = body.querySelectorAll("input"); if (ins.length) ins[ins.length - cols.length].focus(); });
+      $("dAddRow").addEventListener("click", () => { tableArr(f).push({}); render(); const ins = body.querySelectorAll("input[data-r], select[data-r]"); const el = ins[Math.max(0, ins.length - cols.length)]; if (el) el.focus(); });
     }
     body.oninput = (e) => {
       const t = e.target; if (!t.dataset || t.dataset.r === undefined) return;
@@ -2084,7 +2175,7 @@ const FORM_SCRIPT = String.raw`
   function deskDraw(f) {                              // 상태(S) → 칸 모양. 지금 쓰고 있는 입력란의 글은 건드리지 않는다
     const B = D.boxes.get(f.key); if (!B) return;
     const on = shown(f), a = document.activeElement;
-    const setVal = (el, v) => { if (el && el !== a && el.value !== v) el.value = v; };
+    const setVal = (el, v) => { if (el && el !== a && el.value !== v) { if (el.tagName === "SELECT") selSet(el, v); else el.value = v; } };
     if (f.type === "table" && B.cells.length) {
       const rows = tableArr(f), cols = colsOf(f), ct = f.col_types || {};
       B.cells.forEach((rowEls, ri) => rowEls.forEach((el, ci) => {
@@ -2102,7 +2193,7 @@ const FORM_SCRIPT = String.raw`
       if (f.multiple) B.ctl.textContent = (valOf(f) || []).join(", ");
       else {
         const otherOn = S.ot[f.key] !== undefined, sv = Array.isArray(S.v[f.key]) ? S.v[f.key][0] : S.v[f.key];
-        if (B.ctl !== a) B.ctl.value = otherOn ? OTHER : (sv || "");
+        if (B.ctl !== a) { if (otherOn) B.ctl.value = OTHER; else selSet(B.ctl, sv || ""); }
         B.ctl.classList.toggle("half", otherOn);
         if (B.other) { B.other.hidden = !otherOn; setVal(B.other, S.ot[f.key] || ""); B.other.disabled = !on; }
       }
@@ -2113,8 +2204,12 @@ const FORM_SCRIPT = String.raw`
       B.ctl.setAttribute("aria-pressed", v ? "true" : "false"); B.ctl.disabled = !on;
     } else if (f.type === "image") {
       B.ctl.textContent = "";
-      if (S.photos[f.key]) { const im = document.createElement("img"); im.alt = ""; im.src = S.photos[f.key]; B.ctl.appendChild(im); }
-      else B.ctl.textContent = S.rep && S.keep.includes(f.key) ? "원래 사진" : "📷 사진 넣기";
+      if (S.photos[f.key]) {
+        const im = document.createElement("img"); im.alt = ""; im.src = S.photos[f.key]; B.ctl.appendChild(im);
+        const t = pgText(S.pg[f.key]);
+        if (t) { const cap = document.createElement("span"); cap.className = "vpg"; cap.textContent = t; B.ctl.appendChild(cap); }   // 촬영 위치
+      }
+      else B.ctl.textContent = S.rep && S.keep.includes(f.key) ? "원래 사진" : "📷 사진 넣기 · 파일 끌어 놓기";
       B.del.hidden = !(S.photos[f.key] || (S.rep && S.keep.includes(f.key))); B.ctl.disabled = !on;
     } else if (f.type === "table") {
       const n = valOf(f).length; B.ctl.textContent = n ? n + "줄 — 눌러서 고치기" : "표 쓰기…";
@@ -2787,19 +2882,98 @@ const FORM_SCRIPT = String.raw`
   }
 
   // ==================================================================== 사진 · 위치 · 보내기 · 대기열
-  async function takePhoto(key, inp) {
-    const file = inp.files && inp.files[0]; if (!file) return;
+  function takePhoto(key, inp) {
+    const file = inp.files && inp.files[0];
     inp.value = "";
+    return takePhotoFile(key, file);
+  }
+  async function takePhotoFile(key, file) {
+    if (!file) return;
+    if (file.type && !/^image\//i.test(file.type)) { status("사진(이미지) 파일이 아닙니다: " + file.name, "warn"); return; }
     try {
-      S.photos[key] = await shrink(file, 1280, 0.8);
+      const [url, g] = await Promise.all([shrink(file, 1280, 0.8), exifGps(file)]);   // 촬영 위치는 줄이기 전 원본에서(줄인 JPEG 에는 없다)
+      S.photos[key] = url;
+      if (g) S.pg[key] = g; else delete S.pg[key];
       if (S.drop) S.drop = S.drop.filter((k) => k !== key);
       savePhotos();
       const f = byKey.get(key);
       if (mode === "view") { changed(f); showPanel(); }
       else if (mode === "desk") deskChanged(f);
-      else { const im = q('img[data-prev="' + CSS.escape(key) + '"]'); if (im) im.src = S.photos[key]; const box = qk("data-f", key); if (box) box.classList.remove("missing"); }
+      else {
+        const im = q('img[data-prev="' + CSS.escape(key) + '"]'); if (im) im.src = S.photos[key];
+        const cap = qk("data-pg", key); if (cap) { const t = pgText(S.pg[key]); cap.textContent = t; cap.hidden = !t; }
+        const box = qk("data-f", key); if (box) box.classList.remove("missing");
+      }
+      if (S.pg[key]) status("사진의 촬영 위치를 읽었습니다 — " + pgText(S.pg[key]), "ok", 4000);
     } catch (e) { status("사진을 읽지 못했습니다: " + e.message, "err"); }
   }
+  function pgText(g) {                                // 사진 아래에 적는 촬영 위치
+    if (!g || typeof g.lat !== "number" || typeof g.lon !== "number") return "";
+    return "📍 " + g.lat.toFixed(6) + ", " + g.lon.toFixed(6) + (typeof g.alt === "number" ? " · " + Math.round(g.alt) + "m" : "") + (g.t ? " · " + g.t : "");
+  }
+  // 사진의 촬영 위치(EXIF GPS) — JPEG 의 APP1(Exif) → TIFF IFD0 → GPS IFD(0x8825). 촬영 시각은 Exif IFD(0x8769)의 DateTimeOriginal.
+  // 휴대전화 브라우저는 앨범 사진의 위치를 지우고 넘기기도 한다 — 그때는 위치 없이(사진만) 넣는다.
+  async function exifGps(file) {
+    try {
+      if (file.type && !/jpe?g/i.test(file.type)) return null;
+      const d = new DataView(await file.slice(0, 262144).arrayBuffer());
+      if (d.byteLength < 12 || d.getUint16(0) !== 0xFFD8) return null;
+      let p = 2;
+      while (p + 4 <= d.byteLength) {
+        const mk = d.getUint16(p), len = d.getUint16(p + 2);
+        if ((mk & 0xFF00) !== 0xFF00 || mk === 0xFFDA || len < 2) return null;
+        if (mk === 0xFFE1 && p + 10 <= d.byteLength && d.getUint32(p + 4) === 0x45786966 && d.getUint16(p + 8) === 0) return tiffGps(d, p + 10);
+        p += 2 + len;
+      }
+    } catch (e) {}
+    return null;
+  }
+  function tiffGps(d, t) {
+    const le = d.getUint16(t) === 0x4949;
+    const u8 = (o) => d.getUint8(t + o), u16 = (o) => d.getUint16(t + o, le), u32 = (o) => d.getUint32(t + o, le);
+    const ifd = (o) => { const n = u16(o), out = {}; for (let i = 0; i < n && i < 200; i++) { const e = o + 2 + i * 12; out[u16(e)] = { type: u16(e + 2), n: u32(e + 4), at: e + 8 }; } return out; };
+    const sz = { 1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 7: 1, 9: 4, 10: 8 };
+    const off = (tg) => (tg.n * (sz[tg.type] || 1) <= 4 ? tg.at : u32(tg.at));
+    const ascii = (tg) => { if (!tg || tg.type !== 2) return ""; const o = off(tg); let s = ""; for (let i = 0; i < tg.n && i < 64; i++) { const c = u8(o + i); if (!c) break; s += String.fromCharCode(c); } return s.trim(); };
+    const rats = (tg) => { if (!tg || (tg.type !== 5 && tg.type !== 10)) return null; const o = off(tg), a = []; for (let i = 0; i < tg.n && i < 4; i++) { const den = u32(o + i * 8 + 4); a.push(den ? u32(o + i * 8) / den : NaN); } return a; };
+    const dms = (a) => (a && a.length >= 3 ? a[0] + a[1] / 60 + a[2] / 3600 : (a && a.length ? a[0] : NaN));
+    const ifd0 = ifd(u32(4));
+    if (!ifd0[0x8825]) return null;
+    const g = ifd(u32(ifd0[0x8825].at));
+    let lat = dms(rats(g[2])), lon = dms(rats(g[4]));
+    if (ascii(g[1]).toUpperCase() === "S") lat = -lat;
+    if (ascii(g[3]).toUpperCase() === "W") lon = -lon;
+    if (!isFinite(lat) || !isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180 || (lat === 0 && lon === 0)) return null;
+    const out = { lat: Math.round(lat * 1e6) / 1e6, lon: Math.round(lon * 1e6) / 1e6 };
+    const alt = rats(g[6]);
+    if (alt && isFinite(alt[0])) out.alt = Math.round((g[5] && u8(off(g[5])) === 1 ? -alt[0] : alt[0]) * 10) / 10;
+    let when = "";
+    if (ifd0[0x8769]) when = ascii(ifd(u32(ifd0[0x8769].at))[0x9003]);   // DateTimeOriginal "2026:10:21 10:31:05"(카메라 시각)
+    if (!when) when = ascii(ifd0[0x0132]);
+    const m = /^(\d{4}):(\d{2}):(\d{2})[ T](\d{2}):(\d{2})/.exec(when);
+    if (m) out.t = m[1] + "-" + m[2] + "-" + m[3] + " " + m[4] + ":" + m[5];
+    return out;
+  }
+  // 컴퓨터 — 사진 파일을 사진 칸에 끌어 놓기(탐색기·사진 앱에서). 여러 장이면 첫 장만
+  const hasFiles = (e) => !!(e.dataTransfer && Array.from(e.dataTransfer.types || []).indexOf("Files") >= 0);
+  function photoDrop(el, key) {
+    el.addEventListener("dragover", (e) => { if (!hasFiles(e)) return; e.preventDefault(); e.stopPropagation(); e.dataTransfer.dropEffect = "copy"; el.classList.add("dragon"); });
+    el.addEventListener("dragleave", (e) => { if (!el.contains(e.relatedTarget)) el.classList.remove("dragon"); });
+    el.addEventListener("drop", (e) => {
+      el.classList.remove("dragon");
+      if (!hasFiles(e)) return;
+      e.preventDefault(); e.stopPropagation();
+      const f = byKey.get(key);
+      if (f && !shown(f)) { status("'" + (f.label || f.key) + "' 은 조건에 맞을 때만 쓰는 칸입니다.", "warn"); return; }
+      const files = Array.from(e.dataTransfer.files || []), file = files.find((x) => !x.type || /^image\//i.test(x.type));
+      if (!file) { status("사진(이미지) 파일을 끌어 놓으세요.", "warn"); return; }
+      if (files.length > 1) status("사진은 칸마다 한 장 — 첫 사진(" + file.name + ")을 넣었습니다.", "warn", 5000);
+      takePhotoFile(key, file);
+    });
+  }
+  // 사진 칸 밖에 떨어뜨린 파일이 이 페이지를 덮어 열지 않게(쓰던 내용이 사라지지 않게)
+  window.addEventListener("dragover", (e) => { if (hasFiles(e)) e.preventDefault(); });
+  window.addEventListener("drop", (e) => { if (hasFiles(e)) { e.preventDefault(); status("사진 파일은 사진 칸 위에 끌어 놓으세요.", "warn"); } });
   async function shrink(file, max, qq) {              // 원본을 다 풀지 않고 처음부터 작게 푼다(오래된 휴대전화에서 탭이 죽지 않게)
     if (window.createImageBitmap) {
       try {
@@ -2924,7 +3098,8 @@ const FORM_SCRIPT = String.raw`
     const m = e.meta || {};
     let h = histList().filter((x) => x.id !== e.id);
     const item = { id: e.id, t: ftime(e.created), created: e.created, s: e.summary || "", sender: m.sender || "", rep: m.replaces || "", del: !!m.deleted,
-                   gps: m.gps || null, pk: Object.keys(e.photos || {}).concat(e._keep || []), sv: e._sv, sot: e._sot, sh: m.sheet || "" };
+                   gps: m.gps || null, pk: Object.keys(e.photos || {}).concat(e._keep || []), sv: e._sv, sot: e._sot, sh: m.sheet || "",
+                   pg: m.photo_gps || undefined };
     if (m.replaces) h = h.map((x) => (x.id === m.replaces ? Object.assign({}, x, m.deleted ? { deleted: true } : { fixed: e.id }) : x));
     h.unshift(item);
     if (e.photos && Object.keys(e.photos).length) await store.set("ph_" + e.id, e.photos, true);
@@ -2954,10 +3129,14 @@ const FORM_SCRIPT = String.raw`
       : '<div class="hsend">보낸 사람: <b>' + (sender() ? esc(sender()) : "이름 없음") + '</b> <button type="button" class="vmini" data-act="who">바꾸기</button></div>';
     if (ff.length) html += '<div class="hfail"><b>⚠ 보내지 못한 기록 ' + ff.length + "건</b><div>" + esc(ff[ff.length - 1].reason || "") + '</div><div class="hbtns"><button type="button" class="vmini" data-act="retry">다시 보내기</button><button type="button" class="vmini" data-act="save">파일로 저장</button></div></div>';
     if (qq.length) html += '<div class="hwait">⏳ 전송 대기 ' + qq.length + '건 — 신호가 잡히면 자동으로 보냅니다 <button type="button" class="vmini" data-act="flush">지금 보내기</button></div>';
+    const ls = X.on ? null : lastSent();             // 옮겨 적기 링크는 종이 원본마다 따로 — 앞 기록 복사는 두지 않는다
+    if (ls) html +='<div class="hcopy"><button type="button" class="btn ghost small" data-act="copy" data-id="' + esc(ls.id) + '">↺ 직전 기록(' + esc(ls.t) + (ls.s ? " " + esc(ls.s) : "") + ') 값으로 새로 쓰기</button></div>';
     html += '<ul class="hist">' + (h.map((x) => {
       const ic = x.del ? "🗑" : (x.rep ? "✏️" : "✅");
       const st = x.del ? " · 지우기 요청" : (x.deleted ? " · 지우기 요청함" : (x.fixed ? " · 고침" : (pend.has(x.id) ? " · 고침·지우기 대기 중" : (x.rep ? " · 고친 기록" : ""))));
-      const tools = !x.del && !x.deleted && !x.fixed && !pend.has(x.id) && x.sv ? '<span class="hbtns"><button type="button" class="vmini" data-act="edit" data-id="' + esc(x.id) + '">고치기</button><button type="button" class="vmini" data-act="delreq" data-id="' + esc(x.id) + '">지우기 요청</button></span>' : "";
+      const copy = !X.on && !x.del && !x.deleted && x.sv ? '<button type="button" class="vmini" data-act="copy" data-id="' + esc(x.id) + '" title="이 기록의 값으로 새 기록을 씁니다">복사해 쓰기</button>' : "";
+      const tools = !x.del && !x.deleted && !x.fixed && !pend.has(x.id) && x.sv ? '<span class="hbtns">' + copy + '<button type="button" class="vmini" data-act="edit" data-id="' + esc(x.id) + '">고치기</button><button type="button" class="vmini" data-act="delreq" data-id="' + esc(x.id) + '">지우기 요청</button></span>'
+        : (copy ? '<span class="hbtns">' + copy + "</span>" : "");
       return "<li><span>" + ic + " " + esc(x.t) + " " + esc(x.s || "") + '<span class="muted">' + esc(st) + "</span></span>" + tools + "</li>";
     }).join("") || '<li class="muted">아직 없음</li>') + "</ul>";
     $("hist").innerHTML = html; $("vHist").innerHTML = html;
@@ -2977,6 +3156,7 @@ const FORM_SCRIPT = String.raw`
     else if (a === "retry") retryFailed();
     else if (a === "save") saveFailed();
     else if (a === "edit") startEdit(x);
+    else if (a === "copy") startCopy(x);
     else if (a === "delreq") askDelete(x);
   }
   $("hist").addEventListener("click", onHistClick); $("vHist").addEventListener("click", onHistClick);
@@ -3092,6 +3272,8 @@ const FORM_SCRIPT = String.raw`
     if (PROF && PROF.p.n && !X.on) meta.sender = PROF.p.n; else if (sender()) meta.sender = sender();
     if (S.rep) meta.replaces = S.rep;
     if (S.rep && S.drop && S.drop.length) meta.drop_photos = S.drop.slice();   // 고칠 때 지운 원래 사진
+    const pgs = {}; for (const k of Object.keys(photos)) if (S.pg[k]) pgs[k] = S.pg[k];
+    if (Object.keys(pgs).length) meta.photo_gps = pgs;  // 사진마다 촬영 위치 — 담당자 PC 의 엑셀 열·조사표 PDF 사진 아래 글
     if (S.sheet) meta.sheet = S.sheet;                 // 옮겨 적은 종이 원본
     if (PROF && PROF.tok && !X.on) meta.tok = PROF.tok;   // 조사자 링크 — 서버가 서명을 확인해 보낸 사람을 인증(옮겨 적기 링크에서는 보내지 않는다)
     const auto = {}; for (const [k, src] of AUTO) { const f = byKey.get(k); if (f && shown(f) && !xvBlank(valOf(f))) auto[k] = String(src).slice(0, 60); }
@@ -3109,8 +3291,10 @@ const FORM_SCRIPT = String.raw`
       }
       if (d.r === "sent" || d.r === "queued") {
         reset();
-        if (d.r === "sent") status(fixing ? "고친 기록을 보냈습니다." : "보냈습니다. 다음 기록을 쓰세요.", "ok");
-        else status("신호가 없어 이 기기에 저장했습니다 — 신호가 잡히면 자동으로 보냅니다 (대기 " + d.n + "건)", "warn");
+        // 같은 지점·같은 조건이 이어지는 기록 — 방금 보낸 값으로 이어 쓰기(바뀐 칸만 고쳐 보낸다)
+        const again = fixing || wasSheet ? null : { label: "같은 값으로 이어 쓰기", fn: () => startCopy({ sv: entry._sv, sot: entry._sot, t: "방금 보낸 기록", s: entry.summary }) };
+        if (d.r === "sent") status(fixing ? "고친 기록을 보냈습니다." : "보냈습니다. 다음 기록을 쓰세요.", "ok", again ? 9000 : 0, again);
+        else status("신호가 없어 이 기기에 저장했습니다 — 신호가 잡히면 자동으로 보냅니다 (대기 " + d.n + "건)", "warn", again ? 9000 : 0, again);
         if (wasSheet) {                               // 다음 원본으로(고친 기록이면 원본 닫기)
           if (fixing) xvClose();
           else if (await xvNext()) status((d.r === "sent" ? "보냈습니다" : "이 기기에 저장했습니다") + " — 다음 원본을 열었습니다.", d.r === "sent" ? "ok" : "warn");
@@ -3146,6 +3330,7 @@ const FORM_SCRIPT = String.raw`
     gps = x.gps || null;                            // 위치는 처음 기록 그대로(사무실에서 고쳐도 바뀌지 않게)
     const ph = await store.get("ph_" + x.id, null);
     if (ph && typeof ph === "object") S.photos = Object.assign({}, ph);
+    S.pg = {}; for (const k of Object.keys(S.photos)) if (x.pg && x.pg[k]) S.pg[k] = x.pg[k];   // 다시 보내는 사진은 그 촬영 위치도
     S.keep = (x.pk || []).filter((k) => !S.photos[k]);   // 기기에 없는 원래 사진 — 담당자 PC 가 원래 기록의 사진을 그대로 쓴다
     S.orig = (x.pk || []).slice();
     S.sheet = x.sh || null; S.st = Date.now();           // 종이 원본을 옮겨 적은 기록이면 그 원본을 다시 열어 대조
@@ -3156,6 +3341,28 @@ const FORM_SCRIPT = String.raw`
     editLabels(); refreshAll(false);
     if (def.gps) gpsLabel();
     status("보낸 기록(" + S.repT + ")을 고치는 중 — 고친 뒤 '고쳐 보내기'를 누르세요." + (S.keep.length ? " 사진을 다시 찍지 않으면 원래 사진이 그대로 쓰입니다." : ""), "warn", 8000);
+  }
+  // 직전(또는 고른) 기록의 값으로 새 기록 — 바뀐 칸만 고쳐 '새 기록'으로 보낸다(고쳐 보내기가 아님).
+  // 날짜·시각·좌표·확인자처럼 기록마다 새로 넣는 칸과 사진, 잠긴 칸(조사자 링크)은 가져오지 않는다(날짜·시각은 쓰기 시작하면 자동으로 다시).
+  // 조사지역·날씨 같은 칸은 이어지는 기록에서 같을 때가 많아 그대로 가져온다 — 다르면 고친다.
+  const FRESH = new Set(["date", "time", "lat", "lon", "coord", "approver"]);
+  function lastSent() { return histList().find((x) => x.sv && !x.del && !x.deleted) || null; }
+  function startCopy(x) {
+    if (!x || !x.sv) { status("불러올 보낸 기록이 없습니다 — 이 기기에서 보낸 기록만 불러올 수 있습니다.", "warn"); return; }
+    if ((hasContent() || S.rep) && !confirm("지금 쓰던 내용을 지우고 이 기록의 값으로 새로 쓸까요?")) return;
+    const sv = JSON.parse(JSON.stringify(x.sv)), sot = JSON.parse(JSON.stringify(x.sot || {}));
+    reset(true);
+    let n = 0;
+    for (const f of fields) {
+      if (!(f.key in sv) || f.type === "title" || f.type === "image" || LOCK.has(f.key) || FRESH.has(f.ctx)
+          || f.type === "date" || f.type === "time" || f.type === "datetime") continue;   // 날짜·시각 칸은 새 기록마다 새로
+      S.v[f.key] = sv[f.key]; if (sot[f.key] !== undefined) S.ot[f.key] = sot[f.key];
+      if (filled(f)) n++;
+    }
+    S.id = rid(16); draftNow();
+    $("vDrawer").hidden = true;
+    refreshAll(false);
+    status("'" + (x.t || "직전 기록") + (x.s ? " " + x.s : "") + "' 의 값 " + n + "칸을 불러왔습니다 — 바뀐 칸만 고쳐 새 기록으로 보내세요(날짜·시각·좌표·사진은 새로).", "ok", 8000);
   }
   function editLabels() {
     const t = S.rep ? "고쳐 보내기" : "기록 보내기", r = S.rep ? "고치기 취소" : "새로 쓰기";
@@ -3171,18 +3378,18 @@ const FORM_SCRIPT = String.raw`
     else { renderList(); if (!keep) window.scrollTo({ top: 0, behavior: "smooth" }); }
   }
   function undoable(msg, key, doIt) {               // 지우기 뒤 '되돌리기' — 지운 항목만 되돌린다(그사이 다른 칸에 쓴 값은 그대로)
-    const before = { v: JSON.parse(JSON.stringify(S.v[key] === undefined ? null : S.v[key])), had: key in S.photos, photo: S.photos[key], drop: (S.drop || []).slice() };
+    const before = { v: JSON.parse(JSON.stringify(S.v[key] === undefined ? null : S.v[key])), had: key in S.photos, photo: S.photos[key], pg: S.pg[key], drop: (S.drop || []).slice() };
     doIt();
     status(msg, "ok", 7000, { label: "되돌리기", fn: () => {
       if (before.v === null) delete S.v[key]; else S.v[key] = before.v;
-      if (before.had) S.photos[key] = before.photo;
+      if (before.had) { S.photos[key] = before.photo; if (before.pg) S.pg[key] = before.pg; }
       S.drop = before.drop;
       savePhotos(); refreshAll(true);
     } });
   }
   function reset(keepSheet) {                       // keepSheet: 같은 종이 원본을 처음부터 다시 옮겨 적기
     stopGps(); gpsGen++;
-    S.v = {}; S.ot = {}; S.photos = {}; S.id = null; S.rep = null; S.repT = ""; S.keep = []; S.drop = []; S.orig = []; S.sheet = null; S.st = 0; gps = null; clearDraft();
+    S.v = {}; S.ot = {}; S.photos = {}; S.pg = {}; S.id = null; S.rep = null; S.repT = ""; S.keep = []; S.drop = []; S.orig = []; S.sheet = null; S.st = 0; gps = null; clearDraft();
     X.res = null; X.items = {}; X.kept = new Map();
     ctxStarted = false; AUTO.clear(); OFFER.clear(); ctxLock();   // 새 기록 — 잠긴 칸은 다시 프로필 값으로
     if (keepSheet && X.sheet) { S.sheet = X.sid; S.st = Date.now(); draftNow(); }
@@ -3244,7 +3451,9 @@ const FORM_SCRIPT = String.raw`
     hist(); flush();
     offlineSetup();
     const dp = await store.get("dp_" + F.id, null);   // 쓰던 기록의 사진(그사이 새로 찍은 사진이 있으면 덮지 않는다)
-    if (dp && dp.id && dp.id === S.id && dp.p && Object.keys(dp.p).length && !Object.keys(S.photos).length) { S.photos = dp.p; refreshAll(true); }
+    if (dp && dp.id && dp.id === S.id && dp.p && Object.keys(dp.p).length && !Object.keys(S.photos).length) {
+      S.photos = dp.p; S.pg = dp.g && typeof dp.g === "object" ? dp.g : {}; refreshAll(true);
+    }
     if (X.on) xvInit();                               // 옮겨 적기 링크 — 종이 원본 목록·이어 쓰던 원본
     if (inAppNotice()) return;
     if (F.closed) { busy(false); status("이 양식은 입력이 닫혔습니다. 담당자에게 문의하세요.", "warn", 8000); }

@@ -806,6 +806,8 @@ def definition_attrs(box: dict, base_type: str) -> dict:
             out["multiple"] = bool(f.get("multiple"))
             if str(f.get("other") or "").strip():
                 out["other"] = str(f["other"]).strip()[:20]
+            if f.get("display") == "list" and not out["multiple"]:
+                out["display"] = "list"                  # 목록에서 고르기(드롭다운) — 담당자가 정한 값만
     for k in ("unit", "hint", "group"):
         if str(f.get(k) or "").strip():
             out[k] = str(f[k]).strip()[:60]
@@ -815,6 +817,15 @@ def definition_attrs(box: dict, base_type: str) -> dict:
         ct = {str(k): "number" for k, v in f["col_types"].items() if v == "number"}
         if ct:
             out["col_types"] = ct
+    if out["type"] == "table" and isinstance(f.get("col_opts"), dict):   # 열마다 목록(그 열은 정해 둔 값에서 고른다)
+        co = {}
+        for c, opts in f["col_opts"].items():
+            lst = [str(o).strip()[:40] for o in opts if str(o).strip()] if isinstance(opts, list) else []
+            lst = list(dict.fromkeys(lst))[:40]
+            if lst:
+                co[str(c)] = lst
+        if co:
+            out["col_opts"] = co
     si = f.get("show_if")
     if isinstance(si, dict) and si.get("field") and si.get("value"):
         out["show_if"] = {"field": str(si["field"]), "value": str(si["value"])}

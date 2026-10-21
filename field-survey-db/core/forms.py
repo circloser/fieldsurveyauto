@@ -134,6 +134,10 @@ def build_definition(name: str, boxes: list[dict], *, title: str = "", gps: bool
             f["columns"] = cols or ["값"]
             if "col_types" in f:
                 f["col_types"] = {c: t for c, t in f["col_types"].items() if c in f["columns"]}
+            if "col_opts" in f:
+                f["col_opts"] = {c: o for c, o in f["col_opts"].items() if c in f["columns"]}
+                if not f["col_opts"]:
+                    del f["col_opts"]
         fields.append(f)
     keys = {f["key"] for f in fields}
     for f in fields:                 # 조건 항목은 기준 항목이 양식에 있을 때만
@@ -578,7 +582,12 @@ def current_records(entries: list[dict]) -> tuple[list[dict], dict]:
                     src[k] = cur
             if not meta.get("gps") and _meta(root).get("gps"):
                 meta["gps"] = _meta(root)["gps"]
-        rec = {**e, "meta": meta, "photos": photos, "photo_src": src, "corrected": eid in edge, "root": root.get("id")}
+        pg = {}                                        # 사진 촬영 위치(meta.photo_gps) — 그 사진을 보낸 기록의 것
+        for k, sid in src.items():
+            g = _meta(by_id.get(sid) or {}).get("photo_gps")
+            if isinstance(g, dict) and isinstance(g.get(k), dict):
+                pg[k] = g[k]
+        rec = {**e, "meta": meta, "photos": photos, "photo_src": src, "photo_gps": pg, "corrected": eid in edge, "root": root.get("id")}
         if root is not e and root.get("created"):
             rec["corrected_at"] = e.get("created")
             rec["created"] = root["created"]
@@ -586,6 +595,43 @@ def current_records(entries: list[dict]) -> tuple[list[dict], dict]:
     summary = {"received": len(entries), "count": len(out), "deleted": deletions,
                "corrected": sum(1 for r in out if r["corrected"]), "late": sum(1 for r in out if r.get("late"))}
     return out, summary
+
+
+PHOTO_RETRY_MAX = 30   # 가져오기 한 번에 다시 받아 볼 사진 수 — 나머지는 다음 가져오기로
+
+
+def _refetch_photos(registry: FormRegistry, client: CloudClient, form_id: str, admin_key: str,
+                    entries: list[dict], skip: set) -> tuple[int, bool]:
+    """앞선 가져오기에서 못 받은 사진(경로 "")을 다시 받는다 → (받은 수, 기록을 고쳤는지).
+
+    그대로 두면 엑셀·PDF 에서 빠지고, 고쳐 보낸 기록이면 앞선 기록의 옛 사진이 대신 쓰인다(current_records).
+    웹에 없는 사진(404)은 photo_gone 에 적어 다시 묻지 않고, 그 밖의 오류(연결 끊김 등)가 나면 이번에는 그만둔다
+    — 신호가 없을 때 가져오기마다 시간 제한만큼 기다리지 않게. skip: 이번에 처음 받은 기록(방금 실패했으니 다음에)."""
+    fixed, changed, tried = 0, False, 0
+    for rec in entries:
+        photos = rec.get("photos")
+        if rec.get("id") in skip or not isinstance(photos, dict):
+            continue
+        gone = rec.get("photo_gone") if isinstance(rec.get("photo_gone"), list) else []
+        for field in [k for k, v in photos.items() if not v and k not in gone]:
+            if tried >= PHOTO_RETRY_MAX:
+                return fixed, changed
+            tried += 1
+            try:
+                ct, data = client.photo(form_id, admin_key, rec["id"], field)
+            except FormsError as ex:
+                if ex.code == 404:
+                    gone = gone + [field]
+                    rec["photo_gone"] = gone
+                    changed = True
+                    continue
+                return fixed, changed
+            path = registry.photo_path(form_id, rec["id"], field, ct or "image/jpeg")
+            _atomic_write(path, data)
+            photos[field] = "photos/" + path.name
+            fixed += 1
+            changed = True
+    return fixed, changed
 
 
 def sync(registry: FormRegistry, client: CloudClient, form_id: str) -> dict:
@@ -638,7 +684,8 @@ def sync(registry: FormRegistry, client: CloudClient, form_id: str) -> dict:
                 added.append(rec)
             if len(batch) < PAGE:
                 break
-        if added:
+        fixed, changed = _refetch_photos(registry, client, form_id, form["admin_key"], entries, {x["id"] for x in added})
+        if added or changed:
             entries.sort(key=lambda z: z.get("seq", 0))
             registry.save_entries(form_id, entries)
         _, s = current_records(entries)
@@ -648,7 +695,7 @@ def sync(registry: FormRegistry, client: CloudClient, form_id: str) -> dict:
     n_del = sum(1 for x in added if _meta(x).get("deleted") is True)
     n_fix = sum(1 for x in added if _meta(x).get("replaces") and _meta(x).get("deleted") is not True)
     return {"new": len(added) - n_del, "corrections": n_fix, "deletions": n_del,
-            "late": sum(1 for x in added if x.get("late")),
+            "late": sum(1 for x in added if x.get("late")), "photos_fixed": fixed,
             "total": s["count"], "received": s["received"], "closed": closed}
 
 
@@ -708,6 +755,7 @@ def entry_rows(registry: FormRegistry, form_id: str, definition: dict,
     # approvals: {기록 id: 승인(core/fieldctx.approval_of — 확인자 칸을 채우기 전 값으로 판정한 것)} — 승인이 하나라도 있으면 '승인' 열
     """기록 → 엑셀 행. 표(여러 행) 값은 일괄 처리와 같은 방식으로 줄마다 한 행으로 펼친다.
     entries 는 current_records() 가 준 '현재 기록'이어야 한다(고쳐진·삭제된 기록이 행으로 나가지 않게)."""
+    from core.form_fill import photo_gps_of
     from core.table_rows import TABLE_MARK, explode_rows
     from core.template.writer import IMG_PREFIX
 
@@ -715,9 +763,14 @@ def entry_rows(registry: FormRegistry, form_id: str, definition: dict,
     base = ["기록일시"] + (["위도", "경도", "위치오차m"] if gps else [])
     # '보낸 사람'은 맨 끝 — 예전 엑셀의 열 자리(매크로·수식)가 밀리지 않게
     approvals = {k: v for k, v in (approvals or {}).items() if v}
-    fields = base + [f["key"] for f in definition.get("fields", [])] + ["보낸 사람"] + (["승인"] if approvals else [])
+    # 사진의 촬영 위치(EXIF GPS) 열 — 위치가 든 사진 칸만, 맨 끝에(예전 엑셀의 열 자리가 밀리지 않게)
+    pg_keys = [f["key"] for f in definition.get("fields", []) if f.get("type") == "image"
+               and any(photo_gps_of(e, f["key"]) and _photo_file(registry, form_id, e, f["key"]) for e in entries)]
+    pg_cols = [f"{k} {x}" for k in pg_keys for x in ("위도", "경도", "촬영시각")]
+    fields = base + [f["key"] for f in definition.get("fields", [])] + ["보낸 사람"] + (["승인"] if approvals else []) + pg_cols
     num_fields = ["위도", "경도", "위치오차m"] if gps else []
     num_fields += [f["key"] for f in definition.get("fields", []) if f.get("type") == "number"]
+    num_fields += [f"{k} {x}" for k in pg_keys for x in ("위도", "경도")]
     out_fields: list[str] = []
     rows: list[dict] = []
     for e in entries:
@@ -742,6 +795,11 @@ def entry_rows(registry: FormRegistry, form_id: str, definition: dict,
             elif t == "image":
                 p = _photo_file(registry, form_id, e, k)
                 row[k] = (IMG_PREFIX + p) if p else ""
+                if k in pg_keys:
+                    g = photo_gps_of(e, k) if p else None
+                    row[f"{k} 위도"] = "" if not g else f"{g['lat']:.6f}"
+                    row[f"{k} 경도"] = "" if not g else f"{g['lon']:.6f}"
+                    row[f"{k} 촬영시각"] = (g or {}).get("t", "")
             elif t == "table":
                 cols = list(f.get("columns") or ["값"])
                 trs = [{c: _text(r.get(c)) for c in cols} for r in (v or []) if isinstance(r, dict)]

@@ -5,6 +5,9 @@
 from __future__ import annotations
 
 import copy
+import json
+import os
+import re
 import shutil
 import uuid
 from datetime import datetime
@@ -547,7 +550,8 @@ def forms_auto_publish(payload: dict = Body(...)) -> JSONResponse:
     _AUTO_SAVED[doc_id] = name
     pdf = _tpl_pdf_path(name)
     try:
-        shutil.copyfile(entry["pdf_path"], pdf)
+        if Path(entry["pdf_path"]).resolve() != pdf.resolve():    # 디지털 입력용 템플릿을 다시 검토한 경우는 이미 그 자리에 있다
+            shutil.copyfile(entry["pdf_path"], pdf)
     except OSError:
         pdf = None
     try:
@@ -558,6 +562,83 @@ def forms_auto_publish(payload: dict = Body(...)) -> JSONResponse:
                                       f"다시 만들 수 있습니다.", "template": name},
                             status_code=_forms_err(e).status_code)
     return JSONResponse({"ok": True, "form": form, "template": name})
+
+
+@app.post("/api/forms/auto/from_template")
+def forms_auto_from_template(payload: dict = Body(...)) -> JSONResponse:
+    """저장된 템플릿 → 검토 화면(목록에서 고르기·칸 묶기·필수 등을 정한 뒤 양식 만들기). analyze 와 같은 꼴로 돌려준다.
+
+    템플릿은 일괄 판독에도 쓰므로 고친 결과는 새 템플릿('… · 디지털 입력')으로 저장한다 — 조사표를 올려 만든
+    디지털 입력용 템플릿(origin=auto)만 같은 이름에 덮는다."""
+    name = str(payload.get("template") or "").strip()
+    tpl = _TEMPLATES.get(name) if name else None
+    if not tpl:
+        return JSONResponse({"error": "템플릿을 찾을 수 없습니다."}, status_code=404)
+    pdf = _tpl_pdf_path(name)
+    if not pdf.exists():
+        return JSONResponse({"error": "이 템플릿에는 양식 PDF 가 없어 검토 화면을 열 수 없습니다 — '양식 만들기'로 바로 만들거나, "
+                                      "템플릿 디자이너에서 양식 PDF 를 연 채로 다시 저장하세요."}, status_code=400)
+    try:
+        doc = read_pdf(str(pdf), ocr_scanned=False)
+    except Exception as e:  # noqa: BLE001
+        return JSONResponse({"error": f"양식 PDF 를 열지 못했습니다: {e}"}, status_code=400)
+    boxes = forms.dedup_boxes(copy.deepcopy(tpl.get("boxes") or []))
+    for i, b in enumerate(boxes):
+        b.setdefault("order", i + 1)
+        if not isinstance(b.get("form"), dict):
+            b["form"] = {}
+    if not any(b.get("mode") != "title" for b in boxes):
+        return JSONResponse({"error": "템플릿에 입력할 박스가 없습니다."}, status_code=422)
+    doc_id = uuid.uuid4().hex[:10]
+    _PDF_DOCS[doc_id] = {"pdf_path": str(pdf), "doc": doc}
+    auto = tpl.get("origin") == "auto"
+    if auto:
+        _AUTO_SAVED[doc_id] = name                   # 디지털 입력용 템플릿은 같은 이름에 덮는다
+    title = re.sub(r"\s*·\s*디지털 입력(\s*\(\d+\))?$", "", name) or name
+    return JSONResponse({
+        "doc_id": doc_id, "filename": name, "title": title,
+        "name": name if auto else _unique_tpl_name(f"{title} · 디지털 입력"),
+        "pages": [{"page_no": p.page_no, "width": p.width, "height": p.height} for p in doc.pages],
+        "boxes": boxes, "dropped": [], "from_template": name,
+    })
+
+
+def _option_sets_path() -> Path:
+    return Path(_FORMS.path).parent / "option_sets.json"
+
+
+@app.get("/api/forms/option_sets")
+def forms_option_sets() -> JSONResponse:
+    """검토 화면의 '목록 불러오기'에 쓰는, 이 PC 에 저장한 선택지 목록 [{name, options}]."""
+    try:
+        sets = json.loads(_option_sets_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        sets = []
+    return JSONResponse({"sets": [s for s in sets if isinstance(s, dict) and s.get("name") and isinstance(s.get("options"), list)]})
+
+
+@app.post("/api/forms/option_sets")
+def forms_option_sets_save(payload: dict = Body(...)) -> JSONResponse:
+    """선택지 목록 저장(같은 이름은 바꿔 쓴다) · options 를 비워 보내면 지운다."""
+    name = " ".join(str(payload.get("name") or "").split())[:40]
+    if not name:
+        return JSONResponse({"error": "목록 이름을 적으세요."}, status_code=400)
+    opts = payload.get("options") if isinstance(payload.get("options"), list) else []
+    opts = list(dict.fromkeys(str(o).strip()[:40] for o in opts if str(o).strip()))[:60]
+    try:
+        sets = json.loads(_option_sets_path().read_text(encoding="utf-8"))
+        sets = [s for s in sets if isinstance(s, dict)]
+    except (OSError, ValueError):
+        sets = []
+    sets = [s for s in sets if s.get("name") != name]
+    if opts:
+        sets.append({"name": name, "options": opts})
+    p = _option_sets_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps(sets[-100:], ensure_ascii=False, indent=1), encoding="utf-8")
+    os.replace(tmp, p)
+    return JSONResponse({"ok": True, "sets": sets[-100:]})
 
 
 @app.post("/api/forms/{form_id}/sync")
@@ -962,10 +1043,11 @@ def _suggest_all(doc, pdf_path: str) -> list[dict]:
             tboxes = []
         boxes.extend(tboxes)
 
+        covers = [t.pop("_cover", None) or [t["x0"], t["y0"], t["x1"], t["y1"]] for t in tboxes]   # 큰 표 안 목록은 번호 열까지
+
         def in_table(b: dict) -> bool:
             cx, cy = (b["x0"] + b["x1"]) / 2, (b["y0"] + b["y1"]) / 2
-            return any(t["x0"] - 2 <= cx <= t["x1"] + 2 and t["y0"] - 2 <= cy <= t["y1"] + 2
-                       for t in tboxes)
+            return any(r[0] - 2 <= cx <= r[2] + 2 and r[1] - 2 <= cy <= r[3] + 2 for r in covers)
         # 표 칸 전체에 박스 생성(최대) → 사용자가 삭제.
         # page 를 함께 넘겨 스캔본(선이 그림인 문서)도 이미지 격자로 칸을 잡는다.
         cell_boxes = suggest_cells_maximal(pdf_path, page.page_no, page)

@@ -50,6 +50,8 @@ class _Cloud(http.server.BaseHTTPRequestHandler):
     put_status = None          # 쪽 그림 올리기 실패 흉내(404 = 예전 웹, 500 = 끊김)
     delay = 0.0                # 기록·사진 내려받기를 느리게(가져오기 두 개가 겹치게)
     expose_closed_at = True    # 기록 목록에 닫은 시각을 실어 주는 웹인가(False = 예전 웹)
+    photo_fail = 0             # 사진 내려받기를 이만큼 끊김(503)으로 — 가져오는 중 신호가 흔들린 경우
+    photo_gets = 0             # 사진 내려받기 요청 수
 
     def log_message(self, *a):  # noqa: D401
         pass
@@ -155,6 +157,10 @@ class _Cloud(http.server.BaseHTTPRequestHandler):
             f = self._form(m.group(1))
             if not f or self.headers.get("x-admin-key") != f["admin_key"]:
                 return self._json(403, {"error": "관리 키가 맞지 않습니다."})
+            _Cloud.photo_gets += 1
+            if _Cloud.photo_fail > 0:
+                _Cloud.photo_fail -= 1
+                return self._json(503, {"error": "잠시 끊김(시험)"})
             p = f["photos"].get((m.group(2), urllib.parse.unquote(m.group(3))))
             if not p:
                 return self._json(404, {"error": "사진 없음"})
@@ -260,7 +266,9 @@ def cloud(tmp_path, monkeypatch):
     _Cloud.publish_key = ""
     _Cloud.delay = 0.0
     _Cloud.expose_closed_at = True
-    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Cloud)
+    _Cloud.photo_fail = 0
+    _Cloud.photo_gets = 0
+    httpd =http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Cloud)
     _Cloud.port = httpd.server_address[1]
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     origin = f"http://127.0.0.1:{_Cloud.port}"
@@ -397,7 +405,7 @@ def test_publish_sync_export_roundtrip(cloud):
     ws = wb.worksheets[0]
     headers = [ws.cell(row=1, column=i).value for i in range(1, ws.max_column + 1)]
     assert headers == ["기록", "기록일시", "위도", "경도", "위치오차m", "P1_제목", "조사지역", "개체수",
-                       "야간조사", "현장사진", "시각", "행동", "비고", "보낸 사람"]      # 보낸 사람은 맨 끝(예전 열 자리 유지)
+                       "야간조사", "현장사진", "시각", "행동", "비고", "보낸 사람"]      # 보낸 사람은 맨 끝(예전 열 자리 유지) · 촬영 위치가 없으면 위치 열도 없음
     rows = [[ws.cell(row=r_, column=i).value for i in range(1, ws.max_column + 1)] for r_ in range(2, ws.max_row + 1)]
     assert len(rows) == 3                                        # 기록 1 = 표 2줄, 기록 2 = 1줄
     col = {h: i for i, h in enumerate(headers)}
@@ -786,6 +794,136 @@ def test_overlapping_syncs_do_not_fail_or_duplicate(cloud):
     forms.delete(reg, forms.CloudClient(origin), fid)
     t.join(timeout=30)
     assert not (reg.root / fid).exists() and reg.get(fid) is None
+
+
+def test_photo_gps_follows_photo_into_records_excel_and_pdf(cloud):
+    """사진의 촬영 위치(EXIF GPS → meta.photo_gps) — 기록 표·엑셀 열·조사표 PDF 사진 아래 글. 고쳐 보낸 기록이 사진을
+    다시 보내지 않으면 사진과 함께 앞선 기록의 위치를 쓴다. 형식이 틀린 위치는 빼고 멈추지 않는다."""
+    c = TestClient(app_main.app)
+    origin, reg = cloud["origin"], cloud["registry"]
+    form = c.post("/api/forms/publish", json={"template": "시험양식", "title": "사진 위치"}).json()["form"]
+    fid, wk = form["id"], form["write_key"]
+    jpg = _jpeg()
+    g = {"lat": 37.123456, "lon": 127.654321, "alt": 35.2, "t": "2026-10-21 09:30"}
+    e1 = _entry(1, photos={"현장사진": _data_url(jpg)}, meta={"photo_gps": {"현장사진": g}})
+    e2 = _fix(2, e1["id"], values={"조사지역": "고친 지역", "개체수": 5, "야간조사": False, "관찰표": []})   # 사진은 다시 안 보냄
+    e3 = _entry(3, photos={"현장사진": _data_url(jpg)}, meta={"photo_gps": {"현장사진": {"lat": "x", "lon": 999}}})
+    for e in (e1, e2, e3):
+        assert _phone_submit(origin, fid, wk, e)[0] == 201
+    assert c.post(f"/api/forms/{fid}/sync").status_code == 200
+    cur, _ = forms.current_records(reg.load_entries(fid))
+    by = {e["id"]: e for e in cur}
+    assert set(by) == {e2["id"], e3["id"]}
+    assert by[e2["id"]]["photo_src"] == {"현장사진": e1["id"]} and by[e2["id"]]["photo_gps"]["현장사진"]["lat"] == 37.123456
+    ents = {e["id"]: e for e in c.get(f"/api/forms/{fid}/entries").json()["entries"]}
+    assert ents[e2["id"]]["photo_gps"]["현장사진"]["t"] == "2026-10-21 09:30"      # PC 기록 표가 사진 아래에 보인다
+
+    from openpyxl import load_workbook
+    ws = load_workbook(io.BytesIO(c.get(f"/api/forms/{fid}/excel").content)).worksheets[0]
+    headers = [ws.cell(row=1, column=i).value for i in range(1, ws.max_column + 1)]
+    col = {h: i + 1 for i, h in enumerate(headers)}
+    assert headers.index("현장사진 위도") > headers.index("보낸 사람")             # 맨 끝 — 예전 열 자리가 밀리지 않게
+    rows = {ws.cell(row=r_, column=col["조사지역"]).value: r_ for r_ in range(2, ws.max_row + 1)}
+    r2, r3 = rows["고친 지역"], rows["지역3"]
+    assert ws.cell(row=r2, column=col["현장사진 위도"]).value == 37.123456
+    assert ws.cell(row=r2, column=col["현장사진 경도"]).value == 127.654321
+    assert ws.cell(row=r2, column=col["현장사진 촬영시각"]).value == "2026-10-21 09:30"
+    assert ws.cell(row=r3, column=col["현장사진 위도"]).value is None             # 틀린 위치는 빈칸
+
+    import fitz
+    pdf = fitz.open(stream=c.get(f"/api/forms/{fid}/pdf").content, filetype="pdf")
+    texts = [p.get_text() for p in pdf]
+    assert any("37.123456, 127.654321" in t and "2026-10-21 09:30" in t for t in texts)
+    assert sum(len(p.get_images()) for p in pdf) == 2
+
+
+def test_review_saved_template_lists_groups_and_option_sets(cloud):
+    """저장된 템플릿 → 검토 화면(from_template) → 목록에서 고르기·표 열 목록·칸 묶기 → 양식 정의. 원래 템플릿은 그대로,
+    고친 결과는 '… · 디지털 입력' 템플릿으로. 📋 목록은 이 PC 에 저장·삭제."""
+    c = TestClient(app_main.app)
+    r = c.post("/api/forms/auto/from_template", json={"template": "시험양식"})
+    assert r.status_code == 200, r.text
+    a = r.json()
+    assert a["name"] == "시험양식 · 디지털 입력" and a["pages"] and len(a["boxes"]) == len(BOXES)
+    assert c.post("/api/forms/auto/from_template", json={"template": "없음"}).status_code == 404
+    bx = {b["field"]: b for b in a["boxes"]}
+    bx["조사지역"]["form"] = {"type": "choice", "display": "list", "options": ["갯벌", "습지", "하천"], "other": "직접 입력"}
+    bx["관찰표"]["form"] = {"col_opts": {"행동": ["채식", "휴식", "비행"], "없는 열": ["x"]}}
+    # 개체수·야간조사 두 칸을 '하나만 고르기'로 묶음(검토 화면 groupSelected 와 같은 모양)
+    lead, mem = bx["개체수"], bx["야간조사"]
+    marks = [{"label": "많음", "x0": lead["x0"], "y0": lead["y0"], "x1": lead["x1"], "y1": lead["y1"], "cell": True},
+             {"label": "적음", "x0": mem["x0"], "y0": mem["y0"], "x1": mem["x1"], "y1": mem["y1"], "cell": True}]
+    lead.update(mode="text", x1=mem["x1"], form={"type": "choice", "label": "규모", "options": ["많음", "적음"], "marks": marks, "group_of": []})
+    mem["form"] = {"skip": True, "grouped": 2}
+    r = c.post("/api/forms/auto/publish", json={"doc_id": a["doc_id"], "name": a["name"], "boxes": a["boxes"], "title": "검토 시험"})
+    assert r.status_code == 200, r.text
+    assert r.json()["template"] == "시험양식 · 디지털 입력"
+    d = r.json()["form"]["definition"]
+    by = {f["key"]: f for f in d["fields"]}
+    assert by["조사지역"]["type"] == "choice" and by["조사지역"]["display"] == "list" and by["조사지역"]["other"] == "직접 입력"
+    assert by["관찰표"]["col_opts"] == {"행동": ["채식", "휴식", "비행"]}           # 없는 열은 뺀다
+    assert by["개체수"]["type"] == "choice" and by["개체수"]["label"] == "규모" and by["개체수"]["options"] == ["많음", "적음"]
+    assert "야간조사" not in by                                                    # 묶음에 들어간 칸은 따로 없다
+    it = d["view"]["items"]["개체수"]
+    assert [m["label"] for m in it["marks"]] == ["많음", "적음"]
+    assert not app_main._TEMPLATES.get("시험양식")["boxes"][1].get("form")         # 원래 템플릿(일괄 판독용)은 그대로
+    # 디지털 입력용 템플릿(origin=auto)을 다시 검토 — 같은 이름에 덮고, 양식 PDF(쪽 그림)도 그대로
+    r2 = c.post("/api/forms/auto/from_template", json={"template": "시험양식 · 디지털 입력"}).json()
+    assert r2["name"] == "시험양식 · 디지털 입력"
+    r2b = {b["field"]: b for b in r2["boxes"]}
+    assert r2b["개체수"]["form"]["marks"] and r2b["야간조사"]["form"].get("grouped") is not None   # 묶음이 남아 있다
+    r = c.post("/api/forms/auto/publish", json={"doc_id": r2["doc_id"], "name": r2["name"], "boxes": r2["boxes"], "title": "다시 검토"})
+    assert r.status_code == 200, r.text
+    assert r.json()["template"] == "시험양식 · 디지털 입력" and r.json()["form"]["has_pdf"]
+    assert r.json()["form"]["definition"].get("view")                          # 조사표 보며 입력(쪽 그림)도 그대로
+    # 📋 목록 저장·불러오기·지우기
+    assert c.get("/api/forms/option_sets").json()["sets"] == []
+    assert c.post("/api/forms/option_sets", json={"name": "", "options": ["a"]}).status_code == 400
+    s = c.post("/api/forms/option_sets", json={"name": " 조사 방법 ", "options": ["도보", "차량", "도보", " "]}).json()["sets"]
+    assert s == [{"name": "조사 방법", "options": ["도보", "차량"]}]
+    assert c.get("/api/forms/option_sets").json()["sets"] == s
+    assert c.post("/api/forms/option_sets", json={"name": "조사 방법", "options": []}).json()["sets"] == []
+
+
+def test_sync_refetches_photos_that_failed_to_download(cloud):
+    """가져오는 중 사진 내려받기가 끊기면 그 칸이 빈 채로 남던 문제 — 다음 가져오기에서 다시 받는다."""
+    c = TestClient(app_main.app)
+    origin, reg = cloud["origin"], cloud["registry"]
+    fid, wk = _publish(c)
+    jpg = _jpeg()
+    for i in range(1, 4):
+        assert _phone_submit(origin, fid, wk, _entry(i, photos={"현장사진": _data_url(jpg)}))[0] == 201
+    _Cloud.photo_fail = 2                                              # 첫 두 장이 끊김
+    r = forms.sync(reg, forms.CloudClient(origin), fid)
+    assert r["new"] == 3 and r["photos_fixed"] == 0                    # 방금 실패한 사진은 바로 다시 묻지 않는다
+    assert [bool(e["photos"]["현장사진"]) for e in reg.load_entries(fid)] == [False, False, True]
+    r = forms.sync(reg, forms.CloudClient(origin), fid)
+    assert r["new"] == 0 and r["photos_fixed"] == 2
+    ents = reg.load_entries(fid)
+    assert all(e["photos"]["현장사진"] for e in ents)
+    assert len(list((reg.root / fid / "photos").iterdir())) == 3
+    assert all((reg.root / fid / e["photos"]["현장사진"]).read_bytes() == jpg for e in ents)
+
+    # 신호가 계속 없으면 첫 실패에서 멈춘다(가져오기마다 시간 제한만큼 기다리지 않게)
+    for i in (4, 5, 6):
+        assert _phone_submit(origin, fid, wk, _entry(i, photos={"현장사진": _data_url(jpg)}))[0] == 201
+    _Cloud.photo_fail = 3
+    forms.sync(reg, forms.CloudClient(origin), fid)                    # 세 장 모두 실패
+    _Cloud.photo_fail, _Cloud.photo_gets = 100, 0
+    r = forms.sync(reg, forms.CloudClient(origin), fid)
+    assert r["photos_fixed"] == 0 and _Cloud.photo_gets == 1
+
+    # 웹에도 없는 사진(404)은 적어 두고 다시 묻지 않는다 — 나머지는 받는다
+    del _Cloud.forms[fid]["photos"][("entry0000000005", "현장사진")]
+    _Cloud.photo_fail, _Cloud.photo_gets = 0, 0
+    r = forms.sync(reg, forms.CloudClient(origin), fid)
+    assert r["photos_fixed"] == 2 and _Cloud.photo_gets == 3
+    e5 = next(e for e in reg.load_entries(fid) if e["id"] == "entry0000000005")
+    assert e5["photos"]["현장사진"] == "" and e5["photo_gone"] == ["현장사진"]
+    _Cloud.photo_gets = 0
+    assert forms.sync(reg, forms.CloudClient(origin), fid)["photos_fixed"] == 0 and _Cloud.photo_gets == 0
+    assert c.get(f"/api/forms/{fid}/entries").status_code == 200       # 표시·내보내기가 새 칸(photo_gone)에 걸리지 않는다
+    assert c.get(f"/api/forms/{fid}/excel").status_code == 200
 
 
 def test_registry_writes_survive_contention_and_locked_files(tmp_path, monkeypatch):

@@ -184,3 +184,72 @@ def test_apply_with_table_box_makes_row_per_line(tmp_path, monkeypatch):
     gs = app_main._PDF_APPLY["groups"]
     g = gs[0] if isinstance(gs, list) else next(iter(gs.values()))
     assert "관리 하천명" in g["fields"] and "표" not in g["fields"]   # 표 열이 엑셀 열이 된다
+
+
+# ---- 큰 표 안에 든 목록 표(조사표 한 쪽이 선으로 이어져 표 하나로 잡힐 때) — SCE 연계 어류 현장 조사표 모양
+def _draw_survey_with_list(path: Path, filled: bool = True):
+    """위: 라벨|값|라벨|값 정보 칸 3줄, 아래: No.|종명|개체수|비고 를 좌우로 두 번(1~5, 6~10) — 모두 한 테두리 안."""
+    doc = fitz.open()
+    page = doc.new_page(width=595, height=842)
+    font = fitz.Font("cjk")
+    tw = fitz.TextWriter(page.rect)
+    X0, X1 = 60, 540
+    xs_info = [60, 140, 300, 380, 540]
+    xs_list = [60, 90, 190, 240, 300, 330, 430, 480, 540]
+    y = 100
+    info = [("대권역", "한강권역", "보 명칭", "가온보"), ("하천명", "가온천", "관리 기관", "가온시"), ("조사기관", "가상연구소", "조사일시", "2026-06-17")]
+    for row in info:
+        for k in range(4):
+            page.draw_rect(fitz.Rect(xs_info[k], y, xs_info[k + 1], y + 22), width=0.8)
+            tw.append((xs_info[k] + 4, y + 15), row[k], font=font, fontsize=9)
+        y += 22
+    head = ["No.", "종명", "개체수", "비고"] * 2
+    vals = {1: ("붕어", "2"), 2: ("잉어", "5"), 3: ("피라미", "32")} if filled else {}
+    for r in range(6):
+        for k in range(8):
+            page.draw_rect(fitz.Rect(xs_list[k], y, xs_list[k + 1], y + 20), width=0.8)
+        if r == 0:
+            for k, h in enumerate(head):
+                tw.append((xs_list[k] + 4, y + 14), h, font=font, fontsize=9)
+        else:
+            tw.append((xs_list[0] + 4, y + 14), str(r), font=font, fontsize=9)
+            tw.append((xs_list[4] + 4, y + 14), str(r + 5), font=font, fontsize=9)
+            if r in vals:
+                tw.append((xs_list[1] + 4, y + 14), vals[r][0], font=font, fontsize=9)
+                tw.append((xs_list[2] + 4, y + 14), vals[r][1], font=font, fontsize=9)
+        y += 20
+    page.draw_rect(fitz.Rect(X0, 100, X1, y), width=1.2)
+    tw.write_text(page)
+    doc.save(str(path))
+    doc.close()
+    return xs_list
+
+
+def test_embedded_side_by_side_lists_in_one_big_table(tmp_path):
+    """선으로 이어진 한 쪽 표 안의 좌우 목록 — 목록마다 표 박스, 번호 열은 빼고, 이름은 머리글·번호로."""
+    import app.main as app_main
+    for filled in (True, False):
+        p = tmp_path / f"survey_{filled}.pdf"
+        xs = _draw_survey_with_list(p, filled)
+        d = read_pdf(str(p), ocr_scanned=False)
+        tb = suggest_table_boxes(str(p), d.pages[0])
+        assert [t["field"] for t in tb] == ["종명 목록 1~5", "종명 목록 6~10"], filled
+        assert all(t["columns"] == ["종명", "개체수", "비고"] for t in tb)
+        assert abs(tb[0]["x0"] - xs[1]) < 3 and abs(tb[1]["x0"] - xs[5]) < 3          # 인쇄된 번호 열(No.)은 뺀다
+        assert tb[0]["form"]["hint"] == "번호 1~5"
+    boxes = app_main._suggest_all(d, str(p))
+    assert not [b for b in boxes if b.get("mode") != "table" and 166 <= (b["y0"] + b["y1"]) / 2 <= 280 and b["x0"] < 300]  # 목록 칸은 표 안으로
+    info = [b for b in boxes if b.get("mode") not in ("table", "title") and (b["y0"] + b["y1"]) / 2 < 166]
+    assert len(info) >= 4                                                                # 위 정보 칸은 그대로 칸 박스(표로 묶지 않음)
+
+
+def test_embedded_lists_ignore_label_value_grids():
+    """라벨|값|라벨|값 이 줄마다 되풀이되는 서식(번호 열 없음, 데이터 칸에 라벨)은 목록 표가 아니다."""
+    from core.pdf_reader import Cell
+    from core.table_rows import embedded_lists
+    cells = []
+    rows = [("조사지역", "", "조사일자", ""), ("조사자", "", "날씨", ""), ("시작 시각", "", "종료 시각", ""), ("조사 기관", "", "확인자", "")]
+    for r, row in enumerate(rows):
+        for k, t in enumerate(row):
+            cells.append(Cell(60 + 120 * k, 100 + 24 * r, 180 + 120 * k, 124 + 24 * r, t))
+    assert embedded_lists(cells) == []

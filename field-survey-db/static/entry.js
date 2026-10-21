@@ -51,15 +51,38 @@ $("publishBtn").addEventListener("click", async () => {
 let AUTO = null;          // {doc_id, title, name, pages, boxes}
 const TYPE_OPTS = [
   ["text", "글(한 줄)"], ["long", "긴 글"], ["number", "숫자"], ["date", "날짜"], ["time", "시각"],
-  ["datetime", "날짜·시각"], ["choice", "고르기(하나)"], ["multi", "고르기(여러 개)"],
+  ["datetime", "날짜·시각"], ["choice", "고르기(하나)"], ["multi", "고르기(여러 개)"], ["list", "목록에서 고르기"],
 ];
+const CHOICE_T = new Set(["choice", "multi", "list"]);
 const FIXED = { title: "제목(머리글)", table: "표(여러 행)", image: "사진", check: "체크" };
+// 📋 목록 불러오기 — 자주 쓰는 선택지(기본) + 이 PC 에 저장한 목록(/api/forms/option_sets)
+const BUILTIN_SETS = [
+  { name: "날씨", options: ["맑음", "구름 조금", "구름 많음", "흐림", "비", "눈", "안개"] },
+  { name: "풍향(8방위)", options: ["북", "북동", "동", "남동", "남", "남서", "서", "북서"] },
+  { name: "바람 세기", options: ["없음", "약함", "보통", "강함"] },
+  { name: "예 / 아니오", options: ["예", "아니오"] },
+  { name: "상 / 중 / 하", options: ["상", "중", "하"] },
+  { name: "많음 / 보통 / 적음", options: ["많음", "보통", "적음"] },
+];
+let OPTION_SETS = [];
+const GROUP_SEL = new Set();          // '묶기'로 고른 행(박스 번호)
+async function loadOptionSets() { try { OPTION_SETS = (await api("/api/forms/option_sets")).sets || []; } catch (e) { OPTION_SETS = []; } }
+function allSets() { return BUILTIN_SETS.concat(OPTION_SETS.map((s) => ({ ...s, mine: true }))); }
+function presetSelect() {
+  return `<select data-k="preset" class="preset" title="자주 쓰는 목록에서 선택지를 채웁니다"><option value="">📋 목록 불러오기…</option>`
+    + allSets().map((s, i) => `<option value="${i}">${esc(s.name)}${s.mine ? " (저장한 목록)" : ""} — ${esc(s.options.slice(0, 4).join(", "))}${s.options.length > 4 ? " …" : ""}</option>`).join("")
+    + `</select>`;
+}
 
 function boxType(b) {
   const f = b.form || {};
-  if (f.type === "choice") return f.multiple ? "multi" : "choice";
+  if (f.type === "choice") return f.multiple ? "multi" : (f.display === "list" ? "list" : "choice");
   if ((f.type || "text") === "text" && f.multiline) return "long";
   return f.type || (b.mode === "number" ? "number" : "text");
+}
+function optLabel(b) {                // 칸을 묶을 때 그 칸의 선택지 이름
+  const f = b.form || {};
+  return String(f.label || (b.use_anchor && b.anchor && b.anchor.label) || String(b.field || "").replace(/^P\d+_/, "") || "선택지").trim();
 }
 function boxLabel(b) {
   const f = b.form || {};
@@ -81,6 +104,7 @@ async function analyze(file) {
   try {
     const fd = new FormData(); fd.append("file", file);
     AUTO = await api("/api/forms/auto/analyze", { method: "POST", body: fd });
+    GROUP_SEL.clear();
     if (!$("titleInput").value.trim() && AUTO.title) $("titleInput").value = AUTO.title;
     // 작성된·스캔 조사표는 칸 이름이 틀리기 쉬워 '검토 없이'를 골랐어도 검토 화면을 먼저 보여 준다
     if ($("autoSkipReview").checked && !AUTO.filled_sample && !AUTO.scanned) { hideOverlay(); await autoPublish(); return; }
@@ -125,36 +149,129 @@ function renderReview() {
   // 항목 표
   const rows = AUTO.boxes.map((b, i) => {
     const f = b.form || {}, on = !f.skip, fixed = FIXED[b.mode];
+    const lead = f.grouped !== undefined ? (AUTO.boxes.find((x) => x.field === f.grouped && (x.form || {}).group_of) || { field: f.grouped }) : null;   // 다른 칸의 묶음에 들어간 칸
     let typeCell, detail = "";
-    if (fixed) {
+    if (lead) {
+      typeCell = `<span class="fixed grp">묶음 ‘${esc(boxLabel(lead))}’ 의 선택지</span>`;
+      detail = `<span class="tag">선택지 이름: ${esc(optLabel(b))}</span>`;
+    } else if (f.group_of) {                 // 칸을 묶은 '하나만 고르기'
+      typeCell = `<span class="fixed grp">하나만 고르기(칸 묶음)</span>`;
+      detail = `<input type="text" class="opt" data-k="options" placeholder="선택지 (쉼표로 구분)" value="${esc((f.options || []).join(", "))}" title="묶은 칸 순서대로의 선택지 이름">`
+        + `<div class="opt-row"><span class="tag" title="PDF 에서 고른 칸에 √">칸 ${(f.marks || []).length}개 · 고른 칸에 √</span>`
+        + `<button type="button" class="mini-btn" data-k="ungroup">묶음 풀기</button></div>`
+        + `<input type="text" class="opt" data-k="hint" placeholder="안내 문구(선택)" value="${esc(f.hint || "")}">`;
+    } else if (fixed) {
       typeCell = `<span class="fixed">${fixed}</span>`;
-      if (b.mode === "table") detail = (b.columns || []).map((c) => `<span class="tag">${esc(c)}${(f.col_types || {})[c] === "number" ? " · 숫자" : ""}</span>`).join("");
+      if (b.mode === "table") {
+        const cols = b.columns || [], co = f.col_opts || {};
+        detail = cols.map((c) => `<span class="tag">${esc(c)}${(f.col_types || {})[c] === "number" ? " · 숫자" : ""}${(co[c] || []).length ? ` · 목록 ${co[c].length}` : ""}</span>`).join("")
+          + `<details class="colopts"${Object.keys(co).length ? " open" : ""}><summary>열마다 목록 정하기(그 열은 정해 둔 값에서 고름)</summary>`
+          + cols.map((c) => `<div class="colopt"><span title="${esc(c)}">${esc(c)}</span><input type="text" data-k="colopt" data-col="${esc(c)}" placeholder="쉼표로 구분 — 비우면 자유 입력" value="${esc((co[c] || []).join(", "))}"></div>`).join("")
+          + `</details>`;
+      }
       if (b.mode === "check" && f.group) detail = `<span class="tag">묶음: ${esc(f.group)}</span>`;
     } else {
-      const t = boxType(b);
+      const t = boxType(b), ch = CHOICE_T.has(t), marks = (f.marks || []).length;
       typeCell = `<select data-k="type">${TYPE_OPTS.map(([v, l]) => `<option value="${v}"${v === t ? " selected" : ""}>${l}</option>`).join("")}</select>`;
-      detail = `<input type="text" class="opt" data-k="options" placeholder="선택지 (쉼표로 구분)" value="${esc((f.options || []).join(", "))}"${t === "choice" || t === "multi" ? "" : " hidden"}>`
+      detail = `<input type="text" class="opt" data-k="options" placeholder="선택지 (쉼표로 구분)" value="${esc((f.options || []).join(", "))}"${ch ? "" : " hidden"}>`
+        + (ch ? `<div class="opt-row">${marks ? "" : presetSelect()}`
+              + `<button type="button" class="mini-btn" data-k="saveset" title="이 선택지를 목록으로 저장해 다른 칸·양식에서 불러옵니다">목록 저장</button>`
+              + `<label class="chk-inline" title="목록에 없는 값은 직접 적을 수 있게"><input type="checkbox" data-k="other"${f.other ? " checked" : ""}> 직접 입력도 받기</label></div>` : "")
         + `<input type="text" class="opt" data-k="hint" placeholder="안내 문구(선택)" value="${esc(f.hint || "")}">`
-        + ((f.marks || []).length ? `<span class="tag" title="PDF 에서 고른 선택지 네모에 √">□ 선택지 ${f.marks.length}개 · PDF 에 √</span>` : "")
+        + (marks ? `<span class="tag" title="PDF 에서 고른 선택지 네모에 √">□ 선택지 ${marks}개 · PDF 에 √</span>` : "")
         + (f.show_if ? `<span class="tag">‘${esc(f.show_if.value)}’ 고를 때만 보임</span>` : "")
         + (f.unit ? `<span class="tag">단위 ${esc(f.unit)}</span>` : "");
     }
-    const req = b.mode === "title" || b.mode === "check" ? "" : `<input type="checkbox" data-k="required"${f.required ? " checked" : ""} title="필수">`;
-    return `<tr data-i="${i}" class="${on ? "" : "off"}">
-      <td><input type="checkbox" data-k="on"${on ? " checked" : ""} title="입력 양식에 넣기"></td>
+    const req = b.mode === "title" || b.mode === "check" || lead ? "" : `<input type="checkbox" data-k="required"${f.required ? " checked" : ""} title="필수">`;
+    const canGroup = on && !lead && !f.group_of && !["title", "table", "image"].includes(b.mode);
+    const sel = canGroup ? `<input type="checkbox" data-k="sel"${GROUP_SEL.has(i) ? " checked" : ""} title="묶을 칸으로 고르기">` : "";
+    return `<tr data-i="${i}" class="${on ? "" : "off"}${GROUP_SEL.has(i) ? " picked" : ""}">
+      <td class="sel">${sel}</td>
+      <td><input type="checkbox" data-k="on"${on ? " checked" : ""}${lead ? " disabled" : ""} title="${lead ? "묶음에 들어간 칸 — 묶음을 풀면 다시 넣을 수 있습니다" : "입력 양식에 넣기"}"></td>
       <td class="num">${b.order || i + 1}</td>
-      <td><input type="text" data-k="label" value="${esc(b.mode === "title" ? (f.label || AUTO.title || "제목") : boxLabel(b))}"></td>
+      <td><input type="text" data-k="label" value="${esc(b.mode === "title" ? (f.label || AUTO.title || "제목") : boxLabel(b))}"${lead ? " disabled" : ""}></td>
       <td>${typeCell}</td><td style="text-align:center">${req}</td><td>${detail}</td></tr>`;
   });
-  $("rvTable").innerHTML = `<thead><tr><th>넣기</th><th>#</th><th>항목 이름</th><th>유형</th><th>필수</th><th>선택지 · 안내</th></tr></thead><tbody>${rows.join("")}</tbody>`;
+  $("rvTable").innerHTML = `<thead><tr><th title="여러 칸 중 하나만 고르게 묶을 칸">묶기</th><th>넣기</th><th>#</th><th>항목 이름</th><th>유형</th><th>필수</th><th>선택지 · 안내</th></tr></thead><tbody>${rows.join("")}</tbody>`;
   $("rvTable").querySelectorAll("tr[data-i]").forEach((tr) => {
     const i = +tr.dataset.i;
     tr.addEventListener("mouseenter", () => hot(i, true)); tr.addEventListener("mouseleave", () => hot(i, false));
     tr.addEventListener("input", (e) => onReviewEdit(i, tr, e.target));
     tr.addEventListener("change", (e) => onReviewEdit(i, tr, e.target));
+    tr.addEventListener("click", (e) => { const k = e.target.dataset && e.target.dataset.k; if (k === "ungroup") ungroup(i); else if (k === "saveset") saveSet(i); });
   });
-  syncBoxes();
+  syncBoxes(); groupState();
 }
+
+function groupState() {
+  const n = GROUP_SEL.size;
+  $("rvGroupBtn").disabled = n < 2;
+  $("rvGroupBtn").textContent = n >= 2 ? `☑ 고른 칸 ${n}개를 ‘하나만 고르기’로 묶기` : "☑ 고른 칸을 ‘하나만 고르기’로 묶기";
+}
+function commonName(ms) {                // 묶음 이름 짐작 — 체크 칸의 묶음 이름 → 이름의 같은 앞부분
+  const g = (ms[0].form || {}).group;
+  if (g && ms.every((b) => (b.form || {}).group === g)) return g;
+  const names = ms.map((b) => String(b.field || "").replace(/^P\d+_/, ""));
+  let p = names[0] || "";
+  for (const s of names) while (p && !s.startsWith(p)) p = p.slice(0, -1);
+  p = p.replace(/[\s_·:(-]+$/, "");
+  return p.length >= 2 ? p : "";
+}
+function groupSelected() {
+  const idx = [...GROUP_SEL].sort((a, b) => a - b);
+  if (idx.length < 2) return;
+  const ms = idx.map((i) => AUTO.boxes[i]);
+  if (new Set(ms.map((b) => b.page)).size > 1) { alert("같은 쪽에 있는 칸만 묶을 수 있습니다."); return; }
+  const labels = [];
+  for (const b of ms) { const base = optLabel(b); let l = base, n = 2; while (labels.includes(l)) l = `${base} (${n++})`; labels.push(l); }
+  const name = prompt(`묶은 항목의 이름(조사자에게 보이는 이름)을 적으세요.\n이 칸들 중 하나만 고를 수 있습니다: ${labels.join(" · ")}`, commonName(ms));
+  if (name === null) return;
+  const lead = ms[0], li = idx[0], label = name.trim() || labels.join("·");
+  // 묶은 항목의 기록 이름(엑셀 열 이름)은 묶음 이름 — 다른 칸과 겹치면 '(2)'
+  const taken = new Set(AUTO.boxes.filter((b) => b !== lead).map((b) => b.field));
+  let key = label.replace(/\s+/g, " ").slice(0, 60), n = 2;
+  while (taken.has(key)) key = `${label} (${n++})`;
+  const saved = ms.map((b) => ({ field: b.field, mode: b.mode, use_anchor: b.use_anchor, x0: b.x0, y0: b.y0, x1: b.x1, y1: b.y1, form: JSON.parse(JSON.stringify(b.form || {})) }));
+  const oldKey = lead.field;
+  lead.form = { type: "choice", label, options: labels, multiple: false,
+                required: ms.some((b) => !!(b.form || {}).required),
+                marks: ms.map((b, j) => ({ label: labels[j], x0: b.x0, y0: b.y0, x1: b.x1, y1: b.y1, cell: true })), group_of: saved };
+  lead.field = key; lead.use_anchor = false;
+  lead.mode = "text";                    // 체크 칸이었어도 묶은 항목은 고르기(PDF 는 고른 칸에 √)
+  lead.x0 = Math.min(...ms.map((b) => b.x0)); lead.y0 = Math.min(...ms.map((b) => b.y0));
+  lead.x1 = Math.max(...ms.map((b) => b.x1)); lead.y1 = Math.max(...ms.map((b) => b.y1));
+  for (const b of ms.slice(1)) b.form = { ...(b.form || {}), skip: true, grouped: key };
+  AUTO.boxes.forEach((x) => { const si = (x.form || {}).show_if; if (si && si.field === oldKey) si.field = key; });
+  GROUP_SEL.clear();
+  renderReview();
+  const r = $("rvTable").querySelector(`tr[data-i="${li}"]`); if (r) r.scrollIntoView({ block: "center", behavior: "smooth" });
+}
+function ungroup(i) {
+  const lead = AUTO.boxes[i]; if (!lead) return;
+  const saved = (lead.form || {}).group_of || [], key = lead.field;
+  const members = AUTO.boxes.filter((x) => x !== lead && (x.form || {}).grouped === key);
+  saved.forEach((s, j) => {                 // 첫 칸 = 묶음 항목 자신, 나머지 = 묶음에 들어간 칸(칸 이름으로 찾는다)
+    const b = j === 0 ? lead : (members.find((x) => x.field === s.field) || null);
+    if (!b) return;
+    Object.assign(b, { field: s.field, mode: s.mode, use_anchor: s.use_anchor, x0: s.x0, y0: s.y0, x1: s.x1, y1: s.y1 }); b.form = s.form;
+  });
+  for (const x of members) if ((x.form || {}).grouped === key) { delete x.form.grouped; delete x.form.skip; }   // 저장된 모양이 없는 칸도 풀어 둔다
+  AUTO.boxes.forEach((x) => { const si = (x.form || {}).show_if; if (si && si.field === key && saved[0]) si.field = saved[0].field; });
+  renderReview();
+}
+async function saveSet(i) {
+  const f = AUTO.boxes[i].form || {}, opts = (f.options || []).filter(Boolean);
+  if (!opts.length) { alert("저장할 선택지를 먼저 적으세요."); return; }
+  const name = prompt(`이 선택지를 어떤 이름의 목록으로 저장할까요? (같은 이름이면 바꿔 저장)\n${opts.join(", ")}`, boxLabel(AUTO.boxes[i]));
+  if (!name || !name.trim()) return;
+  try {
+    const d = await api("/api/forms/option_sets", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: name.trim(), options: opts }) });
+    OPTION_SETS = d.sets || [];
+    renderReview();
+    $("autoMsg").textContent = `목록 ‘${name.trim()}’ 을 저장했습니다 — 📋 목록 불러오기에서 고를 수 있습니다.`;
+  } catch (e) { alert("저장하지 못했습니다: " + e.message); }
+}
+$("rvGroupBtn").addEventListener("click", groupSelected);
 
 function hot(i, on) {
   const d = $("rvPages").querySelector(`.rv-box[data-i="${i}"]`), r = $("rvTable").querySelector(`tr[data-i="${i}"]`);
@@ -167,7 +284,27 @@ function syncBoxes() {
 
 function onReviewEdit(i, tr, el) {
   const b = AUTO.boxes[i]; const f = (b.form = b.form || {}); const k = el.dataset.k;
-  if (k === "on") { if (el.checked) delete f.skip; else f.skip = true; tr.classList.toggle("off", !el.checked); syncBoxes(); }
+  if (k === "sel") { if (el.checked) GROUP_SEL.add(i); else GROUP_SEL.delete(i); tr.classList.toggle("picked", el.checked); groupState(); return; }
+  if (k === "preset") {                                // 📋 목록 불러오기 → 선택지 채우기(글 칸이면 '목록에서 고르기'로)
+    const s = allSets()[+el.value]; if (!s) return;
+    f.options = s.options.slice();
+    if (f.type !== "choice") { f.type = "choice"; f.multiple = false; f.display = "list"; f.multiline = false; b.mode = b.mode === "number" ? "text" : b.mode; }
+    renderReview(); return;
+  }
+  if (k === "other") { if (el.checked) f.other = f.other || "직접 입력"; else delete f.other; return; }
+  if (k === "colopt") {                                // 표 열의 목록
+    const col = el.dataset.col, list = el.value.split(/[,，、]/).map((s) => s.trim()).filter(Boolean);
+    f.col_opts = f.col_opts || {};
+    if (list.length) f.col_opts[col] = list; else delete f.col_opts[col];
+    if (!Object.keys(f.col_opts).length) delete f.col_opts;
+    if (el.type === "text" && document.activeElement === el) return;   // 쓰는 중에는 다시 그리지 않는다(초점 유지)
+    return;
+  }
+  if (k === "on") {
+    if (el.checked) delete f.skip; else f.skip = true;
+    tr.classList.toggle("off", !el.checked); syncBoxes();
+    const s = tr.querySelector('[data-k="sel"]'); if (s) { s.disabled = !el.checked; if (!el.checked) { s.checked = false; GROUP_SEL.delete(i); tr.classList.remove("picked"); groupState(); } }
+  }
   else if (k === "label") f.label = el.value.trim();
   else if (k === "required") f.required = el.checked;
   else if (k === "hint") f.hint = el.value.trim();
@@ -182,19 +319,22 @@ function onReviewEdit(i, tr, el) {
     });
   }
   else if (k === "type") {
-    const t = el.value;
-    f.type = t === "long" ? "text" : t === "multi" ? "choice" : t;
+    const t = el.value, wasChoice = f.type === "choice";
+    f.type = t === "long" ? "text" : (t === "multi" || t === "list") ? "choice" : t;
     f.multiline = t === "long";
     f.multiple = t === "multi";
-    if (f.type !== "choice") delete f.marks;            // 고르기가 아니면 PDF 의 √ 자리도 쓰지 않는다
+    if (t === "list") f.display = "list"; else delete f.display;   // 목록에서 고르기 — 드롭다운(정해 둔 값만)
+    if (f.type !== "choice") { delete f.marks; delete f.other; }   // 고르기가 아니면 PDF 의 √ 자리도 쓰지 않는다
     if (f.type === "choice" && !(f.options || []).length) f.options = [];
     b.mode = f.type === "number" ? "number" : (b.mode === "number" ? "text" : b.mode);
-    tr.querySelector('[data-k="options"]').hidden = f.type !== "choice";
-    if (f.type === "choice") tr.querySelector('[data-k="options"]').focus();
-    else if (AUTO.boxes.some((x) => ((x.form || {}).show_if || {}).field === b.field)) {
+    if (f.type !== "choice" && AUTO.boxes.some((x) => ((x.form || {}).show_if || {}).field === b.field)) {
       // 고르기가 아니게 되면 '기타를 고를 때만 보이는' 항목은 늘 보이게
       AUTO.boxes.forEach((x) => { if (((x.form || {}).show_if || {}).field === b.field) delete x.form.show_if; });
+    }
+    if (wasChoice !== (f.type === "choice") || f.type === "choice") {   // 선택지·목록 단추를 보이거나 숨긴다
       renderReview();
+      const o = $("rvTable").querySelector(`tr[data-i="${i}"] [data-k="options"]`);
+      if (f.type === "choice" && o && !o.value) o.focus();
     }
   }
 }
@@ -220,8 +360,25 @@ async function autoPublish() {
     loadTemplates();
   } finally { hideOverlay(); }
 }
-function resetAuto() { AUTO = null; $("autoReview").hidden = true; drop.hidden = false; $("rvPages").innerHTML = ""; $("rvTable").innerHTML = ""; }
+function resetAuto() { AUTO = null; GROUP_SEL.clear(); $("autoReview").hidden = true; drop.hidden = false; $("rvPages").innerHTML = ""; $("rvTable").innerHTML = ""; }
 $("autoPublishBtn").addEventListener("click", autoPublish);
+// 저장된 템플릿 → 같은 검토 화면(목록에서 고르기·칸 묶기·필수를 정하고 만들기)
+$("reviewTplBtn").addEventListener("click", async () => {
+  const template = $("tplSel").value;
+  if (!template) { alert("템플릿을 고르세요."); return; }
+  $("publishMsg").textContent = ""; $("autoMsg").textContent = "";
+  showOverlay("템플릿을 불러오는 중…");
+  try {
+    AUTO = await api("/api/forms/auto/from_template", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ template }) });
+    GROUP_SEL.clear();
+    if (!$("titleInput").value.trim() && AUTO.title) $("titleInput").value = AUTO.title;
+    renderReview();
+    $("autoReview").hidden = false; drop.hidden = true;
+    $("autoReview").scrollIntoView({ behavior: "smooth", block: "start" });
+  } catch (e) {
+    $("publishMsg").textContent = "검토 화면을 열지 못했습니다: " + e.message;
+  } finally { hideOverlay(); }
+});
 $("autoCancelBtn").addEventListener("click", () => { resetAuto(); $("autoMsg").textContent = ""; });
 
 // ---- 2. 만든 양식 목록·공유
@@ -540,8 +697,10 @@ async function refreshEntries(sync) {
 function cellValue(f, e) {
   const v = (e.values || {})[f.key];
   if (f.type === "image") {
-    const url = (e.photos || {})[f.key];
-    return url ? `<a href="${esc(url)}" target="_blank" rel="noopener"><img class="thumb" src="${esc(url)}" alt="사진"></a>` : "";
+    const url = (e.photos || {})[f.key], g = (e.photo_gps || {})[f.key];
+    const where = g && typeof g.lat === "number" && typeof g.lon === "number"
+      ? `<div class="pgps" title="사진의 촬영 위치(EXIF GPS)">📍 ${g.lat.toFixed(5)}, ${g.lon.toFixed(5)}${g.t ? " · " + esc(g.t) : ""}</div>` : "";
+    return url ? `<a href="${esc(url)}" target="_blank" rel="noopener"><img class="thumb" src="${esc(url)}" alt="사진"></a>${where}` : "";
   }
   if (f.type === "check") return v === true ? "☑" : "";
   if (Array.isArray(v) && f.type !== "table") return esc(v.join(", "));
@@ -633,3 +792,4 @@ document.addEventListener("visibilitychange", () => { if (document.visibilitySta
 
 loadTemplates();
 loadForms();
+loadOptionSets();

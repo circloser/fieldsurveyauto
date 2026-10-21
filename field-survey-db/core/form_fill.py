@@ -121,6 +121,75 @@ def _draw_check(page, font, rect) -> None:
     tw.write_text(page)
 
 
+_MARK_CHARS = set("√✓✔VvOo○●◯xX✗✘")
+_CHECKS = set("√✓✔")
+_FILLED_SQ = set("■☑☒▣◼◾")
+
+
+def _clear_marks(page, rect, chars=None) -> None:
+    """칸 안의 표시 글자(√·V·O…)만 흰색으로(작성 예시에 찍힌 표시) — 인쇄된 라벨 글자는 남긴다."""
+    import fitz
+    chars = chars or _MARK_CHARS
+    for w in page.get_text("words", clip=rect):
+        t = str(w[4] or "")
+        if t and set(t) <= chars:
+            page.draw_rect(fitz.Rect(w[0] - 0.5, w[1] - 0.5, w[2] + 0.5, w[3] + 0.5), color=None, fill=(1, 1, 1), overlay=True)
+
+
+def _unfill_squares(page, rect) -> None:
+    """칠한 글자 네모(■ 등 — 작성 예시의 '고름')를 빈 네모로 — 고른 것처럼 보이지 않게."""
+    import fitz
+    for w in page.get_text("words", clip=rect):
+        t = str(w[4] or "")
+        if t and set(t) <= _FILLED_SQ:
+            b = fitz.Rect(w[0], w[1], w[2], w[3])
+            side = min(b.width / max(1, len(t)), b.height) * 0.8
+            page.draw_rect(fitz.Rect(b.x0 - 0.5, b.y0 - 0.5, b.x1 + 0.5, b.y1 + 0.5), color=None, fill=(1, 1, 1), overlay=True)
+            cx, cy = b.x0 + b.width / (2 * max(1, len(t))), (b.y0 + b.y1) / 2
+            page.draw_rect(fitz.Rect(cx - side / 2, cy - side / 2, cx + side / 2, cy + side / 2), color=(0, 0, 0), width=0.6, overlay=True)
+
+
+def _photo_caption(page, font, rect, g: dict) -> None:
+    """사진 칸 아래쪽 띠에 촬영 위치(EXIF GPS)·촬영 시각 — 사진은 띠 위에 들어간다."""
+    import fitz
+    alt = f" · {round(g['alt'])}m" if isinstance(g.get("alt"), (int, float)) else ""
+    text = f"{g['lat']:.6f}, {g['lon']:.6f}{alt}" + (f" · {g['t']}" if g.get("t") else "")
+    band = fitz.Rect(rect.x0 + 1, rect.y1 - min(10.0, max(7.0, rect.height * 0.12)), rect.x1 - 1, rect.y1 - 1)
+    page.draw_rect(band, color=None, fill=(1, 1, 1), overlay=True)
+    fs = min(6.5, max(4.5, band.height * 0.72))
+    while fs > 4.5 and font.text_length(text, fontsize=fs) > band.width - 2:
+        fs -= 0.25
+    tw = fitz.TextWriter(page.rect, color=INK)
+    w = font.text_length(text, fontsize=fs)
+    tw.append(fitz.Point(band.x0 + max(1.0, (band.width - w) / 2), band.y1 - (band.height - fs * 0.8) / 2 - 0.3), text, font=font, fontsize=fs)
+    tw.write_text(page)
+
+
+def photo_gps_of(entry: dict, field: str) -> dict | None:
+    """기록의 사진 촬영 위치 — current_records 가 사진 출처를 따라 붙인 photo_gps(없으면 meta.photo_gps). 형식이 틀리면 None."""
+    pg = entry.get("photo_gps")
+    if not isinstance(pg, dict):
+        pg = (entry.get("meta") or {}).get("photo_gps") if isinstance(entry.get("meta"), dict) else None
+    g = pg.get(field) if isinstance(pg, dict) else None
+    if not isinstance(g, dict):
+        return None
+    try:
+        lat, lon = float(g.get("lat")), float(g.get("lon"))
+    except (TypeError, ValueError):
+        return None
+    if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+        return None
+    out = {"lat": lat, "lon": lon}
+    try:
+        if g.get("alt") is not None and g.get("alt") != "":
+            out["alt"] = float(g["alt"])
+    except (TypeError, ValueError):
+        pass
+    if isinstance(g.get("t"), str) and g["t"].strip():
+        out["t"] = g["t"].strip()[:25]
+    return out
+
+
 def _fill_choice(page, font, marks: list[dict], value) -> None:
     """고르기 목록 — 고른 선택지의 네모에 √(네모가 없는 '기타' 같은 선택지는 글자에 동그라미)."""
     import fitz
@@ -131,7 +200,15 @@ def _fill_choice(page, font, marks: list[dict], value) -> None:
             r = fitz.Rect(float(m["x0"]), float(m["y0"]), float(m["x1"]), float(m["y1"]))
         except (KeyError, TypeError, ValueError):
             continue
-        if not m.get("circle") and not m.get("glyph"):   # 글자 네모(□맑음)는 네모 자체가 글자라 덮으면 사라진다
+        if m.get("cell"):                                # 묶은 칸 전체가 자리 — 인쇄된 라벨은 두고 예시 표시만 덮는다
+            sq = _check_square(page, r)                  # 칸 안에 인쇄된 네모가 있으면 그 안의 표시(√·V·O·■), 없으면 √ 만(O·X 라벨 칸을 지우지 않게)
+            if sq is not None:
+                r = sq
+                _clear_marks(page, fitz.Rect(sq.x0 - 1, sq.y0 - 1, sq.x1 + 1, sq.y1 + 1))
+            else:
+                _clear_marks(page, r, _CHECKS)
+            _unfill_squares(page, r)
+        elif not m.get("circle") and not m.get("glyph"):   # 글자 네모(□맑음)는 네모 자체가 글자라 덮으면 사라진다
             _clear(page, r)                              # 작성 예시의 √ 가 남지 않게(그려진 네모 안쪽만)
         if "".join(str(m.get("label", "")).split()) not in picked:
             continue
@@ -285,6 +362,8 @@ def fill_pdf(template_pdf: str, boxes: list[dict], entries: list[dict], out_path
             key = b.get("field")
             if pno >= n_pages or mode == "title" or key is None:
                 continue
+            if "grouped" in (b.get("form") or {}):     # 다른 칸의 묶음('하나만 고르기')에 들어간 칸 — 묶음이 그 칸에 √ 를 찍으니 건드리지 않는다
+                continue
             page = out[start + pno]
             try:
                 rect = fitz.Rect(float(b["x0"]), float(b["y0"]), float(b["x1"]), float(b["y1"]))
@@ -303,9 +382,13 @@ def fill_pdf(template_pdf: str, boxes: list[dict], entries: list[dict], out_path
                 p = photo_path(e, key) if photo_path else None
                 _clear(page, rect, photo=True)          # 예시 사진이 남지 않게
                 if p and os.path.exists(p):
+                    g = photo_gps_of(e, key)            # 촬영 위치가 있으면 사진 아래 띠에 글로(사진은 띠 위에)
+                    band = min(10.0, max(7.0, rect.height * 0.12)) if g and rect.height >= 30 else 0.0
                     try:
-                        page.insert_image(fitz.Rect(rect.x0 + 1, rect.y0 + 1, rect.x1 - 1, rect.y1 - 1),
+                        page.insert_image(fitz.Rect(rect.x0 + 1, rect.y0 + 1, rect.x1 - 1, rect.y1 - 1 - band),
                                           filename=p, keep_proportion=True)
+                        if band:
+                            _photo_caption(page, font, rect, g)
                     except Exception as ex:  # noqa: BLE001
                         warnings.append(f"기록 {e.get('seq')} '{key}': 사진을 넣지 못했습니다({ex})")
             elif mode == "table":

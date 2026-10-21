@@ -87,6 +87,19 @@
     .rv-table .opt { margin-top: 4px; }
     .rv-table .tag { display: inline-block; font-size: 11px; padding: 1px 6px; border-radius: 999px; background: #eef7e5; color: #2f6e18; margin: 3px 4px 0 0; }
     .rv-actions { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-top: 12px; }
+    .rv-tools { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin: 0 0 8px; padding: 8px 10px; border-radius: 8px; background: #f6f8f3; font-size: 13px; }
+    .rv-table td.sel { width: 26px; text-align: center; }
+    .rv-table tr.picked td { background: #eef7e5; }
+    .rv-table .opt-row { display: flex; gap: 6px; align-items: center; margin-top: 4px; flex-wrap: wrap; }
+    .rv-table .opt-row select.preset { flex: 1; min-width: 140px; width: auto; }
+    .rv-table .chk-inline { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--text-sub); white-space: nowrap; }
+    .rv-table .chk-inline input { width: auto; }
+    .rv-table details.colopts { margin-top: 6px; }
+    .rv-table details.colopts summary { cursor: pointer; font-size: 12px; color: var(--accent); }
+    .rv-table .colopt { display: flex; gap: 6px; align-items: center; margin-top: 4px; }
+    .rv-table .colopt span { flex: 0 0 72px; font-size: 12px; color: var(--text-sub); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .rv-table .grp { font-size: 12px; color: #2f6e18; }
+    .pgps { font-size: 11px; color: var(--text-sub); white-space: nowrap; margin-top: 2px; }
     @media (max-width: 900px) { .rv-body { flex-direction: column; } .rv-pages { flex-basis: auto; width: 100%; max-height: 360px; } }
   </style>
 </head>
@@ -147,6 +160,11 @@
             <div class="rv-legend muted">이름·유형·필수·선택지를 고칠 수 있습니다. 체크를 끄면 입력 양식에서 뺍니다(PDF 칸은 그대로).</div>
           </div>
           <div id="rvWarn" hidden style="margin:0 0 10px;padding:8px 12px;border-radius:8px;background:#fff4d6;color:#7a5b00;font-size:13px;line-height:1.55"></div>
+          <div class="rv-tools">
+            <button class="mini-btn" id="rvGroupBtn" type="button" disabled>☑ 고른 칸을 ‘하나만 고르기’로 묶기</button>
+            <span class="muted" id="rvGroupHint">칸 여러 개(예: 도보 □ · 차량 □ · 선박 □) 중 하나만 고르게 하려면, 표 맨 왼쪽 ‘묶기’ 칸을 둘 이상 체크한 뒤 누르세요.
+              정해 둔 값만 고르게 하려면 유형을 ‘목록에서 고르기’로 바꾸고 선택지를 적거나 📋 목록을 불러오세요.</span>
+          </div>
           <div class="rv-body">
             <div class="rv-pages" id="rvPages"></div>
             <div class="rv-list"><table class="rv-table" id="rvTable"></table></div>
@@ -160,13 +178,15 @@
 
         <details class="tpl-alt" id="tplAlt">
           <summary>저장된 템플릿으로 만들기</summary>
-          <p class="muted">템플릿 디자이너에서 박스를 직접 다듬어 저장한 템플릿을 씁니다. 항목·유형은 템플릿의 박스를 따르고, 비어 있는 유형·필수는 항목 이름으로 채웁니다.</p>
+          <p class="muted">템플릿 디자이너에서 박스를 직접 다듬어 저장한 템플릿을 씁니다. 항목·유형은 템플릿의 박스를 따르고, 비어 있는 유형·필수는 항목 이름으로 채웁니다.
+            <b>검토하고 만들기</b>를 누르면 위와 같은 검토 화면에서 목록에서 고르기·칸 묶기·필수를 정할 수 있습니다(고친 내용은 ‘… · 디지털 입력’ 템플릿으로 따로 저장되어, 원래 템플릿과 일괄 판독은 그대로입니다).</p>
           <div class="pub-row">
             <label for="tplSel">템플릿</label>
             <select id="tplSel"></select>
           </div>
-          <div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
             <button class="btn btn-download" id="publishBtn">📲 양식 만들기 · 공유 링크 받기</button>
+            <button class="btn outline" id="reviewTplBtn" type="button">🔍 검토하고 만들기</button>
           </div>
         </details>
         <p class="muted" id="publishMsg"></p>

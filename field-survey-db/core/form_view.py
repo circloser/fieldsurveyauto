@@ -182,6 +182,21 @@ def _unfill_glyph(page, bb) -> None:
                    color=(0, 0, 0), width=lw, overlay=True)
 
 
+_CHECKS = set("√✓✔")
+
+
+def _cover_marks(page, lines: list[list[dict]], area, chars=None) -> None:
+    """칸(area) 안의 √·V·O 같은 표시 글자만 흰색으로 — 인쇄된 라벨은 남긴다(체크 칸, 묶은 칸의 고르기 자리)."""
+    import fitz
+    chars = chars or _MARKS
+    for ln in lines:
+        for w in ln:
+            t = w["text"]
+            if t and set(t) <= chars and area.contains(fitz.Point((w["rect"].x0 + w["rect"].x1) / 2, (w["rect"].y0 + w["rect"].y1) / 2)):
+                page.draw_rect(fitz.Rect(w["rect"].x0 - 0.5, w["rect"].y0 - 0.5, w["rect"].x1 + 0.5, w["rect"].y1 + 0.5),
+                               color=None, fill=(1, 1, 1), overlay=True)
+
+
 def _cover_words(page, lines: list[list[dict]], area, names: set[str], local: set[str] = frozenset()) -> None:
     """칸(area) 안의 '값 같은 단어'만 흰색으로 — 칸 선이 지워지지 않게 칸 안쪽으로 자른다."""
     import fitz
@@ -238,20 +253,24 @@ def _blank_examples(page, pdf_path: str, pno: int, boxes: list[dict], names: set
             if marks:                                # 고르기 목록 — 그려진 네모(또는 √ 칸) 안의 √ 만, 칠한 글자 네모는 빈 네모로
                 for m in marks:
                     mr = fitz.Rect(float(m["x0"]), float(m["y0"]), float(m["x1"]), float(m["y1"]))
-                    if m.get("glyph"):
+                    if m.get("cell"):                    # 묶은 칸 전체가 자리 — 인쇄된 라벨은 두고 예시 표시만(칠한 네모는 빈 네모로)
+                        from core.form_fill import _check_square
+                        sq = _check_square(page, mr)     # 인쇄된 네모가 있으면 그 안의 표시, 없으면 √ 만(O·X 라벨 칸을 지우지 않게)
+                        if sq is not None:
+                            _cover_marks(page, lines, fitz.Rect(sq.x0 - 1, sq.y0 - 1, sq.x1 + 1, sq.y1 + 1))
+                        else:
+                            _cover_marks(page, lines, mr, _CHECKS)
+                        for bb in glyphs_in(mr):
+                            _unfill_glyph(page, bb)
+                    elif m.get("glyph"):
                         for bb in glyphs_in(fitz.Rect(mr.x0 - 1, mr.y0 - 1, mr.x1 + 1, mr.y1 + 1))[:1]:
                             _unfill_glyph(page, bb)
                     elif not m.get("circle"):
                         _clear(page, mr)
-                _cover_words(page, lines, r, names)     # 선택지 이름(=라벨)은 남기고 '(순서: 1 )' 의 1 같은 값만
+                if not any(isinstance(m, dict) and m.get("cell") for m in marks):   # 묶은 칸은 칸 사이(다른 칸)까지 덮지 않게
+                    _cover_words(page, lines, r, names)     # 선택지 이름(=라벨)은 남기고 '(순서: 1 )' 의 1 같은 값만
             elif mode == "check":                    # 체크 — 라벨은 두고 √ 같은 표시 글자만(칠한 네모는 빈 네모로)
-                for ln in lines:
-                    for w in ln:
-                        t = w["text"]
-                        if t and set(t) <= _MARKS and r.contains(fitz.Point((w["rect"].x0 + w["rect"].x1) / 2,
-                                                                            (w["rect"].y0 + w["rect"].y1) / 2)):
-                            page.draw_rect(fitz.Rect(w["rect"].x0 - 0.5, w["rect"].y0 - 0.5, w["rect"].x1 + 0.5, w["rect"].y1 + 0.5),
-                                           color=None, fill=(1, 1, 1), overlay=True)
+                _cover_marks(page, lines, r)
                 for bb in glyphs_in(r):
                     _unfill_glyph(page, bb)
             elif mode == "table":                    # 표 — 머리글 아래 데이터 칸의 값 단어
@@ -325,6 +344,7 @@ def build_view(pdf_path: str, boxes: list[dict], definition: dict) -> tuple[dict
     images: list[tuple[int, bytes, str]] = []
     sizes: dict[int, tuple[float, float]] = {}
     squares: dict[str, list[float]] = {}            # 체크 박스 안에 인쇄된 네모(□) — 휴대전화가 √ 를 그 자리에
+    cell_sq: dict[tuple[str, int], list[float]] = {}  # 칸을 묶은 고르기(cell 자리) — 그 칸 안에 인쇄된 네모가 있으면 √ 를 그 네모에
     names = static_names(boxes, definition)          # 덮지 않을 라벨 글자(모든 쪽의 박스 이름·앵커·열 머리글·선택지)
     try:
         for pno in pnos:
@@ -345,6 +365,16 @@ def build_view(pdf_path: str, boxes: list[dict], definition: dict) -> tuple[dict
                         sq = None
                     if sq is not None:
                         squares[key(b)] = _nr(sq.x0, sq.y0, sq.x1, sq.y1, w, h)
+                for j, m in enumerate((b.get("form") or {}).get("marks") or []):
+                    if not (isinstance(m, dict) and m.get("cell")):
+                        continue
+                    try:
+                        from core.form_fill import _check_square
+                        sq = _check_square(page, fitz.Rect(float(m["x0"]), float(m["y0"]), float(m["x1"]), float(m["y1"])))
+                    except Exception:  # noqa: BLE001
+                        sq = None
+                    if sq is not None:
+                        cell_sq[(key(b), j)] = _nr(sq.x0, sq.y0, sq.x1, sq.y1, w, h)
             try:
                 _blank_examples(page, str(pdf_path), pno, pboxes, names)
             except Exception:  # noqa: BLE001
@@ -377,8 +407,9 @@ def build_view(pdf_path: str, boxes: list[dict], definition: dict) -> tuple[dict
         marks = (b.get("form") or {}).get("marks") or []
         if marks and f.get("type") == "choice":
             try:
-                it["marks"] = [{"label": str(m.get("label", "")), "r": _nr(float(m["x0"]), float(m["y0"]), float(m["x1"]), float(m["y1"]), w, h),
-                                **({"circle": True} if m.get("circle") else {})} for m in marks]
+                it["marks"] = [{"label": str(m.get("label", "")),
+                                "r": cell_sq.get((k, j)) or _nr(float(m["x0"]), float(m["y0"]), float(m["x1"]), float(m["y1"]), w, h),
+                                **({"circle": True} if m.get("circle") else {})} for j, m in enumerate(marks)]
             except (KeyError, TypeError, ValueError):
                 pass                                   # 네모 자리가 이상하면 표시 없이(값은 칸에 글로)
         view["items"][k] = it
