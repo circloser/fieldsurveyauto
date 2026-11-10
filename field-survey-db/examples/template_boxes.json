@@ -1,0 +1,266 @@
+[
+ {
+  "field": "P1_제목",
+  "page": 0,
+  "x0": 150,
+  "y0": 40,
+  "x1": 450,
+  "y1": 75,
+  "mode": "title",
+  "use_anchor": false,
+  "suggested": false,
+  "order": 1,
+  "anchor": {
+   "label": "야생조류 현장 조사표",
+   "relation": "right"
+  }
+ },
+ {
+  "field": "조사지역",
+  "page": 0,
+  "x0": 140.0,
+  "y0": 100.0,
+  "x1": 330.0,
+  "y1": 124.0,
+  "mode": "text",
+  "use_anchor": true,
+  "suggested": false,
+  "order": 2,
+  "anchor": {
+   "label": "조사지역",
+   "relation": "right"
+  }
+ },
+ {
+  "field": "조사일자",
+  "page": 0,
+  "x0": 410.0,
+  "y0": 100.0,
+  "x1": 535.0,
+  "y1": 124.0,
+  "mode": "text",
+  "use_anchor": true,
+  "suggested": false,
+  "order": 3,
+  "anchor": {
+   "label": "조사일자",
+   "relation": "right"
+  }
+ },
+ {
+  "field": "조사자",
+  "page": 0,
+  "x0": 140.0,
+  "y0": 124.0,
+  "x1": 330.0,
+  "y1": 148.0,
+  "mode": "text",
+  "use_anchor": true,
+  "suggested": false,
+  "order": 4,
+  "anchor": {
+   "label": "조사자",
+   "relation": "right"
+  }
+ },
+ {
+  "field": "날씨",
+  "page": 0,
+  "x0": 410.0,
+  "y0": 124.0,
+  "x1": 535.0,
+  "y1": 148.0,
+  "mode": "text",
+  "use_anchor": true,
+  "suggested": false,
+  "order": 5,
+  "anchor": {
+   "label": "날씨",
+   "relation": "right"
+  }
+ },
+ {
+  "field": "시작시각",
+  "page": 0,
+  "x0": 140.0,
+  "y0": 148.0,
+  "x1": 330.0,
+  "y1": 172.0,
+  "mode": "text",
+  "use_anchor": true,
+  "suggested": false,
+  "order": 6,
+  "anchor": {
+   "label": "시작 시각",
+   "relation": "right"
+  }
+ },
+ {
+  "field": "종료시각",
+  "page": 0,
+  "x0": 410.0,
+  "y0": 148.0,
+  "x1": 535.0,
+  "y1": 172.0,
+  "mode": "text",
+  "use_anchor": true,
+  "suggested": false,
+  "order": 7,
+  "anchor": {
+   "label": "종료 시각",
+   "relation": "right"
+  }
+ },
+ {
+  "field": "도보",
+  "page": 0,
+  "x0": 142.0,
+  "y0": 175.0,
+  "x1": 200.0,
+  "y1": 193.0,
+  "mode": "check",
+  "use_anchor": false,
+  "suggested": false,
+  "order": 8,
+  "anchor": null
+ },
+ {
+  "field": "차량",
+  "page": 0,
+  "x0": 232.0,
+  "y0": 175.0,
+  "x1": 290.0,
+  "y1": 193.0,
+  "mode": "check",
+  "use_anchor": false,
+  "suggested": false,
+  "order": 9,
+  "anchor": null
+ },
+ {
+  "field": "선박",
+  "page": 0,
+  "x0": 322.0,
+  "y0": 175.0,
+  "x1": 380.0,
+  "y1": 193.0,
+  "mode": "check",
+  "use_anchor": false,
+  "suggested": false,
+  "order": 10,
+  "anchor": null
+ },
+ {
+  "field": "기타",
+  "page": 0,
+  "x0": 440,
+  "y0": 175.0,
+  "x1": 532.0,
+  "y1": 193.0,
+  "mode": "text",
+  "use_anchor": true,
+  "suggested": false,
+  "order": 11,
+  "anchor": {
+   "label": "기타",
+   "relation": "right"
+  }
+ },
+ {
+  "field": "관찰기록",
+  "page": 0,
+  "x0": 60.0,
+  "y0": 220.0,
+  "x1": 535.0,
+  "y1": 364.0,
+  "mode": "table",
+  "use_anchor": false,
+  "suggested": false,
+  "order": 12,
+  "anchor": null,
+  "columns": [
+   "종명",
+   "개체수",
+   "행동",
+   "비고"
+  ],
+  "header_rows": 1
+ },
+ {
+  "field": "특이사항",
+  "page": 0,
+  "x0": 140.0,
+  "y0": 380.0,
+  "x1": 535.0,
+  "y1": 440.0,
+  "mode": "text",
+  "use_anchor": true,
+  "suggested": false,
+  "order": 13,
+  "anchor": {
+   "label": "특이사항",
+   "relation": "right"
+  }
+ },
+ {
+  "field": "현장사진",
+  "page": 0,
+  "x0": 60.0,
+  "y0": 470.0,
+  "x1": 320.0,
+  "y1": 660.0,
+  "mode": "image",
+  "use_anchor": false,
+  "suggested": false,
+  "order": 14,
+  "anchor": null
+ },
+ {
+  "field": "사진설명",
+  "page": 0,
+  "x0": 320.0,
+  "y0": 494.0,
+  "x1": 535.0,
+  "y1": 660.0,
+  "mode": "text",
+  "use_anchor": false,
+  "suggested": false,
+  "order": 15,
+  "anchor": {
+   "label": "사진 설명",
+   "relation": "right"
+  }
+ },
+ {
+  "field": "조사기관",
+  "page": 0,
+  "x0": 140.0,
+  "y0": 690.0,
+  "x1": 330.0,
+  "y1": 714.0,
+  "mode": "text",
+  "use_anchor": true,
+  "suggested": false,
+  "order": 16,
+  "anchor": {
+   "label": "조사 기관",
+   "relation": "right"
+  }
+ },
+ {
+  "field": "확인자",
+  "page": 0,
+  "x0": 410.0,
+  "y0": 690.0,
+  "x1": 535.0,
+  "y1": 714.0,
+  "mode": "text",
+  "use_anchor": true,
+  "suggested": false,
+  "order": 17,
+  "anchor": {
+   "label": "확인자",
+   "relation": "right"
+  }
+ }
+]
