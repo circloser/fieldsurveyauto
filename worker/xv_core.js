@@ -60,7 +60,9 @@ function xvNone(sig) {
 }
 function xvSame(a, b) { const A = new Set(a), B = new Set(b); return A.size === B.size && [...A].every((x) => B.has(x)); }
 // 칸 하나 대조 → {v, o?} 또는 null(원본 신호 없음). v: ok · missing · extra · mismatch · weak · choice
-function xvCompare(ftype, typed, sig) {
+// res(이름) → 분류군 식별자(종명 칸, 종 사전으로 찾음) — 둘 다 찾으면 글자 대신 분류군으로 대조:
+// 같은 분류군(이명·학명·국명 차이)이면 일치(syn), 다른 분류군이면 글자 하나 차이여도 불일치(tx)
+function xvCompare(ftype, typed, sig, res) {
   if (!sig || typeof sig !== "object") return null;
   if (ftype === "check") {
     if (!("chk" in sig)) return null;
@@ -90,6 +92,17 @@ function xvCompare(ftype, typed, sig) {
     if (!a || !b || a === b || Number(a) === Number(b)) return { v: "ok" };
     if (xvInts(typed).length === xvInts(cand).length) return { v: strong ? "mismatch" : "weak", o: cand };
     return { v: "weak", o: cand };
+  }
+  if (sig.raw || Array.isArray(sig.cands)) {          // 종 사전으로 바로잡은 판독 — 원래 판독이나 후보와 같게 옮겼으면 일치
+    const t = xvNorm(typed);
+    if ((sig.raw && xvNorm(sig.raw) === t) || (Array.isArray(sig.cands) && sig.cands.some((c) => xvNorm(c) === t))) return { v: "ok" };
+  }
+  if (typeof res === "function") {
+    const a = res(String(typed)), b = res(cand);
+    if (a && b) {
+      if (a === b) return xvNorm(typed) === xvNorm(cand) ? { v: "ok" } : { v: "ok", syn: 1 };
+      return { v: strong ? "mismatch" : "weak", o: cand, tx: 1 };
+    }
   }
   const d = xvDist(typed, cand);
   if (d === 0) return { v: "ok" };

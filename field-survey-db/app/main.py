@@ -9,6 +9,7 @@ import json
 import os
 import re
 import shutil
+import threading
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -16,6 +17,7 @@ from pathlib import Path
 from fastapi import Body, FastAPI, Form, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
 
 from app import config
 from core.analysis import analyze_records, merge_outlier_flags
@@ -46,6 +48,7 @@ config.ensure_dirs()
 
 from core import ocr_runtime  # noqa: E402
 from core import forms  # noqa: E402
+from core import web_storage  # noqa: E402
 
 ocr_runtime.activate()   # 경량 도우미: 받아 둔 글자 인식 기능을 붙인다(안 받았거나 엔진 동봉판이면 그대로)
 
@@ -92,11 +95,13 @@ async def _no_cache_static(request, call_next):
     """화면 파일(html/css/js)은 캐시 금지 — 업데이트가 즉시 반영되게.
 
     브라우저가 옛 css/js를 캐시로 계속 쓰면 '업데이트가 안 된' 것처럼 보인다.
+    화면 주소(/entry · /pdf-designer …)가 주는 html 도 — 옛 html 에 새 js 가 붙으면 새 단추를 못 찾아 화면이 멈춘다.
     로컬 단일 사용자 앱이라 캐시를 꺼도 성능 손해가 없다.
     """
     response = await call_next(request)
     p = request.url.path
-    if p == "/" or p.startswith("/static") or p.endswith((".html", ".css", ".js")):
+    html = (response.headers.get("content-type") or "").startswith("text/html")
+    if html or p == "/" or p.startswith("/static") or p.endswith((".html", ".css", ".js")):
         response.headers["Cache-Control"] = "no-store"
     return response
 
@@ -641,6 +646,108 @@ def forms_option_sets_save(payload: dict = Body(...)) -> JSONResponse:
     return JSONResponse({"ok": True, "sets": sets[-100:]})
 
 
+#: 웹 저장공간 절약(core/web_storage) — 설정·백업·사진 지우기·웹에서 비우기
+_RELEASING: set[str] = set()
+_RELEASING_LOCK = threading.Lock()
+
+
+def _ws_file() -> Path:
+    return web_storage.settings_path(_FORMS)
+
+
+def _data_dir() -> Path:
+    return Path(_FORMS.path).parent
+
+
+def _release_bg(form_id: str) -> None:
+    """가져오기 뒤 — 지울 때가 된 사진을 웹에서 지운다(한 시간에 한 번 · 화면 응답을 막지 않게 따로)."""
+    try:
+        r = web_storage.release_due(_FORMS, _forms_client(), form_id, _ws_file(), _data_dir())
+        if r.get("released_now") or (_FORMS.get(form_id) or {}).get("release_error"):
+            _FORMS.update(form_id, release_error="")
+    except Exception as e:  # noqa: BLE001 — 실패해도 가져오기는 끝났다. 다음 확인 때 다시
+        _FORMS.update(form_id, release_error=str(e)[:200])
+    finally:
+        with _RELEASING_LOCK:
+            _RELEASING.discard(form_id)
+
+
+def _maybe_release(form_id: str) -> None:
+    form = _FORMS.get(form_id) or {}
+    last = forms._utc(form.get("release_checked"))
+    if last and (datetime.now(last.tzinfo) - last).total_seconds() < web_storage.CHECK_EVERY:
+        return
+    with _RELEASING_LOCK:
+        if form_id in _RELEASING:
+            return
+        _RELEASING.add(form_id)
+    threading.Thread(target=_release_bg, args=(form_id,), daemon=True).start()
+
+
+@app.get("/api/forms/web_storage")
+def forms_web_storage() -> JSONResponse:
+    return JSONResponse(web_storage.summary(_FORMS, _ws_file()))
+
+
+@app.post("/api/forms/web_storage")
+def forms_web_storage_save(payload: dict = Body(...)) -> JSONResponse:
+    """설정 — photo_release(사진 지우기 켜기)·days(받은 뒤 며칠)·auto_backup_days(자동 백업 간격, 0=끔)·backup_dir."""
+    try:
+        web_storage.update_settings(_ws_file(), _data_dir(), {k: payload[k] for k in web_storage.DEFAULTS if k in payload})
+    except forms.FormsError as e:
+        return _forms_err(e)
+    for f in _FORMS.list():                       # 설정이 바뀌면 다음 가져오기 때 바로 다시 본다
+        if f.get("release_checked"):
+            _FORMS.update(f["id"], release_checked="")
+    return JSONResponse(web_storage.summary(_FORMS, _ws_file()))
+
+
+@app.post("/api/forms/backup")
+def forms_backup() -> JSONResponse:
+    try:
+        b = web_storage.make_backup(_data_dir(), _ws_file())
+    except forms.FormsError as e:
+        return _forms_err(e)
+    return JSONResponse({"ok": True, "made": b, **web_storage.summary(_FORMS, _ws_file())})
+
+
+@app.post("/api/forms/backup/open")
+def forms_backup_open() -> JSONResponse:
+    """백업 폴더 열기(이 PC 의 파일 탐색기)."""
+    d = Path(web_storage.load_settings(_ws_file())["backup_dir"])
+    if not d.is_dir():
+        return JSONResponse({"error": "백업 폴더가 아직 없습니다 — 먼저 백업을 만드세요."}, status_code=404)
+    try:
+        os.startfile(str(d))                      # noqa: S606 — 윈도우 전용(이 PC 의 도우미)
+    except (AttributeError, OSError) as e:
+        return JSONResponse({"error": f"폴더를 열지 못했습니다: {e}", "path": str(d)}, status_code=400)
+    return JSONResponse({"ok": True, "path": str(d)})
+
+
+@app.post("/api/forms/{form_id}/release_now")
+def forms_release_now(form_id: str) -> JSONResponse:
+    """지울 때가 된 사진을 지금 확인·지우기(기다리지 않고)."""
+    if not _form_or_404(form_id):
+        return JSONResponse({"error": "없는 양식입니다."}, status_code=404)
+    try:
+        r = web_storage.release_due(_FORMS, _forms_client(), form_id, _ws_file(), _data_dir(), force=True)
+    except forms.FormsError as e:
+        return _forms_err(e)
+    return JSONResponse({"ok": True, **r, "form": forms.public_dto(_FORMS.get(form_id) or {})})
+
+
+@app.post("/api/forms/{form_id}/web_clear")
+def forms_web_clear(form_id: str) -> JSONResponse:
+    """웹에서 비우기 — 닫은 지 7일 지난 양식의 웹 기록·사진·그림을 지운다(이 PC 자료는 그대로, 먼저 백업)."""
+    if not _form_or_404(form_id):
+        return JSONResponse({"error": "없는 양식입니다."}, status_code=404)
+    try:
+        r = web_storage.clear_web(_FORMS, _forms_client(), form_id, _ws_file(), _data_dir())
+    except forms.FormsError as e:
+        return _forms_err(e)
+    return JSONResponse({**r, "form": forms.public_dto(_FORMS.get(form_id) or {})})
+
+
 @app.post("/api/forms/{form_id}/sync")
 def forms_sync(form_id: str) -> JSONResponse:
     if not _form_or_404(form_id):
@@ -649,6 +756,7 @@ def forms_sync(form_id: str) -> JSONResponse:
         r = forms.sync(_FORMS, _forms_client(), form_id)
     except forms.FormsError as e:
         return _forms_err(e)
+    _maybe_release(form_id)
     return JSONResponse({"ok": True, **r, "form": forms.public_dto(_FORMS.get(form_id) or {})})
 
 
@@ -883,12 +991,103 @@ async def forms_species(form_id: str, file: UploadFile) -> JSONResponse:
     if not _form_or_404(form_id):
         return JSONResponse({"error": "없는 양식입니다."}, status_code=404)
     data = await file.read()
-    if len(data) > 30 * 1024 * 1024:
-        return JSONResponse({"error": "종 목록 파일이 너무 큽니다(30MB 까지)."}, status_code=413)
+    if len(data) > 40 * 1024 * 1024:
+        return JSONResponse({"error": "종 목록 파일이 너무 큽니다(40MB 까지)."}, status_code=413)
     try:
-        return JSONResponse({"ok": True, **fieldctx.upload_species(_FORMS, _forms_client(), form_id, data, Path(file.filename or "species.csv").name)})
+        r = await run_in_threadpool(fieldctx.upload_species, _FORMS, _forms_client(), form_id, data, Path(file.filename or "species.csv").name)   # 큰 목록(국가생물종목록 22MB)은 따로
+        return JSONResponse({"ok": True, **r, "form": forms.public_dto(_FORMS.get(form_id) or {})})
     except forms.FormsError as e:
         return _forms_err(e)
+
+
+@app.post("/api/forms/{form_id}/species/nsl")
+def forms_species_nsl(form_id: str, payload: dict = Body(...)) -> JSONResponse:
+    """이 PC 에 저장한 국가생물종목록에서 조사 분류군(관리분류군)을 골라 이 양식의 종 사전으로."""
+    from core import fieldctx
+    if not _form_or_404(form_id):
+        return JSONResponse({"error": "없는 양식입니다."}, status_code=404)
+    groups = payload.get("groups") if isinstance(payload.get("groups"), list) else []
+    try:
+        r = fieldctx.use_nsl(_FORMS, _forms_client(), form_id, [str(g) for g in groups][:30])
+        return JSONResponse({"ok": True, **r, "form": forms.public_dto(_FORMS.get(form_id) or {})})
+    except forms.FormsError as e:
+        return _forms_err(e)
+
+
+@app.get("/api/species")
+def species_info() -> JSONResponse:
+    from core import fieldctx
+    return JSONResponse(fieldctx.species_status(_FORMS))
+
+
+@app.post("/api/species/occurrence")
+async def species_occurrence_upload(file: UploadFile) -> JSONResponse:
+    """출현 기록 더하기(CSV·엑셀: 종명 · 날짜 · 조사구역 또는 위도·경도) — 같은 곳·같은 철에 나온 종으로 추천 순위·드문 종 확인."""
+    from core import fieldctx
+    data = await file.read()
+    if len(data) > 40 * 1024 * 1024:
+        return JSONResponse({"error": "파일이 너무 큽니다(40MB 까지)."}, status_code=413)
+    try:
+        return JSONResponse({"ok": True, **(await run_in_threadpool(fieldctx.add_occurrence, _FORMS, _forms_client(), data, Path(file.filename or "occ.csv").name))})
+    except forms.FormsError as e:
+        return _forms_err(e)
+
+
+@app.post("/api/species/occurrence/clear")
+def species_occurrence_clear() -> JSONResponse:
+    """올린 출현 기록 지우기(받아 둔 기록에서 센 것은 남음) — 다시 보낸다."""
+    from core import fieldctx
+    return JSONResponse({"ok": True, **fieldctx.clear_occurrence(_FORMS, _forms_client())})
+
+
+@app.post("/api/species/aliases")
+async def species_aliases(file: UploadFile) -> JSONResponse:
+    """이명 더하기 — 이전 판 국가생물종목록 또는 기관 이명표(이명 → 정명)."""
+    from core import fieldctx
+    data = await file.read()
+    if len(data) > 40 * 1024 * 1024:
+        return JSONResponse({"error": "파일이 너무 큽니다(40MB 까지)."}, status_code=413)
+    try:
+        return JSONResponse({"ok": True, **(await run_in_threadpool(fieldctx.add_aliases, _FORMS, _forms_client(), data, Path(file.filename or "aliases.csv").name))})
+    except forms.FormsError as e:
+        return _forms_err(e)
+
+
+# GBIF 이명 가져오기는 분류군이 크면 몇 분 걸려 작업 스레드에서 — 한 번에 하나, 화면은 진행을 묻는다(다시 열어도 이어서).
+_GBIF_JOB: dict = {"state": "idle"}
+_GBIF_LOCK = threading.Lock()
+
+
+@app.post("/api/species/gbif")
+def species_gbif_start(payload: dict = Body(default={})) -> JSONResponse:
+    """GBIF 에서 이명 가져오기 시작 — {"groups": [관리분류군]}(없으면 양식들이 쓰는 분류군)."""
+    from core import fieldctx
+    groups = payload.get("groups") or []
+    if not isinstance(groups, list) or not all(isinstance(g, str) for g in groups):
+        return JSONResponse({"error": "groups 는 관리분류군 이름의 목록이어야 합니다."}, status_code=400)
+    with _GBIF_LOCK:
+        if _GBIF_JOB.get("state") == "run":
+            return JSONResponse({"error": "이미 GBIF 에서 이명을 가져오는 중입니다."}, status_code=409)
+        _GBIF_JOB.clear()
+        _GBIF_JOB.update(state="run", done=0, total=0, groups=groups)
+
+    def work():
+        def prog(i, n):
+            _GBIF_JOB.update(done=i, total=n)
+        try:
+            _GBIF_JOB.update(state="ok", result=fieldctx.gbif_import(_FORMS, _forms_client(), groups, progress=prog))
+        except forms.FormsError as e:
+            _GBIF_JOB.update(state="err", error=str(e))
+        except Exception as e:  # noqa: BLE001
+            _GBIF_JOB.update(state="err", error=f"GBIF 이명을 가져오지 못했습니다: {e}")
+
+    threading.Thread(target=work, daemon=True, name="gbif").start()
+    return JSONResponse({"ok": True})
+
+
+@app.get("/api/species/gbif")
+def species_gbif_status() -> JSONResponse:
+    return JSONResponse(dict(_GBIF_JOB))
 
 
 @app.post("/api/forms/{form_id}/surveyors")

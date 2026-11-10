@@ -67,6 +67,7 @@ def upload(registry: FormRegistry, client: CloudClient, form_id: str, files: lis
         raise FormsError("올린 파일에서 이 양식과 맞는 쪽을 찾지 못했습니다 — 같은 양식에 작성한 조사표인지 확인하세요.")
     learned = learn_corrections(registry, form_id)          # 앞서 옮겨 적은 기록의 확인 결과로 판독 후보를 바로잡는다
     n_fixed = sum(apply_corrections(sh.signals, learned) for sh in made)
+    n_sp = _fix_species(registry, form, definition, made) if use_ocr else 0   # 종명 칸 — 종 사전·출현 기록으로 판독 후보
     out_dir = sheet_dir(registry, form_id)
     done, tkey = [], form.get("transcribe_key") or ""
     for sh in made:
@@ -85,7 +86,23 @@ def upload(registry: FormRegistry, client: CloudClient, form_id: str, files: lis
         _atomic_write(out_dir / f"{sid}.json", json.dumps(info, ensure_ascii=False))
         done.append({k: v for k, v in info.items() if k != "signals"})
     form = registry.update(form_id, transcribe_key=tkey) or form
-    return {"sheets": done, "transcribe_url": transcribe_url(form), "ocr": bool(use_ocr), "learned": n_fixed}
+    return {"sheets": done, "transcribe_url": transcribe_url(form), "ocr": bool(use_ocr), "learned": n_fixed, "species_fixed": n_sp}
+
+
+def _fix_species(registry: FormRegistry, form: dict, definition: dict, made: list) -> int:
+    """국가생물종목록을 쓰는 양식이면 종명 칸의 판독을 종 사전 후보(같은 조사 분류군, 출현 기록으로 순위)로 바로잡는다."""
+    if not form.get("sp_groups"):
+        return 0
+    from core import fieldctx, species
+    root = species.dir_of(registry)
+    nsl = species.load_nsl(root)
+    if not nsl:
+        return 0
+    aliases = species.load_aliases(root)
+    idx = species.Index(nsl, aliases, form["sp_groups"])
+    occ = fieldctx.species_occurrence(registry, nsl, aliases)
+    fields = definition.get("fields") or []
+    return sum(species.fix_species_signals(sh.signals, fields, idx, occ) for sh in made)
 
 
 # ---------------------------------------------------------------- 판독 교정 되먹임(옮겨 적기 확인 결과 → 다음 원본의 판독 후보)

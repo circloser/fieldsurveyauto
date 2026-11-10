@@ -58,6 +58,14 @@ def test_rules():
     assert cmp("choice", "맑음", {"sel": ["맑음"], "mk": {}}) == {"v": "ok"}
     assert cmp("text", "x", None) is None and cmp("text", "x", {"ocr": "x"}) is None
     assert xc.jamo("갈대") == "ㄱㅏㄹㄷㅐ" and xc.jamo_dist("가온천", "가운천") == 1
+    # 종명 칸 — 분류군으로 대조(이명은 일치, 글자 하나 차이라도 다른 종은 불일치)
+    r = {"청머리오리": "1005", "녹색머리오리": "1005", "쇠백로": "1004", "쇠백료": "1007"}.get     # 쇠백료: 자모 하나 차이의 가상 종
+    sp = lambda typed, ocr, conf=0.9: cmp("text", typed, dict(has, ocr=ocr, conf=conf), resolve=r)   # noqa: E731
+    assert sp("청머리오리", "녹색머리오리") == {"v": "ok", "syn": 1}
+    assert cmp("text", "청머리오리", dict(has, ocr="녹색머리오리", conf=0.9))["v"] == "mismatch"   # 사전 없이는 다른 글자
+    assert sp("쇠백로", "쇠백료") == {"v": "mismatch", "o": "쇠백료", "tx": 1}
+    assert cmp("text", "쇠백로", dict(has, ocr="쇠백료", conf=0.9))["v"] == "weak"               # 사전 없이는 자모 하나 차이(약)
+    assert sp("쇠백로", "쇠백르") == {"v": "weak", "o": "쇠백르"}
 
 
 def test_js_rules_match_python():
@@ -71,12 +79,13 @@ def test_js_rules_match_python():
               "import { readFileSync } from 'node:fs';"
               "const f = new Function(XV_CORE + '; return xvCompare;')();"
               "const V = JSON.parse(readFileSync(process.argv[1], 'utf8'));"
-              "process.stdout.write(JSON.stringify(V.map((x) => f(x.t, x.v, x.s))));")
+              "process.stdout.write(JSON.stringify(V.map((x) => f(x.t, x.v, x.s, x.r ? (n) => x.r[n] || '' : undefined))));")
     out = subprocess.run([node, "--input-type=module", "-e", script, str(ROOT / "tests" / "xv_vectors.json")],
                          capture_output=True, text=True, encoding="utf-8", timeout=60)
     assert out.returncode == 0, out.stderr
     got = json.loads(out.stdout)
-    want = [xc.compare_cell(x["t"], x["v"], x["s"]) for x in vectors]
+    want = [xc.compare_cell(x["t"], x["v"], x["s"], resolve=(lambda n, r=x["r"]: r.get(n, "")) if x.get("r") else None)
+            for x in vectors]
     diff = [(x, g, w) for x, g, w in zip(vectors, got, want) if g != w]
     assert not diff, diff[:5]
 

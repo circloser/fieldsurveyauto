@@ -10,6 +10,14 @@ sys.path.insert(0, str(ROOT))
 FIXTURE = ROOT / "tests" / "fixtures" / "sample.hwpx"
 
 
+@pytest.fixture(autouse=True)
+def _no_real_backup_dir(tmp_path_factory, monkeypatch):
+    """시험이 실제 '문서\\AutoData 백업'에 쓰지 않게 — 백업 폴더 기본값을 임시 폴더로(시험마다 따로)."""
+    from core import web_storage
+    d = tmp_path_factory.mktemp("backup_home") / "AutoData 백업"
+    monkeypatch.setattr(web_storage, "default_backup_dir", lambda: d)
+
+
 @pytest.fixture(scope="session")
 def sample_hwpx() -> Path:
     if not FIXTURE.exists():

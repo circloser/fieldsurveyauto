@@ -149,8 +149,11 @@ def _as_list(v) -> list[str]:
     return [str(v).strip()] if str(v).strip() else []
 
 
-def compare_cell(ftype: str, typed, sig: dict | None, *, options=None) -> dict | None:
+def compare_cell(ftype: str, typed, sig: dict | None, *, options=None, resolve=None) -> dict | None:
     """칸 하나의 대조 판정 — {'v': 판정, 'o'?: 원본 후보}. 원본 신호가 없으면 None.
+
+    resolve(이름) → 분류군 식별자(종명 칸 — core/species). 입력값과 판독 후보가 둘 다 분류군으로 찾아지면 글자 대신
+    분류군으로 대조한다: 같은 분류군(이명·학명·국명 차이)이면 일치(syn=1), 다른 분류군이면 글자 하나 차이여도 불일치(tx=1).
 
     판정  ok · missing(종이에 있는데 비움) · extra(종이에 없는 값) · mismatch(판독과 다름 — 신뢰도 높음)
           · weak(판독과 다름 — 신뢰도 낮음, 표시만) · choice(√ 위치가 다름)
@@ -194,6 +197,16 @@ def compare_cell(ftype: str, typed, sig: dict | None, *, options=None) -> dict |
         if len(_ints(typed)) == len(_ints(cand)):
             return {"v": "mismatch" if strong else "weak", "o": cand}
         return {"v": "weak", "o": cand}
+    if sig.get("raw") or isinstance(sig.get("cands"), list):        # 종 사전으로 바로잡은 판독 — 원래 판독이나 후보와 같게 옮겼으면 일치
+        tn = norm_text(typed)
+        if (sig.get("raw") and norm_text(sig["raw"]) == tn) or any(norm_text(c) == tn for c in sig.get("cands") or []):
+            return {"v": "ok"}
+    if callable(resolve):
+        a, b = resolve(str(typed)), resolve(cand)
+        if a and b:
+            if a == b:
+                return {"v": "ok"} if norm_text(typed) == norm_text(cand) else {"v": "ok", "syn": 1}
+            return {"v": "mismatch" if strong else "weak", "o": cand, "tx": 1}
     d = jamo_dist(typed, cand)
     if d == 0:
         return {"v": "ok"}
@@ -205,8 +218,9 @@ def compare_cell(ftype: str, typed, sig: dict | None, *, options=None) -> dict |
 STRONG = ("missing", "extra", "mismatch", "choice")
 
 
-def compare_record(fields: list[dict], values: dict, signals: dict) -> dict:
-    """기록 하나와 원본 신호 전체 대조 → {칸 키: 판정}. 칸 키는 항목 키, 표 칸은 '항목#줄,열'."""
+def compare_record(fields: list[dict], values: dict, signals: dict, resolve=None) -> dict:
+    """기록 하나와 원본 신호 전체 대조 → {칸 키: 판정}. 칸 키는 항목 키, 표 칸은 '항목#줄,열'.
+    resolve: 종명 칸(맥락 출처 species)의 이름 → 분류군 식별자(core/species.Index) — 주면 종명 칸은 분류군으로 대조."""
     out: dict = {}
     cells = (signals or {}).get("cells") or {}
     for f in fields:
@@ -221,17 +235,19 @@ def compare_record(fields: list[dict], values: dict, signals: dict) -> dict:
                 continue
             cols = f.get("columns") or ["값"]
             ct = f.get("col_types") or {}
+            cc = f.get("col_ctx") or {}
             rows = v if isinstance(v, list) else []
             for ri, srow in enumerate(grid):
                 for ci, csig in enumerate(srow or []):
                     if ci >= len(cols):
                         continue
                     r = rows[ri] if ri < len(rows) and isinstance(rows[ri], dict) else {}
-                    got = compare_cell("number" if ct.get(cols[ci]) == "number" else "text", r.get(cols[ci], ""), csig)
+                    got = compare_cell("number" if ct.get(cols[ci]) == "number" else "text", r.get(cols[ci], ""), csig,
+                                       resolve=resolve if cc.get(cols[ci]) == "species" else None)
                     if got:
                         out[f"{k}#{ri},{ci}"] = got
             continue
-        got = compare_cell(t, v, sig, options=f.get("options"))
+        got = compare_cell(t, v, sig, options=f.get("options"), resolve=resolve if f.get("ctx") == "species" else None)
         if got:
             out[k] = got
     return out

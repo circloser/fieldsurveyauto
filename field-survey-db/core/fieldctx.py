@@ -16,11 +16,12 @@ import hmac
 import io
 import json
 import secrets
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
 
-from core.forms import CloudClient, FormRegistry, FormsError, _atomic_write, _read_text
+from core.forms import CloudClient, FormRegistry, FormsError, _atomic_write, _read_text, _utc_now
 
 
 def _form(registry: FormRegistry, form_id: str) -> dict:
@@ -93,12 +94,241 @@ def load_species(data: bytes, name: str) -> list[list[str]]:
     return out[:40000]
 
 
-def upload_species(registry: FormRegistry, client: CloudClient, form_id: str, data: bytes, name: str) -> dict:
+# 종 사전 파일(nsl·aliases·occurrence·gbif)을 읽고 고쳐 쓰는 일과 양식들에 다시 보내는 일은 한 번에 하나씩 —
+# GBIF 가져오기(작업 스레드)와 화면의 이명·출현 기록 더하기·분류군 바꾸기가 겹쳐 서로의 변경을 덮어쓰지 않게.
+_SPECIES_LOCK = threading.RLock()
+
+
+def _species_locked(fn):
+    def run(*a, **kw):
+        with _SPECIES_LOCK:
+            return fn(*a, **kw)
+    run.__name__, run.__doc__ = fn.__name__, fn.__doc__
+    return run
+
+
+@_species_locked
+def upload_species(registry: FormRegistry, client: CloudClient, form_id: str, data: bytes, name: str, groups=None) -> dict:
+    """종 목록 올리기 — 국가생물종목록 엑셀이면 이 PC 의 종 사전으로 저장하고 조사 분류군만 웹에 보낸다(core/species).
+    그 밖의 CSV·엑셀은 예전처럼 [국명, 학명] 목록."""
+    from core import species
     form = _form(registry, form_id)
+    if name.lower().endswith((".xlsx", ".xlsm")):
+        try:
+            nsl = species.parse_nsl(data, name)
+        except FormsError:
+            nsl = None                                   # 국가생물종목록 형식이 아니면 보통 종 목록으로
+        if nsl:
+            species.save_nsl(species.dir_of(registry), nsl)
+            return use_nsl(registry, client, form_id, groups)
     sp = load_species(data, name)
     client.set_species(form_id, form["admin_key"], sp)
-    registry.update(form_id, species_n=len(sp))
+    registry.update(form_id, species_n=len(sp), sp_groups=None, sp_ver=None)
     return {"species": len(sp), "sample": sp[:5]}
+
+
+@_species_locked
+def use_nsl(registry: FormRegistry, client: CloudClient, form_id: str, groups=None, occ=None) -> dict:
+    """이 PC 에 저장한 국가생물종목록 → 조사 분류군(관리분류군)만 골라 이 양식의 웹 종 사전으로.
+    groups 를 주지 않으면 앞서 고른 것 → 양식 제목·템플릿 이름으로 짐작 → 그래도 없으면 고르라고 돌려준다(need_groups)."""
+    from core import species
+    form = _form(registry, form_id)
+    root = species.dir_of(registry)
+    nsl = species.load_nsl(root)
+    if not nsl:
+        raise FormsError("이 PC 에 저장된 국가생물종목록이 없습니다 — 먼저 목록 엑셀을 올리세요.", 400)
+    allg = species.group_counts(nsl)
+    names = {g["name"] for g in allg}
+    groups = [g for g in (groups or []) if g in names]
+    if not groups:
+        groups = [g for g in (form.get("sp_groups") or []) if g in names] or \
+            species.guess_groups(f"{form.get('title', '')} {form.get('template', '')}", nsl)
+    if not groups:
+        return {"need_groups": True, "groups": allg, "ver": nsl.get("ver", "")}
+    aliases = species.load_aliases(root)
+    if occ is None:
+        occ = species_occurrence(registry, nsl, aliases)
+    payload = species.web_payload(nsl, aliases, groups, occ)
+    client.set_species(form_id, form["admin_key"], payload)
+    n_occ = sum(r[2] for rows in (payload.get("occ") or {}).values() for r in rows)
+    registry.update(form_id, species_n=len(payload["taxa"]), sp_groups=groups, sp_ver=nsl.get("ver", ""), sp_occ=n_occ)
+    return {"species": len(payload["taxa"]), "groups": groups, "all_groups": allg, "ver": nsl.get("ver", ""),
+            "alias": len(payload["alias"]), "occ": n_occ, "occ_sites": len(payload.get("occ") or {}),
+            "sample": [[t[1], t[2]] for t in payload["taxa"][:5]]}
+
+
+def species_occurrence(registry: FormRegistry, nsl: dict, aliases: dict) -> dict:
+    """출현 기록 — 이 PC 에 받아 둔 기록 + 올린 출현 기록 CSV(core/species)."""
+    from core import species
+    idx = species.Index(nsl, aliases, None)
+    return species.merge_occ(species.occurrence_from_records(registry, idx, nsl, aliases), species.load_occ(species.dir_of(registry)))
+
+
+@_species_locked
+def _resend_nsl(registry: FormRegistry, client: CloudClient) -> tuple[int, list[str]]:
+    """국가생물종목록을 쓰는 양식들의 웹 종 사전을 다시 보낸다(출현 기록은 한 번만 센다)."""
+    from core import species
+    root = species.dir_of(registry)
+    nsl = species.load_nsl(root)
+    if not nsl:
+        return 0, []
+    occ = species_occurrence(registry, nsl, species.load_aliases(root))
+    resent, failed = 0, []
+    for f in registry.list():
+        f = registry.get(f["id"]) or {}                          # 보내기 바로 전의 분류군(목록을 읽은 뒤 바뀌었을 수 있음)
+        if f.get("sp_groups") and not f.get("web_cleared"):
+            try:
+                use_nsl(registry, client, f["id"], f["sp_groups"], occ)
+                resent += 1
+            except FormsError as e:
+                failed.append(f"{f.get('title')}: {e}")
+    return resent, failed
+
+
+@_species_locked
+def clear_occurrence(registry: FormRegistry, client: CloudClient) -> dict:
+    """올린 출현 기록을 지운다(받아 둔 기록에서 센 것은 남음) → 다시 보낸다."""
+    from core import species
+    p = species.dir_of(registry) / "occurrence.json"
+    if p.exists():
+        p.unlink()
+    resent, failed = _resend_nsl(registry, client)
+    return {"resent": resent, "failed": failed}
+
+
+@_species_locked
+def add_occurrence(registry: FormRegistry, client: CloudClient, data: bytes, name: str) -> dict:
+    """출현 기록 CSV·엑셀 더하기 → 이 PC 에 쌓고, 국가생물종목록을 쓰는 양식들의 웹 종 사전(출현 기록 포함)을 다시 보낸다."""
+    from core import species
+    root = species.dir_of(registry)
+    nsl = species.load_nsl(root)
+    if not nsl:
+        raise FormsError("먼저 국가생물종목록을 올리세요(출현 기록의 종명을 목록의 분류군에 잇습니다).", 400)
+    groups = sorted({g for f in registry.list() for g in (f.get("sp_groups") or [])}) or None   # 양식들이 쓰는 조사 분류군으로(동명이종)
+    occ, used, miss, skipped = species.occurrence_from_csv(data, name, species.Index(nsl, species.load_aliases(root), groups))
+    species.save_occ(root, species.merge_occ(species.load_occ(root), occ))
+    resent, failed = _resend_nsl(registry, client)
+    return {"used": used, "sites": len(occ), "n_unmatched": len(miss), "unmatched": miss[:20], "skipped": skipped,
+            "resent": resent, "failed": failed}
+
+
+def species_status(registry: FormRegistry) -> dict:
+    """이 PC 의 종 사전 — 판 이름·분류군 수·관리분류군·이명 수와 출처."""
+    from core import species
+    root = species.dir_of(registry)
+    nsl = species.load_nsl(root)
+    al = species.load_aliases(root)
+    return {"ver": (nsl or {}).get("ver", ""), "n": len((nsl or {}).get("taxa") or []),
+            "groups": species.group_counts(nsl) if nsl else [], "aliases": len(al["items"]), "sources": al["sources"][-10:]}
+
+
+@_species_locked
+def add_aliases(registry: FormRegistry, client: CloudClient, data: bytes, name: str) -> dict:
+    """이명 더하기 — 이전 판 국가생물종목록(같은 KTSN 의 옛 학명·옛 국명) 또는 기관 이명표(이명 → 정명).
+    더한 뒤 국가생물종목록을 쓰는 양식들의 웹 종 사전을 다시 보낸다."""
+    from core import species
+    root = species.dir_of(registry)
+    nsl = species.load_nsl(root)
+    if not nsl:
+        raise FormsError("먼저 지금 판 국가생물종목록을 올리세요(이명은 지금 목록의 정명에 잇습니다).", 400)
+    old = None
+    if name.lower().endswith((".xlsx", ".xlsm")):
+        try:
+            old = species.parse_nsl(data, name)
+        except FormsError:
+            old = None
+    miss: list[str] = []
+    if old:
+        items, kind = species.diff_aliases(old, nsl), f"이전 판 목록({old.get('ver', '')})"
+    else:
+        items, miss = species.parse_alias_table(data, name, species.Index(nsl, None, None))
+        kind = "이명표"
+    al = species.load_aliases(root)
+    have = {(species.norm_text(a[0]), a[1]) for a in al["items"]}
+    new = [a for a in items if (species.norm_text(a[0]), a[1]) not in have]
+    al["items"] += new
+    al["sources"].append({"name": Path(name).name, "kind": kind, "n": len(new), "at": _utc_now()})
+    species.save_aliases(root, al)
+    resent, failed = _resend_nsl(registry, client)
+    return {"added": len(new), "total": len(al["items"]), "kind": kind, "unmatched": miss[:20], "n_unmatched": len(miss),
+            "resent": resent, "failed": failed}
+
+
+def _gbif_get(path: str) -> dict:
+    """GBIF 공개 API 한 번 — 너무 잦다(429, Retry-After 만큼)·서버 오류(5xx)·끊긴 응답이면 잠깐 쉬고 두 번 더."""
+    import http.client
+    import urllib.error
+    import urllib.request
+    from core import species
+    for i in range(3):
+        wait = 1.5 * (i + 1)
+        req = urllib.request.Request(species.GBIF_API + path, headers={"accept": "application/json", "user-agent": "AutoData-helper"})
+        try:
+            with urllib.request.urlopen(req, timeout=20) as r:
+                return json.loads(r.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            e.close()
+            if e.code == 404:
+                return {}
+            if i == 2 or (e.code != 429 and e.code < 500):
+                raise
+            try:
+                wait = min(30.0, max(wait, float(e.headers.get("Retry-After") or 0)))
+            except ValueError:
+                pass
+        except (urllib.error.URLError, http.client.HTTPException, OSError):
+            if i == 2:
+                raise
+        time.sleep(wait)
+    return {}
+
+
+def gbif_import(registry: FormRegistry, client: CloudClient, groups=None, progress=None, get=None) -> dict:
+    """GBIF 에서 이명 가져오기 — 조사 분류군(없으면 양식들이 쓰는 분류군)의 종마다 GBIF 분류 체계의 학명 동의어·한글 이름을
+    물어(물어 둔 것은 다시 묻지 않음, 200종마다 저장) 이명으로 더하고, 국가생물종목록을 쓰는 양식들의 웹 종 사전을 다시 보낸다.
+    GBIF 이명은 물어 둔 모든 답으로 새로 만든다. 다른 출처(이전 판·이명표)에 이미 있는 이름은 더하지 않는다."""
+    from core import species
+    root = species.dir_of(registry)
+    with _SPECIES_LOCK:
+        nsl = species.load_nsl(root)
+        if not nsl:
+            raise FormsError("먼저 국가생물종목록을 올리세요(GBIF 이명은 목록의 분류군에 잇습니다).", 400)
+        names = {g["name"] for g in species.group_counts(nsl)}
+        groups = [g for g in (groups or []) if g in names] or sorted({g for f in registry.list() for g in (f.get("sp_groups") or [])})
+        if not groups:
+            raise FormsError("GBIF 에서 이명을 가져올 조사 분류군을 고르세요(양식에서 국가생물종목록 분류군을 먼저 보내도 됩니다).", 400)
+        taxa = [t for t in nsl["taxa"] if t[1] in groups]
+        cache = species.load_gbif(root)
+
+    def prog(i, n):                                              # 묻는 동안(오래 걸림)은 잠그지 않는다 — 답은 이 스레드만 고친다
+        if i % 200 == 0:
+            species.save_gbif(root, cache)                       # 도우미를 닫아도 물어 둔 답은 남게
+        if progress:
+            progress(i, n)
+    try:
+        asked, net_failed = species.gbif_fetch(taxa, get or _gbif_get, cache, prog)
+    finally:
+        species.save_gbif(root, cache)
+    with _SPECIES_LOCK:
+        nsl = species.load_nsl(root) or nsl                      # 묻는 동안 새 판을 올렸으면 그 판으로
+        al = species.load_aliases(root)
+        keep = [a for a in al["items"] if not species.is_gbif(a)]
+        have = {species.norm_text(a[0]) for a in keep} | {species.sci_key(a[0]) for a in keep}
+        new = [a for a in species.gbif_items(nsl, cache)
+               if (species.sci_key(a[0]) if a[2] == "GBIF" else species.norm_text(a[0])) not in have]
+        before = {(a[0], a[1]) for a in al["items"] if species.is_gbif(a)}
+        al["items"] = keep + new
+        keys = {t[0] for t in taxa}
+        mine = [a for a in new if a[1] in keys]
+        al["sources"].append({"name": "GBIF Backbone Taxonomy", "kind": f"GBIF({'·'.join(groups)})", "n": len(mine), "at": _utc_now()})
+        species.save_aliases(root, al)
+        resent, failed = _resend_nsl(registry, client)
+    got = cache["taxa"]
+    return {"groups": groups, "taxa": len(taxa), "asked": asked, "net_failed": net_failed,
+            "matched": sum(1 for k in keys if (got.get(k) or {}).get("m")),
+            "n": len(mine), "sci": sum(1 for a in mine if a[2] == "GBIF"), "ko": sum(1 for a in mine if a[2] != "GBIF"),
+            "added": sum(1 for a in new if (a[0], a[1]) not in before), "gbif_total": len(new),
+            "total": len(al["items"]), "cite": species.GBIF_CITE, "resent": resent, "failed": failed}
 
 
 # ------------------------------------------------------------------ 조사자 링크(서명 토큰)

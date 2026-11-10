@@ -153,6 +153,95 @@ def test_grouped_ox_cells_keep_their_letter_labels(tmp_path):
     assert picked > 0.01 and other < 0.003, (picked, other)              # 고른 X 칸 가운데만 √(O 칸의 예시 √ 는 지움)
 
 
+MIXED = ["도보", "차량", "기타"]
+
+
+def _mixed_pdf(path: Path) -> None:
+    """'도보 □ | 차량 □ | (빈 기타 칸)' — 기타 칸은 고르면 내용을 적는 글 칸."""
+    import fitz
+    doc = fitz.open()
+    page = doc.new_page(width=595, height=842)
+    font = fitz.Font("cjk")
+    tw = fitz.TextWriter(page.rect)
+    for i, lab in enumerate(MIXED):
+        page.draw_rect(fitz.Rect(*_cell(i)), color=(0, 0, 0), width=0.8)
+        if i < 2:
+            page.draw_rect(fitz.Rect(*_square(i)), color=(0, 0, 0), width=0.8)
+            tw.append((_cell(i)[0] + 8, 120), lab, font=font, fontsize=12)
+    tw.write_text(page)
+    doc.save(str(path))
+
+
+def _mixed_boxes(text_kinds=("기타",)):
+    """검토 화면이 '√ 칸 + 글 칸'을 묶은 그대로 — 묶음 박스는 새로(칸 전체 자리), √ 칸은 skip·grouped, 글 칸은 조건·pick."""
+    rect = lambda i: dict(zip(("x0", "y0", "x1", "y1"), _cell(i)))   # noqa: E731
+    marks = [{"label": lab, **rect(i), "cell": True, **({"text": True} if lab in text_kinds else {})} for i, lab in enumerate(MIXED)]
+    out = [{"field": "조사 방법", "page": 0, "x0": 100, "y0": 100, "x1": 400, "y1": 130, "mode": "text", "order": 1, "use_anchor": False,
+            "form": {"type": "choice", "label": "조사 방법", "options": list(MIXED), "marks": marks, "group_of": [], "group_new": True}}]
+    for i, lab in enumerate(MIXED):
+        if lab in text_kinds:
+            form = {"type": "text", "label": f"조사 방법 — {lab}", "required": True, "show_if": {"field": "조사 방법", "value": lab},
+                    "pick": True, "grouped": "조사 방법"}
+            out.append({"field": lab, "page": 0, **rect(i), "mode": "text", "order": i + 2, "form": form})
+        else:
+            out.append({"field": lab, "page": 0, **rect(i), "mode": "check", "order": i + 2, "form": {"skip": True, "grouped": "조사 방법"}})
+    return out
+
+
+def test_group_with_text_cell_definition_view_and_pdf(tmp_path):
+    import fitz
+    pdf = tmp_path / "섞음.pdf"
+    _mixed_pdf(pdf)
+    boxes = _mixed_boxes()
+    d = forms.build_definition("t", boxes)
+    assert [x["key"] for x in d["fields"]] == ["조사 방법", "기타"]             # √ 칸은 묶음에, 글 칸은 따로 항목
+    g, t = d["fields"]
+    assert g["type"] == "choice" and g["options"] == MIXED
+    assert t["type"] == "text" and t["label"] == "조사 방법 — 기타" and t["required"] is True
+    assert t["show_if"] == {"field": "조사 방법", "value": "기타"} and t["pick"] is True
+    view, _ = build_view(str(pdf), boxes, d)
+    assert [m["label"] for m in view["items"]["조사 방법"]["marks"]] == ["도보", "차량"]   # 글 칸에는 √ 자리를 두지 않는다
+    assert "기타" in view["items"]
+
+    def fill(values):
+        out = tmp_path / f"채움_{len(list(tmp_path.iterdir()))}.pdf"
+        fill_pdf(str(pdf), boxes, [{"seq": 1, "id": "e1", "created": "", "values": values, "meta": {}}], str(out), footer=False)
+        page = fitz.open(str(out))[0]
+        pix = page.get_pixmap(matrix=fitz.Matrix(3, 3), alpha=False).tobytes("png")
+        ink = [_dark(pix, (s[0] + 2, s[1] + 2, s[2] - 2, s[3] - 2), 3) for s in map(_square, range(2))]
+        return page.get_text("text", clip=fitz.Rect(*_cell(2))), ink
+
+    txt, ink = fill({"조사 방법": ["기타"], "기타": "자전거"})
+    assert "자전거" in txt and max(ink) < 0.06, (txt, ink)                    # 기타 칸에 글, √ 는 없음
+    txt, ink = fill({"조사 방법": ["차량"], "기타": "자전거"})                   # 기타를 고르지 않은 기록에 남은 글은 쓰지 않는다
+    assert "자전거" not in txt and ink[1] > 0.06 and ink[0] < 0.06, (txt, ink)
+    boxes[0]["form"]["skip"] = True                                       # 묶음을 양식에서 빼고 글 칸만 남긴 경우 — 조건 없는 보통 칸
+    d2 = forms.build_definition("t", boxes)
+    assert [x["key"] for x in d2["fields"]] == ["기타"] and "show_if" not in d2["fields"][0] and "pick" not in d2["fields"][0]
+    txt, _ = fill({"기타": "자전거"})
+    assert "자전거" in txt, txt
+
+
+def test_group_of_text_cells_only_has_no_place_of_its_own(tmp_path):
+    """글 칸만 묶으면(구조물명 기존 · 신규) 묶음 항목은 조사표 그림에 자리가 없다 — 쓰는 칸을 누르면 그 선택지."""
+    pdf = tmp_path / "글칸.pdf"
+    _mixed_pdf(pdf)
+    boxes = _mixed_boxes(text_kinds=tuple(MIXED))
+    d = forms.build_definition("t", boxes)
+    assert [x["key"] for x in d["fields"]] == ["조사 방법", *MIXED]
+    view, _ = build_view(str(pdf), boxes, d)
+    assert "조사 방법" not in view["items"] and all(k in view["items"] for k in MIXED)
+
+
+def test_pick_needs_a_condition():
+    assert "pick" not in definition_attrs({"form": {"type": "text", "pick": True}}, "text")
+    a = definition_attrs({"form": {"type": "text", "pick": True, "show_if": {"field": "g", "value": "기타"}}}, "text")
+    assert a["pick"] is True
+    d = forms.build_definition("t", [{"field": "기타", "page": 0, "x0": 0, "y0": 0, "x1": 9, "y1": 9, "mode": "text",
+                                       "form": {"show_if": {"field": "없는 항목", "value": "기타"}, "pick": True}}])
+    assert "show_if" not in d["fields"][0] and "pick" not in d["fields"][0]
+
+
 def test_photo_gps_of_validates_and_prefers_merged_value():
     e = {"meta": {"photo_gps": {"사진": {"lat": "37.5", "lon": 127, "alt": "x", "t": " 2026-10-21 10:00 "}}}}
     assert photo_gps_of(e, "사진") == {"lat": 37.5, "lon": 127.0, "t": "2026-10-21 10:00"}

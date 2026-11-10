@@ -54,6 +54,19 @@
     .thumb { width: 56px; height: 42px; object-fit: cover; border-radius: 4px; vertical-align: middle; border: 1px solid #dfe5da; }
     .form-state { font-size: 11px; padding: 2px 8px; border-radius: 999px; background: #eef7e5; color: #2f6e18; white-space: nowrap; }
     .form-state.closed { background: #fff4d6; color: #7a5b00; }
+    .form-state.cleared { background: #e8eefc; color: #2a4d9b; }
+    .sp-groups { margin-top: 8px; padding: 8px 10px; border-radius: 8px; background: #f6f8f3; }
+    .sp-glist { display: flex; flex-wrap: wrap; gap: 4px 12px; margin: 6px 0; font-size: 13px; }
+    .sp-glist label { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
+    .ws-lines { font-size: 13px; line-height: 1.7; margin: 6px 0 2px; }
+    .ws-lines .warn { color: #b42323; }
+    .ws-set { margin-top: 10px; padding: 10px 12px; border-radius: 10px; background: #f6f8f3; font-size: 13px; }
+    .ws-head { font-weight: 600; color: var(--text-sub); margin-bottom: 4px; }
+    .ws-set .chk-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin: 4px 0; }
+    .ws-num { width: 64px; padding: 2px 6px; }
+    .ws-dir { display: flex; gap: 6px; align-items: center; margin: 6px 0; flex-wrap: wrap; }
+    .ws-dir input { flex: 1; min-width: 220px; padding: 3px 6px; }
+    .ws-note { margin-top: 8px; line-height: 1.6; }
     .tpl-item.on { outline: 2px solid var(--accent); }
     .tpl-item .tpl-sub { font-size: 12px; color: var(--text-sub); white-space: nowrap; }
     .export-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
@@ -94,6 +107,9 @@
     .rv-table .opt-row select.preset { flex: 1; min-width: 140px; width: auto; }
     .rv-table .chk-inline { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--text-sub); white-space: nowrap; }
     .rv-table .chk-inline input { width: auto; }
+    .rv-table input.bad { border-color: #d33; background: #fff3f3; }
+    .rv-table .gkind { display: inline-flex; align-items: center; gap: 3px; font-size: 12px; padding: 1px 4px 1px 6px; border-radius: 6px; background: #f2f5ee; }
+    .rv-table .gkind select { width: auto; padding: 1px 2px; font-size: 12px; }
     .rv-table details.colopts { margin-top: 6px; }
     .rv-table details.colopts summary { cursor: pointer; font-size: 12px; color: var(--accent); }
     .rv-table .colopt { display: flex; gap: 6px; align-items: center; margin-top: 4px; }
@@ -163,7 +179,7 @@
           <div class="rv-tools">
             <button class="mini-btn" id="rvGroupBtn" type="button" disabled>☑ 고른 칸을 ‘하나만 고르기’로 묶기</button>
             <span class="muted" id="rvGroupHint">칸 여러 개(예: 도보 □ · 차량 □ · 선박 □) 중 하나만 고르게 하려면, 표 맨 왼쪽 ‘묶기’ 칸을 둘 이상 체크한 뒤 누르세요.
-              정해 둔 값만 고르게 하려면 유형을 ‘목록에서 고르기’로 바꾸고 선택지를 적거나 📋 목록을 불러오세요.</span>
+              묶은 칸마다 ‘√ 표시’ 또는 ‘글 쓰기’(예: 기타 칸에 내용)를 고를 수 있습니다. 정해 둔 값만 고르게 하려면 유형을 ‘목록에서 고르기’로 바꾸고 선택지를 적거나 📋 목록을 불러오세요.</span>
           </div>
           <div class="rv-body">
             <div class="rv-pages" id="rvPages"></div>
@@ -176,17 +192,17 @@
           </div>
         </div>
 
-        <details class="tpl-alt" id="tplAlt">
-          <summary>저장된 템플릿으로 만들기</summary>
+        <details class="tpl-alt" id="tplAlt" open>
+          <summary>저장된 템플릿으로 만들기 (템플릿 디자이너에서 만든 템플릿)</summary>
           <p class="muted">템플릿 디자이너에서 박스를 직접 다듬어 저장한 템플릿을 씁니다. 항목·유형은 템플릿의 박스를 따르고, 비어 있는 유형·필수는 항목 이름으로 채웁니다.
             <b>검토하고 만들기</b>를 누르면 위와 같은 검토 화면에서 목록에서 고르기·칸 묶기·필수를 정할 수 있습니다(고친 내용은 ‘… · 디지털 입력’ 템플릿으로 따로 저장되어, 원래 템플릿과 일괄 판독은 그대로입니다).</p>
           <div class="pub-row">
             <label for="tplSel">템플릿</label>
             <select id="tplSel"></select>
           </div>
-          <div style="display:flex;gap:8px;flex-wrap:wrap">
-            <button class="btn btn-download" id="publishBtn">📲 양식 만들기 · 공유 링크 받기</button>
-            <button class="btn outline" id="reviewTplBtn" type="button">🔍 검토하고 만들기</button>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+            <button class="btn btn-download" id="reviewTplBtn" type="button">🔍 검토하고 만들기 — 목록에서 고르기·칸 묶기·필수 정하기</button>
+            <button class="btn outline" id="publishBtn">📲 검토 없이 바로 만들기</button>
           </div>
         </details>
         <p class="muted" id="publishMsg"></p>
@@ -215,6 +231,31 @@
               </div>
             </div>
           </div>
+          <details class="tpl-alt ws-box" id="wsBox">
+            <summary>💾 웹 저장공간 — <span id="wsSum">…</span></summary>
+            <div class="ws-lines" id="wsLines"></div>
+            <div class="share-actions">
+              <button class="mini-btn" id="wsReleaseBtn" type="button" title="지울 때가 된 사진을 지금 확인해 웹에서 지웁니다">🧽 지금 정리</button>
+              <button class="mini-btn danger" id="wsClearBtn" type="button">🧹 웹에서 비우기</button>
+              <span class="muted" id="wsClearWhy"></span>
+            </div>
+            <div class="ws-set">
+              <div class="ws-head">모든 양식에 적용</div>
+              <label class="chk-row"><input type="checkbox" id="wsOn" /> 이 PC 에 받아 확인한 사진은
+                <input type="number" id="wsDays" min="7" max="365" class="ws-num" /> 일 뒤 웹에서 지우기 <span class="muted">(백업이 있어야 지움)</span></label>
+              <label class="chk-row">자동 백업 <input type="number" id="wsAuto" min="0" max="90" class="ws-num" /> 일마다 <span class="muted">(0 = 자동 백업 끔)</span></label>
+              <div class="ws-dir"><span>백업 폴더</span><input type="text" id="wsDir" /><button class="mini-btn" id="wsDirSave" type="button">저장</button></div>
+              <div class="share-actions">
+                <button class="mini-btn" id="wsBackupBtn" type="button">📦 지금 백업</button>
+                <button class="mini-btn" id="wsOpenBtn" type="button">📂 백업 폴더 열기</button>
+                <span class="muted" id="wsBackupInfo"></span>
+              </div>
+              <p class="muted" id="wsMsg"></p>
+              <p class="muted ws-note">웹(클라우드플레어)의 저장공간은 거의 사진이 차지합니다. 사진은 <b>이 PC 에 받은 파일이 받을 때와 같은지 다시 확인</b>하고, <b>받은 뒤 정한 날이 지나고</b>, <b>그 뒤에 만든 백업이 있을 때만</b> 웹에서 지웁니다(기록 글은 웹에 남음).
+                백업은 오토다타 폴더 밖(기본: 문서\AutoData 백업)에 zip 으로 만들고 최근 3개만 남깁니다 — 관리 키가 들어 있으니 남에게 주지 마세요. USB·클라우드 동기화 폴더를 백업 폴더로 하면 더 안전합니다.
+                <b>웹에서 비우기</b>는 입력을 닫은 지 7일이 지난 양식의 웹 기록·사진·그림을 모두 지웁니다(이 PC 자료는 그대로, 비우기 전에 백업). 비운 양식은 링크가 열리지 않습니다.</p>
+            </div>
+          </details>
         </div>
       </div>
 
@@ -271,8 +312,17 @@
           </div>
           <div class="ctx-box">
             <b>🌿 종 목록</b> <span class="muted" id="spInfo"></span>
-            <div class="muted">국명·학명 열이 있는 CSV·엑셀(예: 국가생물종목록에서 받은 파일) — 종명 칸 추천·학명 자동·목록에 없는 이름 확인</div>
+            <div class="muted">국가생물종목록 엑셀(국립생물자원관, KTSN·학명·대표국명) 또는 국명·학명 열이 있는 CSV·엑셀 — 종명 칸 추천·학명 자동·이명을 정명으로·같은 이름의 다른 종 가리기·목록에 없는 이름 확인</div>
             <button class="mini-btn" id="spPick" type="button">파일 올리기</button><input type="file" id="spFile" accept=".csv,.txt,.xlsx" hidden />
+            <button class="mini-btn" id="spAliasPick" type="button" title="이전 판 국가생물종목록(같은 KTSN 의 옛 학명·국명) 또는 이명표(이명 → 정명)">이명 더하기</button><input type="file" id="spAliasFile" accept=".csv,.txt,.xlsx" hidden />
+            <button class="mini-btn" id="spGbif" type="button" title="GBIF(세계생물다양성정보기구) 분류 체계에서 학명 동의어와 한글 이름을 가져와 이명으로 더합니다 — 아래에서 고른(없으면 양식들이 쓰는) 조사 분류군만, 인터넷 연결 필요">GBIF 이명 가져오기</button>
+            <button class="mini-btn" id="spOccPick" type="button" title="출현 기록(CSV·엑셀: 종명 · 날짜 · 조사구역 또는 위도·경도) — 받아 둔 기록과 함께 추천 순위·드문 종 확인에 씁니다">출현 기록 더하기</button><input type="file" id="spOccFile" accept=".csv,.txt,.xlsx" hidden />
+            <button class="mini-btn" id="spOccClear" type="button" title="올린 출현 기록을 지웁니다(받아 둔 기록에서 센 것은 남음)">출현 기록 지우기</button>
+            <div class="sp-groups" id="spGroups" hidden>
+              <div class="muted">조사 분류군(관리분류군)을 고르세요 — 고른 분류군의 종만 입력 화면에 보냅니다(같은 이름의 다른 분류군을 가립니다).</div>
+              <div class="sp-glist" id="spGList"></div>
+              <button class="mini-btn" id="spGApply" type="button">이 분류군으로 보내기</button>
+            </div>
           </div>
         </div>
         <div class="ctx-box" style="margin-top:10px">

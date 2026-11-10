@@ -196,6 +196,8 @@ def _fill_choice(page, font, marks: list[dict], value) -> None:
     chosen = value if isinstance(value, list) else [value]
     picked = {"".join(str(x).split()) for x in chosen if x not in (None, "", False)}
     for m in marks:
+        if m.get("text"):                                # 묶음의 글 칸 — √ 없이 그 칸에 글(그 칸의 박스가 채운다)
+            continue
         try:
             r = fitz.Rect(float(m["x0"]), float(m["y0"]), float(m["x1"]), float(m["y1"]))
         except (KeyError, TypeError, ValueError):
@@ -351,6 +353,7 @@ def fill_pdf(template_pdf: str, boxes: list[dict], entries: list[dict], out_path
     out = fitz.open()
     warnings: list[str] = []
     ordered = sorted(boxes, key=lambda b: b.get("order", 0))
+    kept = {str(b.get("field")) for b in boxes if not (b.get("form") or {}).get("skip")}   # 양식에 든 항목(조건 항목의 기준이 빠졌으면 조건을 보지 않는다)
     for e in entries:
         start = out.page_count
         out.insert_pdf(tpl)
@@ -362,8 +365,14 @@ def fill_pdf(template_pdf: str, boxes: list[dict], entries: list[dict], out_path
             key = b.get("field")
             if pno >= n_pages or mode == "title" or key is None:
                 continue
-            if "grouped" in (b.get("form") or {}):     # 다른 칸의 묶음('하나만 고르기')에 들어간 칸 — 묶음이 그 칸에 √ 를 찍으니 건드리지 않는다
+            fm = b.get("form") or {}
+            if "grouped" in fm and fm.get("skip"):     # 다른 칸의 묶음('하나만 고르기')에 들어간 √ 칸 — 묶음이 그 칸에 √ 를 찍으니 건드리지 않는다(글 칸은 제 값을 쓴다)
                 continue
+            si = fm.get("show_if") if fm.get("pick") else None
+            if isinstance(si, dict) and str(si.get("field")) in kept:   # 묶음의 글 칸 — 그 선택지를 고르지 않은 기록이면 쓰지 않는다
+                sv = values.get(si.get("field"))
+                if si.get("value") not in (sv if isinstance(sv, list) else [sv]):
+                    continue
             page = out[start + pno]
             try:
                 rect = fitz.Rect(float(b["x0"]), float(b["y0"]), float(b["x1"]), float(b["y1"]))

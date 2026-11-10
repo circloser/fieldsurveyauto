@@ -829,4 +829,6 @@ def definition_attrs(box: dict, base_type: str) -> dict:
     si = f.get("show_if")
     if isinstance(si, dict) and si.get("field") and si.get("value"):
         out["show_if"] = {"field": str(si["field"]), "value": str(si["value"])}
+        if f.get("pick"):                                # 칸 묶음의 글 칸 — 이 칸에 쓰려고 누르면 그 선택지를 고른 것으로
+            out["pick"] = True
     return out

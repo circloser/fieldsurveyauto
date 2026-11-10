@@ -26,6 +26,7 @@ async function loadTemplates() {
     ? names.map((n) => `<option value="${esc(n)}">${esc(n)}</option>`).join("")
     : `<option value="">저장된 템플릿이 없습니다 — 템플릿 디자이너에서 먼저 저장하세요</option>`;
   $("publishBtn").disabled = !names.length;
+  if ($("reviewTplBtn")) $("reviewTplBtn").disabled = !names.length;
 }
 
 $("publishBtn").addEventListener("click", async () => {
@@ -151,13 +152,21 @@ function renderReview() {
     const f = b.form || {}, on = !f.skip, fixed = FIXED[b.mode];
     const lead = f.grouped !== undefined ? (AUTO.boxes.find((x) => x.field === f.grouped && (x.form || {}).group_of) || { field: f.grouped }) : null;   // 다른 칸의 묶음에 들어간 칸
     let typeCell, detail = "";
-    if (lead) {
+    if (lead && f.pick && f.show_if) {       // 묶음의 글 칸 — 그 선택지를 고르면 이 칸에 글
+      typeCell = `<span class="fixed grp">묶음 ‘${esc(boxLabel(lead))}’ 의 글 칸</span>`;
+      detail = `<span class="tag">‘${esc(f.show_if.value)}’ 을 고르면 이 칸에 적음</span>`;
+    } else if (lead) {
       typeCell = `<span class="fixed grp">묶음 ‘${esc(boxLabel(lead))}’ 의 선택지</span>`;
       detail = `<span class="tag">선택지 이름: ${esc(optLabel(b))}</span>`;
     } else if (f.group_of) {                 // 칸을 묶은 '하나만 고르기'
+      const nText = (f.marks || []).filter((m) => m.text).length;
       typeCell = `<span class="fixed grp">하나만 고르기(칸 묶음)</span>`;
       detail = `<input type="text" class="opt" data-k="options" placeholder="선택지 (쉼표로 구분)" value="${esc((f.options || []).join(", "))}" title="묶은 칸 순서대로의 선택지 이름">`
-        + `<div class="opt-row"><span class="tag" title="PDF 에서 고른 칸에 √">칸 ${(f.marks || []).length}개 · 고른 칸에 √</span>`
+        + (f.group_new ? `<div class="opt-row gkinds" title="칸마다 고르면 √ 를 찍을지, 그 칸에 글을 쓸지">`
+            + (f.options || []).map((o, j) => `<label class="gkind"><span>${esc(o)}</span><select data-k="gkind" data-j="${j}">`
+              + `<option value="mark">√ 표시</option><option value="text"${((f.marks || [])[j] || {}).text ? " selected" : ""}>글 쓰기</option></select></label>`).join("")
+            + `</div>` : "")
+        + `<div class="opt-row"><span class="tag" title="PDF 에서 고른 칸에 √(글 칸은 그 칸에 글)">칸 ${(f.marks || []).length}개 · 고른 칸에 √${nText ? ` · 글 칸 ${nText}개` : ""}</span>`
         + `<button type="button" class="mini-btn" data-k="ungroup">묶음 풀기</button></div>`
         + `<input type="text" class="opt" data-k="hint" placeholder="안내 문구(선택)" value="${esc(f.hint || "")}">`;
     } else if (fixed) {
@@ -205,13 +214,15 @@ function renderReview() {
 
 function groupState() {
   const n = GROUP_SEL.size;
+  if (!$("rvGroupBtn")) return;                  // 예전 화면 html(캐시) — 묶기 단추가 없다
   $("rvGroupBtn").disabled = n < 2;
   $("rvGroupBtn").textContent = n >= 2 ? `☑ 고른 칸 ${n}개를 ‘하나만 고르기’로 묶기` : "☑ 고른 칸을 ‘하나만 고르기’로 묶기";
 }
+function numless(s) { return String(s).replace(/^\s*(?:[①-⑳㉑-㉟]\s*|\d{1,2}[.)]\s+)/, ""); }   // 앞 번호(①·1.) 떼기
 function commonName(ms) {                // 묶음 이름 짐작 — 체크 칸의 묶음 이름 → 이름의 같은 앞부분
   const g = (ms[0].form || {}).group;
   if (g && ms.every((b) => (b.form || {}).group === g)) return g;
-  const names = ms.map((b) => String(b.field || "").replace(/^P\d+_/, ""));
+  const names = ms.map((b) => numless(String(b.field || "").replace(/^P\d+_/, "")));
   let p = names[0] || "";
   for (const s of names) while (p && !s.startsWith(p)) p = p.slice(0, -1);
   p = p.replace(/[\s_·:(-]+$/, "");
@@ -222,41 +233,103 @@ function groupSelected() {
   if (idx.length < 2) return;
   const ms = idx.map((i) => AUTO.boxes[i]);
   if (new Set(ms.map((b) => b.page)).size > 1) { alert("같은 쪽에 있는 칸만 묶을 수 있습니다."); return; }
-  const labels = [];
+  let labels = [];
   for (const b of ms) { const base = optLabel(b); let l = base, n = 2; while (labels.includes(l)) l = `${base} (${n++})`; labels.push(l); }
-  const name = prompt(`묶은 항목의 이름(조사자에게 보이는 이름)을 적으세요.\n이 칸들 중 하나만 고를 수 있습니다: ${labels.join(" · ")}`, commonName(ms));
+  // 칸 이름의 번호와 같은 앞부분은 선택지 이름에서 뗀다('하천명_신1_유'·'하천명_신1_무' → '유'·'무', '⑤ 구조물명(기존)'·'⑥ 구조물명(신규)' → '기존'·'신규')
+  let core = labels.map(numless);
+  if (core.some((l) => !l) || new Set(core).size !== core.length) core = labels.slice();
+  let pre = core[0];
+  for (const l of core) while (pre && !l.startsWith(pre)) pre = pre.slice(0, -1);
+  const cut = Math.max(pre.lastIndexOf("_"), pre.lastIndexOf(" "), pre.lastIndexOf("·"), pre.lastIndexOf("(")) + 1;
+  let short = cut > 0 ? core.map((l) => l.slice(cut)) : core;
+  if (cut > 0 && pre[cut - 1] === "(") short = short.map((l) => l.replace(/\)$/, ""));
+  if (short.every((l) => l.trim()) && new Set(short).size === short.length) labels = short.map((l) => l.trim());
+  // 칸마다 √ 표시 또는 글 쓰기 — 이름이 '기타·직접 입력·사유·내용·비고·그 밖'인 글 칸은 글, 나머지는 √(검토 화면에서 바꿀 수 있다)
+  const kinds = ms.map((b, j) => (b.mode !== "check" && TEXT_OPT.test(labels[j]) ? "text" : "mark"));
+  const name = prompt(`묶은 항목의 이름(조사자에게 보이는 이름)을 적으세요.\n이 칸들 중 하나만 고를 수 있습니다: `
+    + labels.map((l, j) => l + (kinds[j] === "text" ? "(글)" : "")).join(" · "), commonName(ms));
   if (name === null) return;
-  const lead = ms[0], li = idx[0], label = name.trim() || labels.join("·");
+  const first = ms[0], label = name.trim() || labels.join("·");
   // 묶은 항목의 기록 이름(엑셀 열 이름)은 묶음 이름 — 다른 칸과 겹치면 '(2)'
-  const taken = new Set(AUTO.boxes.filter((b) => b !== lead).map((b) => b.field));
-  let key = label.replace(/\s+/g, " ").slice(0, 60), n = 2;
-  while (taken.has(key)) key = `${label} (${n++})`;
+  const taken = new Set(AUTO.boxes.map((b) => b.field));
+  const k0 = label.replace(/\s+/g, " ").slice(0, 60).trim();
+  let key = k0, n = 2;
+  while (taken.has(key)) key = `${k0} (${n++})`;
   const saved = ms.map((b) => ({ field: b.field, mode: b.mode, use_anchor: b.use_anchor, x0: b.x0, y0: b.y0, x1: b.x1, y1: b.y1, form: JSON.parse(JSON.stringify(b.form || {})) }));
-  const oldKey = lead.field;
-  lead.form = { type: "choice", label, options: labels, multiple: false,
-                required: ms.some((b) => !!(b.form || {}).required),
-                marks: ms.map((b, j) => ({ label: labels[j], x0: b.x0, y0: b.y0, x1: b.x1, y1: b.y1, cell: true })), group_of: saved };
-  lead.field = key; lead.use_anchor = false;
-  lead.mode = "text";                    // 체크 칸이었어도 묶은 항목은 고르기(PDF 는 고른 칸에 √)
-  lead.x0 = Math.min(...ms.map((b) => b.x0)); lead.y0 = Math.min(...ms.map((b) => b.y0));
-  lead.x1 = Math.max(...ms.map((b) => b.x1)); lead.y1 = Math.max(...ms.map((b) => b.y1));
-  for (const b of ms.slice(1)) b.form = { ...(b.form || {}), skip: true, grouped: key };
-  AUTO.boxes.forEach((x) => { const si = (x.form || {}).show_if; if (si && si.field === oldKey) si.field = key; });
+  // 묶음 항목은 새 박스(묶은 칸 전체 자리) — 칸들은 그대로 두고 √ 칸은 입력에서 빼고, 글 칸은 그 선택지를 고르면 쓰는 칸으로.
+  // 순서 번호는 묶은 칸 중 가장 앞 번호 자리(디자이너에서 순서를 바꾼 템플릿도 묶음이 그 칸들보다 앞에 오게)
+  const ords = ms.map((b) => b.order).filter((o) => typeof o === "number" && o > 0);
+  const at = ords.length ? Math.min(...ords) : 0;
+  AUTO.boxes.forEach((b) => { if ((b.order || 0) >= at && at) b.order += 1; });
+  const lead = { field: key, page: first.page, mode: "text", use_anchor: false, order: at || undefined,
+                 x0: Math.min(...ms.map((b) => b.x0)), y0: Math.min(...ms.map((b) => b.y0)),
+                 x1: Math.max(...ms.map((b) => b.x1)), y1: Math.max(...ms.map((b) => b.y1)),
+                 form: { type: "choice", label, options: labels, multiple: false, required: ms.some((b) => !!(b.form || {}).required),
+                         marks: ms.map((b, j) => ({ label: labels[j], x0: b.x0, y0: b.y0, x1: b.x1, y1: b.y1, cell: true })),
+                         group_of: saved, group_new: true } };
+  const li = AUTO.boxes.indexOf(first);
+  AUTO.boxes.splice(li, 0, lead);
+  ms.forEach((b, j) => setMember(lead, b, j, kinds[j]));
   GROUP_SEL.clear();
   renderReview();
   const r = $("rvTable").querySelector(`tr[data-i="${li}"]`); if (r) r.scrollIntoView({ block: "center", behavior: "smooth" });
 }
+const TEXT_OPT = /^(?:기타|직접\s*(?:입력|기재|기입)|사유|내용|비고|그\s*[밖외])(?:$|[\s(:：_·\-])/;
+const pickHint = (o) => `‘${o}’ 을 고른 경우 적습니다`;
+function setMember(lead, b, j, kind) {      // 묶음에 든 칸 j — 'mark' = 입력에서 빼고 묶음이 그 칸에 √, 'text' = 그 선택지를 고르면 그 칸에 글
+  const s = lead.form.group_of[j], m = lead.form.marks[j], opt = lead.form.options[j];
+  const base = JSON.parse(JSON.stringify(s.form || {}));
+  b.mode = s.mode;
+  if (kind === "text") {
+    for (const k of ["skip", "marks", "options", "multiple", "display", "other", "group"]) delete base[k];
+    b.mode = s.mode === "check" ? "text" : s.mode;
+    const t = base.type || (s.mode === "number" ? "number" : "text");
+    b.form = { ...base, type: ["number", "date", "time", "datetime"].includes(t) ? t : "text",
+               label: `${lead.form.label} — ${opt}`, required: true, hint: base.hint || pickHint(opt),
+               show_if: { field: lead.field, value: opt }, pick: true, grouped: lead.field };
+    if (lead.form.skip) b.form.skip = true;  // 묶음을 양식에서 뺀 상태면 글 칸도 뺀다
+    m.text = true;
+  } else {
+    b.form = { ...base, skip: true, grouped: lead.field };
+    delete m.text;
+  }
+}
+function relinkMembers(lead, oldLabel) {   // 묶음의 글 칸 j ↔ 선택지 j — 이름이 바뀌면 조건·이름('보 형식 — 기타')·안내도 자리대로 따라간다
+  const f = lead.form || {}, ol = oldLabel === undefined ? f.label : oldLabel;
+  (f.group_of || []).forEach((s, j) => {
+    const x = AUTO.boxes.find((y) => y !== lead && y.field === s.field && (y.form || {}).grouped === lead.field);
+    const xf = x && x.form;
+    if (!xf || !xf.pick || !xf.show_if || f.options[j] === undefined) return;
+    const old = xf.show_if.value, opt = f.options[j];
+    if (!xf.label || xf.label === `${ol} — ${old}`) xf.label = `${f.label} — ${opt}`;
+    if (xf.hint === pickHint(old)) xf.hint = pickHint(opt);
+    xf.show_if.value = opt;
+  });
+}
 function ungroup(i) {
   const lead = AUTO.boxes[i]; if (!lead) return;
-  const saved = (lead.form || {}).group_of || [], key = lead.field;
+  const saved = (lead.form || {}).group_of || [], key = lead.field, fresh = !!lead.form.group_new;
   const members = AUTO.boxes.filter((x) => x !== lead && (x.form || {}).grouped === key);
-  saved.forEach((s, j) => {                 // 첫 칸 = 묶음 항목 자신, 나머지 = 묶음에 들어간 칸(칸 이름으로 찾는다)
-    const b = j === 0 ? lead : (members.find((x) => x.field === s.field) || null);
+  saved.forEach((s, j) => {                 // 예전 묶음은 첫 칸 = 묶음 항목 자신, 나머지 = 묶음에 들어간 칸(칸 이름으로 찾는다)
+    const b = j === 0 && !fresh ? lead : (members.find((x) => x.field === s.field) || null);
     if (!b) return;
     Object.assign(b, { field: s.field, mode: s.mode, use_anchor: s.use_anchor, x0: s.x0, y0: s.y0, x1: s.x1, y1: s.y1 }); b.form = s.form;
   });
-  for (const x of members) if ((x.form || {}).grouped === key) { delete x.form.grouped; delete x.form.skip; }   // 저장된 모양이 없는 칸도 풀어 둔다
-  AUTO.boxes.forEach((x) => { const si = (x.form || {}).show_if; if (si && si.field === key && saved[0]) si.field = saved[0].field; });
+  for (const x of members) {                // 저장된 모양이 없는 칸도 풀어 둔다
+    const xf = x.form || {};
+    if (xf.grouped !== key) continue;
+    delete xf.grouped; delete xf.skip; delete xf.pick;
+    if (xf.show_if && xf.show_if.field === key) delete xf.show_if;
+  }
+  if (fresh) {                              // 새 묶음 — 묶음 박스를 빼고 번호를 되돌린다
+    const at = lead.order || 0;
+    AUTO.boxes.splice(i, 1);
+    if (at) AUTO.boxes.forEach((b) => { if ((b.order || 0) > at) b.order -= 1; });
+    AUTO.boxes.forEach((x) => { const si = (x.form || {}).show_if; if (si && si.field === key) delete x.form.show_if; });
+  } else {
+    AUTO.boxes.forEach((x) => { const si = (x.form || {}).show_if; if (si && si.field === key && saved[0]) si.field = saved[0].field; });
+  }
+  GROUP_SEL.clear();
   renderReview();
 }
 async function saveSet(i) {
@@ -271,7 +344,17 @@ async function saveSet(i) {
     $("autoMsg").textContent = `목록 ‘${name.trim()}’ 을 저장했습니다 — 📋 목록 불러오기에서 고를 수 있습니다.`;
   } catch (e) { alert("저장하지 못했습니다: " + e.message); }
 }
-$("rvGroupBtn").addEventListener("click", groupSelected);
+if ($("rvGroupBtn")) $("rvGroupBtn").addEventListener("click", groupSelected);
+$("rvTable").addEventListener("focusout", (e) => {   // 선택지 칸을 떠나면 — 다음 고치기는 그때의 자리로, 받아들이지 않은 글은 되돌린다
+  const el = e.target;
+  if (!el || !el.dataset || el.dataset.k !== "options" || !AUTO) return;
+  delete el._links; delete el._n;
+  if (el.classList.contains("bad")) {
+    const b = AUTO.boxes[+el.closest("tr").dataset.i];
+    if (b) el.value = ((b.form || {}).options || []).join(", ");
+    el.classList.remove("bad"); el.title = "묶은 칸 순서대로의 선택지 이름";
+  }
+});
 
 function hot(i, on) {
   const d = $("rvPages").querySelector(`.rv-box[data-i="${i}"]`), r = $("rvTable").querySelector(`tr[data-i="${i}"]`);
@@ -292,6 +375,12 @@ function onReviewEdit(i, tr, el) {
     renderReview(); return;
   }
   if (k === "other") { if (el.checked) f.other = f.other || "직접 입력"; else delete f.other; return; }
+  if (k === "gkind") {                                 // 묶음의 칸 j — √ 표시 / 글 쓰기
+    const j = +el.dataset.j, s = (f.group_of || [])[j];
+    const mb = s && AUTO.boxes.find((x) => x !== b && x.field === s.field && (x.form || {}).grouped === b.field);
+    if (mb) setMember(b, mb, j, el.value);
+    renderReview(); return;
+  }
   if (k === "colopt") {                                // 표 열의 목록
     const col = el.dataset.col, list = el.value.split(/[,，、]/).map((s) => s.trim()).filter(Boolean);
     f.col_opts = f.col_opts || {};
@@ -302,21 +391,38 @@ function onReviewEdit(i, tr, el) {
   }
   if (k === "on") {
     if (el.checked) delete f.skip; else f.skip = true;
+    if (f.group_of) {                                  // 묶음을 빼면 그 글 칸도 함께 빼고, 다시 넣으면 함께 넣는다
+      AUTO.boxes.forEach((x) => { const xf = x.form || {}; if (x !== b && xf.grouped === b.field && xf.pick) { if (el.checked) delete xf.skip; else xf.skip = true; } });
+      renderReview(); return;
+    }
     tr.classList.toggle("off", !el.checked); syncBoxes();
     const s = tr.querySelector('[data-k="sel"]'); if (s) { s.disabled = !el.checked; if (!el.checked) { s.checked = false; GROUP_SEL.delete(i); tr.classList.remove("picked"); groupState(); } }
   }
-  else if (k === "label") f.label = el.value.trim();
+  else if (k === "label") { const old = f.label; f.label = el.value.trim(); if (f.group_of) relinkMembers(b, old); }
   else if (k === "required") f.required = el.checked;
   else if (k === "hint") f.hint = el.value.trim();
   else if (k === "options") {
-    const before = f.options || [];
-    f.options = el.value.split(/[,，、]/).map((s) => s.trim()).filter(Boolean);
-    // PDF 의 √ 자리(marks)는 선택지 순서대로 — 이름을 고치면 같은 자리의 이름도 바꾸고, 그 선택지를 보는 조건 항목도 따라간다
-    (f.marks || []).forEach((m, j) => { if (j < f.options.length) m.label = f.options[j]; });
-    before.forEach((old, j) => {
-      const now = f.options[j];
-      if (now && now !== old) AUTO.boxes.forEach((x) => { const si = (x.form || {}).show_if; if (si && si.field === b.field && si.value === old) si.value = now; });
-    });
+    const before = f.options || [], list = el.value.split(/[,，、]/).map((s) => s.trim()).filter(Boolean);
+    if (f.group_of) {                                  // 칸 묶음 — 선택지 j 가 칸 j: 묶은 칸 수만큼, 겹치지 않게 적어야 바뀐다
+      const n = (f.marks || []).length, ok = list.length === n && new Set(list).size === n;
+      el.classList.toggle("bad", !ok);
+      el.title = ok ? "묶은 칸 순서대로의 선택지 이름" : `묶은 칸 ${n}개의 이름을 순서대로, 겹치지 않게 쉼표로 적으세요`;
+      if (!ok) return;
+    }
+    // 그 선택지를 보는 조건 항목은 고치기 시작할 때의 자리로 따라간다(지웠다 다시 쓰거나 이름을 맞바꿔도 섞이지 않게)
+    if (!el._links) {
+      el._n = before.length;
+      el._links = AUTO.boxes.filter((x) => { const xf = x.form || {}; return (xf.show_if || {}).field === b.field && !(f.group_of && xf.grouped === b.field && xf.pick); })
+        .map((x) => [x.form.show_if, before.indexOf(x.form.show_if.value)]);
+    }
+    f.options = list;
+    // PDF 의 √ 자리(marks)는 선택지 순서대로 — 이름을 고치면 같은 자리의 이름도 바꾼다
+    (f.marks || []).forEach((m, j) => { if (j < list.length) m.label = list[j]; });
+    if (list.length === el._n) { for (const [si, j] of el._links) if (j >= 0) si.value = list[j]; }
+    else if (el._links.every(([si, j]) => j < 0 || list.includes(si.value))) {   // 선택지를 더하거나 뺐고 조건 값은 그대로 있음 — 새 자리로 다시 잡는다
+      el._n = list.length; el._links = el._links.map(([si]) => [si, list.indexOf(si.value)]);
+    }
+    if (f.group_of) relinkMembers(b);
   }
   else if (k === "type") {
     const t = el.value, wasChoice = f.type === "choice";
@@ -363,7 +469,7 @@ async function autoPublish() {
 function resetAuto() { AUTO = null; GROUP_SEL.clear(); $("autoReview").hidden = true; drop.hidden = false; $("rvPages").innerHTML = ""; $("rvTable").innerHTML = ""; }
 $("autoPublishBtn").addEventListener("click", autoPublish);
 // 저장된 템플릿 → 같은 검토 화면(목록에서 고르기·칸 묶기·필수를 정하고 만들기)
-$("reviewTplBtn").addEventListener("click", async () => {
+if ($("reviewTplBtn")) $("reviewTplBtn").addEventListener("click", async () => {
   const template = $("tplSel").value;
   if (!template) { alert("템플릿을 고르세요."); return; }
   $("publishMsg").textContent = ""; $("autoMsg").textContent = "";
@@ -401,7 +507,7 @@ function renderList() {
     const li = document.createElement("li"); li.className = "tpl-item" + (f.id === SELECTED ? " on" : "");
     li.innerHTML = `<span class="tpl-name">📲 ${esc(f.title)}</span>
       <span class="tpl-sub">${esc(f.template)} · ${esc((f.created || "").slice(0, 10))} · ${f.count || 0}건</span>
-      <span class="form-state ${f.closed ? "closed" : ""}">${f.closed ? "입력 닫힘" : "입력 열림"}</span>
+      <span class="form-state ${f.web_cleared ? "cleared" : (f.closed ? "closed" : "")}">${f.web_cleared ? "웹에서 비움 · PC 보관" : (f.closed ? "입력 닫힘" : "입력 열림")}</span>
       <button class="tpl-load" data-id="${esc(f.id)}">${f.id === SELECTED ? "보는 중" : "선택"}</button>`;
     li.querySelector(".tpl-load").addEventListener("click", () => selectForm(f.id));
     host.appendChild(li);
@@ -428,8 +534,10 @@ function renderDetail() {
   $("openLink").href = f.share_url;
   $("shareMeta").textContent = `템플릿 ${f.template} · 만든 날 ${(f.created || "").replace("T", " ").slice(0, 16)}`
     + (f.gps ? " · 위치(GPS) 기록" : "") + ` · ${f.closed ? "입력 닫힘" : "입력 열림"}`
-    + (f.synced ? ` · 마지막 가져오기 ${f.synced.replace("T", " ").slice(0, 16)}` : "");
+    + (f.synced ? ` · 마지막 가져오기 ${f.synced.replace("T", " ").slice(0, 16)}` : "")
+    + (f.web_cleared ? ` · 웹에서 비움 ${localTime(f.web_cleared)} — 링크는 더 이상 열리지 않고, 기록·사진은 이 PC 에 있습니다` : "");
   $("closeBtn").textContent = f.closed ? "▶ 입력 다시 열기" : "⏸ 입력 닫기";
+  $("closeBtn").hidden = !!f.web_cleared;
   $("excelBtn").href = `/api/forms/${f.id}/excel`;
   $("pdfBtn").href = `/api/forms/${f.id}/pdf`;
   $("proofBtn").href = `/api/forms/${f.id}/pdf?proof=1`;
@@ -437,12 +545,92 @@ function renderDetail() {
   $("pdfBtn").setAttribute("aria-disabled", f.has_pdf ? "false" : "true");
   $("pdfBtn").title = f.has_pdf ? "" : "이 양식의 템플릿에는 양식 PDF 가 없어 조사표 PDF 를 만들 수 없습니다";
   $("exportMsg").textContent = f.has_pdf ? "" : "이 템플릿은 양식 PDF 없이 저장되어 현장조사표 PDF 는 만들 수 없습니다. 템플릿 디자이너에서 양식 PDF 를 연 채로 저장한 뒤 양식을 다시 만들면 됩니다.";
-  const paper = !!(f.has_pdf && f.view_pages > 0);      // 종이 원본 대조는 조사표 그림(양식 PDF)이 있는 양식만
+  const paper = !!(f.has_pdf && f.view_pages > 0) && !f.web_cleared;   // 종이 원본 대조는 조사표 그림(양식 PDF)이 있는 양식만(웹에서 비운 양식은 웹 기능 없음)
   $("sheetCard").hidden = !paper;
   if (paper) { tLink(f); loadSheets(); }
-  $("ctxCard").hidden = false; renderCtx(f);
+  $("ctxCard").hidden = !!f.web_cleared; if (!f.web_cleared) renderCtx(f);
+  renderWS(); loadWS();
   startTimer();
 }
+
+// ---- 웹 저장공간 절약(core/web_storage.py) — 사진 지우기 설정·백업·웹에서 비우기
+let WS = null, WS_AT = 0;
+function localTime(iso) { const d = new Date(iso); return isNaN(d) ? String(iso || "") : `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")} ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`; }
+function fmtBytes(n) { n = Number(n) || 0; return n >= 1 << 30 ? (n / (1 << 30)).toFixed(2) + "GB" : n >= 1 << 20 ? (n / (1 << 20)).toFixed(1) + "MB" : Math.max(0, Math.round(n / 1024)) + "KB"; }
+async function loadWS() { try { WS = await api("/api/forms/web_storage"); WS_AT = Date.now(); } catch (e) { WS = null; } renderWS(); }
+function renderWS() {
+  const f = current(), box = $("wsBox");
+  if (!box) return;
+  if (!f || !WS) { box.hidden = !f; return; }
+  box.hidden = false;
+  const s = WS.settings || {}, fs = (WS.forms || []).find((x) => x.id === f.id) || {}, ph = fs.photos || {};
+  const webB = fs.web_bytes != null ? fs.web_bytes : f.web_bytes;
+  $("wsSum").textContent = f.web_cleared ? "웹에서 비움(기록·사진은 이 PC 에 보관)"
+    : `이 양식 웹 ${webB != null ? fmtBytes(webB) : "?"} · 사진 ${ph.local || 0}장 중 웹에서 지운 ${ph.released || 0}장 · 모든 양식 웹 ${fmtBytes(WS.web_bytes)}`;
+  const L = [];
+  if (!f.web_cleared) {
+    if (!s.photo_release) L.push("사진 지우기가 꺼져 있습니다 — 웹의 사진은 양식을 지울 때까지 남습니다.");
+    else {
+      if (ph.waiting) L.push(`받은 지 ${s.days}일이 안 된 사진 ${ph.waiting}장 — ${ph.next_at ? localTime(ph.next_at).slice(0, 10) + "부터" : "날이 지나면"} 웹에서 지웁니다.`);
+      if (ph.need_backup) L.push(`<b>백업 뒤에 지울 사진 ${ph.need_backup}장</b> — ${s.auto_backup_days ? `자동 백업(${s.auto_backup_days}일마다)을 기다리거나 ` : ""}📦 지금 백업을 누르세요.`);
+      if (ph.due) L.push(`지금 지울 수 있는 사진 ${ph.due}장 — 가져오기 때 한 시간에 한 번 저절로(또는 🧽 지금 정리).`);
+    }
+    if (ph.broken) L.push(`<span class="warn">이 PC 에 파일이 없는 사진 ${ph.broken}장 — 이 사진들은 웹에서 지우지 않습니다.</span>`);
+    if (f.release_error) L.push(`<span class="warn">마지막 정리 실패: ${esc(f.release_error)}</span>`);
+  }
+  $("wsLines").innerHTML = L.map((x) => `<div>${x}</div>`).join("");
+  $("wsReleaseBtn").hidden = !!f.web_cleared || !s.photo_release;
+  $("wsClearBtn").hidden = !!f.web_cleared;
+  $("wsClearBtn").disabled = !fs.can_clear;
+  $("wsClearWhy").textContent = f.web_cleared ? "" : (fs.can_clear ? "웹의 기록·사진·그림을 모두 지울 수 있습니다(이 PC 에는 그대로)." : (fs.clear_why || ""));
+  const a = document.activeElement;
+  if (a !== $("wsDays")) $("wsDays").value = s.days || 30;
+  if (a !== $("wsAuto")) $("wsAuto").value = s.auto_backup_days != null ? s.auto_backup_days : 7;
+  if (a !== $("wsDir")) $("wsDir").value = s.backup_dir || "";
+  $("wsOn").checked = !!s.photo_release;
+  $("wsBackupInfo").textContent = WS.backup ? `마지막 백업 ${localTime(WS.backup.at)} · ${fmtBytes(WS.backup.size)} · 파일 ${WS.backup.files}개` : "아직 백업이 없습니다.";
+}
+async function wsSave(changes) {
+  try { WS = await api("/api/forms/web_storage", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(changes) }); WS_AT = Date.now(); $("wsMsg").textContent = "저장했습니다."; }
+  catch (e) { $("wsMsg").textContent = "저장하지 못했습니다: " + e.message; }
+  renderWS();
+}
+$("wsOn").addEventListener("change", () => wsSave({ photo_release: $("wsOn").checked }));
+$("wsDays").addEventListener("change", () => wsSave({ days: Number($("wsDays").value) }));
+$("wsAuto").addEventListener("change", () => wsSave({ auto_backup_days: Number($("wsAuto").value) }));
+$("wsDirSave").addEventListener("click", () => wsSave({ backup_dir: $("wsDir").value.trim() }));
+$("wsBackupBtn").addEventListener("click", async () => {
+  showOverlay("백업을 만드는 중… (사진이 많으면 몇 분 걸릴 수 있습니다)");
+  try { const d = await api("/api/forms/backup", { method: "POST" }); WS = d; WS_AT = Date.now(); $("wsMsg").textContent = `백업했습니다 — ${d.made.path}`; }
+  catch (e) { $("wsMsg").textContent = "백업하지 못했습니다: " + e.message; } finally { hideOverlay(); renderWS(); }
+});
+$("wsOpenBtn").addEventListener("click", async () => {
+  try { await api("/api/forms/backup/open", { method: "POST" }); } catch (e) { $("wsMsg").textContent = e.message; }
+});
+$("wsReleaseBtn").addEventListener("click", async () => {
+  const f = current(); if (!f) return;
+  showOverlay("지울 때가 된 사진을 확인하는 중…");
+  try {
+    const d = await api(`/api/forms/${f.id}/release_now`, { method: "POST" });
+    Object.assign(f, d.form || {});
+    $("wsMsg").textContent = d.released_now ? `사진 ${d.released_now}장을 웹에서 지웠습니다(이 PC 에는 그대로).` : "지금 지울 사진이 없습니다.";
+    if (d.kept) $("wsMsg").textContent += ` 파일이 받을 때와 달라 남긴 사진 ${d.kept}장.`;
+  } catch (e) { $("wsMsg").textContent = "정리하지 못했습니다: " + e.message; } finally { hideOverlay(); loadWS(); }
+});
+$("wsClearBtn").addEventListener("click", async () => {
+  const f = current(); if (!f) return;
+  if (!confirm(`'${f.title}' 의 웹 기록·사진·쪽 그림을 모두 지웁니다.\n\n`
+    + "· 먼저 마지막으로 가져오고, 사진을 다 받았는지 확인한 뒤 백업을 만듭니다.\n"
+    + "· 이 PC 의 기록·사진·엑셀·PDF 내보내기는 그대로입니다.\n"
+    + "· 조사자 링크는 더 이상 열리지 않고, 이 양식은 다시 열 수 없습니다.\n\n웹에서 비울까요?")) return;
+  showOverlay("마지막으로 가져오고 백업한 뒤 웹에서 비우는 중…");
+  try {
+    const d = await api(`/api/forms/${f.id}/web_clear`, { method: "POST" });
+    Object.assign(f, d.form || {});
+    $("wsMsg").textContent = `웹에서 비웠습니다 — 백업: ${d.backup.path}`;
+    renderList(); renderDetail();
+  } catch (e) { alert("웹에서 비우지 못했습니다: " + e.message); } finally { hideOverlay(); loadWS(); }
+});
 
 // ---- 현장 맥락 · 조사구역 · 종 목록 · 조사자 링크(core/fieldctx.py)
 const CTX_NAME = { zone: "조사구역", zone_code: "구역 코드", lat: "위도", lon: "경도", coord: "좌표", date: "오늘 날짜", time: "지금 시각",
@@ -457,7 +645,8 @@ function renderCtx(f) {
   }
   $("ctxFields").innerHTML = items.length ? "칸별 출처: " + items.join(" · ") + (def.weather ? "" : " · <i>날씨 자동 입력은 양식을 만들 때 켭니다</i>") : "이 양식에는 맥락 출처로 채울 칸이 없습니다(라벨로 찾지 못함).";
   $("zoneInfo").textContent = (f.zones || []).length ? `${f.zones.length}개 — ` + f.zones.slice(0, 4).map((z) => z.name).join(", ") + (f.zones.length > 4 ? " …" : "") : "아직 없음";
-  $("spInfo").textContent = f.species_n ? `${f.species_n}종` : "아직 없음";
+  if (f.sp_ver && SP_STATUS && (SP_STATUS.groups || []).length) spGroups(SP_STATUS.groups, f.sp_groups || []); else $("spGroups").hidden = true;   // 양식마다 그 양식의 분류군
+  $("spInfo").textContent = f.species_n ? (f.sp_ver ? `${f.sp_ver} · ${(f.sp_groups || []).join("·")} ${f.species_n}종${f.sp_occ ? ` · 출현 기록 ${f.sp_occ}건` : ""}` : `${f.species_n}종`) : "아직 없음";
   const sv = f.surveyors || [];
   $("svTable").innerHTML = sv.length ? `<thead><tr><th>조사자</th><th>소속</th><th>자격 번호</th><th>기한</th><th>링크</th><th></th></tr></thead><tbody>`
     + sv.map((s) => `<tr><td>${esc(s.name)}</td><td>${esc(s.org || "")}</td><td>${esc(s.license || "")}</td><td>${esc(s.expires || "")}</td>`
@@ -471,10 +660,108 @@ async function ctxUpload(kind, file) {
   try {
     const d = await api(`/api/forms/${f.id}/${kind}`, { method: "POST", body: fd });
     if (kind === "zones") { f.zones = d.zones; $("ctxMsg").textContent = `조사구역 ${d.zones.length}개를 올렸습니다 — 입력 화면을 다시 열면 위치로 구역 칸을 채웁니다.`; }
-    else { f.species_n = d.species; $("ctxMsg").textContent = `종 목록 ${d.species}종을 올렸습니다(예: ${(d.sample || []).map((x) => x[0] + (x[1] ? " " + x[1] : "")).join(", ")}).`; }
+    else spDone(f, d);
     renderCtx(f);
   } catch (e) { $("ctxMsg").textContent = "올리지 못했습니다: " + e.message; } finally { hideOverlay(); }
 }
+// 국가생물종목록 — 조사 분류군(관리분류군) 고르기
+let SP_STATUS = null;                                  // 이 PC 의 종 사전(판·관리분류군) — 국가생물종목록을 쓰는 양식에서 분류군 바꾸기
+async function loadSpStatus() { try { SP_STATUS = await api("/api/species"); } catch (e) { SP_STATUS = null; } const f = current(); if (f && !$("ctxCard").hidden) renderCtx(f); }
+loadSpStatus();
+function spDone(f, d) {
+  if (d.form) Object.assign(f, d.form);
+  if (d.ver) loadSpStatus();
+  if (d.need_groups) { spGroups(d.groups || [], []); $("ctxMsg").textContent = `${d.ver} 을 이 PC 에 저장했습니다 — 조사 분류군을 골라 보내세요.`; return; }
+  if (d.groups && d.all_groups) spGroups(d.all_groups, d.groups);
+  f.species_n = d.species;
+  $("ctxMsg").textContent = d.ver
+    ? `${d.ver} 에서 ${d.groups.join("·")} ${d.species}종(이명 ${d.alias}개)을 보냈습니다 — 예: ${(d.sample || []).map((x) => x[0] + " " + x[1]).join(", ")}. 분류군을 바꾸려면 아래에서 고르세요.`
+    : `종 목록 ${d.species}종을 올렸습니다(예: ${(d.sample || []).map((x) => x[0] + (x[1] ? " " + x[1] : "")).join(", ")}).`;
+}
+function spGroups(all, on) {
+  $("spGList").innerHTML = all.map((g) => `<label><input type="checkbox" value="${esc(g.name)}"${on.includes(g.name) ? " checked" : ""}> ${esc(g.name)} <span class="muted">${g.n}</span></label>`).join("");
+  $("spGroups").hidden = !all.length;
+}
+$("spGApply").addEventListener("click", async () => {
+  const f = current(); if (!f) return;
+  const groups = Array.from($("spGList").querySelectorAll("input:checked")).map((x) => x.value);
+  if (!groups.length) { $("ctxMsg").textContent = "조사 분류군을 하나 이상 고르세요."; return; }
+  showOverlay("종 사전을 보내는 중…");
+  try { const d = await api(`/api/forms/${f.id}/species/nsl`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ groups }) }); spDone(f, d); renderCtx(f); }
+  catch (e) { $("ctxMsg").textContent = "보내지 못했습니다: " + e.message; } finally { hideOverlay(); }
+});
+$("spOccPick").addEventListener("click", () => $("spOccFile").click());
+$("spOccFile").addEventListener("change", async () => {
+  const x = $("spOccFile").files[0]; $("spOccFile").value = ""; if (!x) return;
+  const fd = new FormData(); fd.append("file", x, x.name);
+  showOverlay("출현 기록을 더하는 중…");
+  try {
+    const d = await api("/api/species/occurrence", { method: "POST", body: fd });
+    $("ctxMsg").textContent = `출현 기록 ${d.used}건(자리 ${d.sites}곳)을 더했습니다 — 국가생물종목록을 쓰는 양식 ${d.resent}개에 다시 보냈습니다.`
+      + (d.n_unmatched ? ` 종을 찾지 못한 이름 ${d.n_unmatched}개(예: ${d.unmatched.slice(0, 5).join(", ")}).` : "")
+      + (d.skipped ? ` 날짜·조사구역(위도·경도)을 읽지 못해 건너뛴 줄 ${d.skipped}개.` : "") + (d.failed.length ? ` 보내지 못함: ${d.failed.join(" / ")}` : "");
+    await loadForms(SELECTED);
+  } catch (e) { $("ctxMsg").textContent = "출현 기록을 더하지 못했습니다: " + e.message; } finally { hideOverlay(); }
+});
+$("spOccClear").addEventListener("click", async () => {
+  if (!confirm("올린 출현 기록을 지울까요? (받아 둔 기록에서 센 출현은 남습니다)")) return;
+  showOverlay("출현 기록을 지우는 중…");
+  try { const d = await api("/api/species/occurrence/clear", { method: "POST" }); $("ctxMsg").textContent = `올린 출현 기록을 지웠습니다 — 양식 ${d.resent}개에 다시 보냈습니다.` + (d.failed.length ? ` 보내지 못함: ${d.failed.join(" / ")}` : ""); await loadForms(SELECTED); }
+  catch (e) { $("ctxMsg").textContent = "지우지 못했습니다: " + e.message; } finally { hideOverlay(); }
+});
+$("spAliasPick").addEventListener("click", () => $("spAliasFile").click());
+$("spAliasFile").addEventListener("change", async () => {
+  const x = $("spAliasFile").files[0]; $("spAliasFile").value = ""; if (!x) return;
+  const fd = new FormData(); fd.append("file", x, x.name);
+  showOverlay("이명을 더하는 중…");
+  try {
+    const d = await api("/api/species/aliases", { method: "POST", body: fd });
+    $("ctxMsg").textContent = `${d.kind}에서 이명 ${d.added}개를 더했습니다(모두 ${d.total}개) — 국가생물종목록을 쓰는 양식 ${d.resent}개에 다시 보냈습니다.`
+      + (d.n_unmatched ? ` 정명을 찾지 못한 줄 ${d.n_unmatched}개(예: ${d.unmatched.slice(0, 5).join(", ")}).` : "") + (d.failed.length ? ` 보내지 못함: ${d.failed.join(" / ")}` : "");
+    await loadForms(SELECTED);
+  } catch (e) { $("ctxMsg").textContent = "이명을 더하지 못했습니다: " + e.message; } finally { hideOverlay(); }
+});
+let GBIF_POLLING = false;
+async function gbifPoll() {                            // GBIF 이명 가져오기 — 진행을 묻는다(페이지를 다시 열어도 이어서)
+  if (GBIF_POLLING) return;
+  GBIF_POLLING = true; $("spGbif").disabled = true;
+  let miss = 0;
+  try {
+    for (;;) {
+      let st;
+      try { st = await api("/api/species/gbif"); miss = 0; }
+      catch (e) {                                      // 한두 번 못 물어도 작업은 계속 — 잠시 뒤 다시
+        if (++miss >= 5) { $("ctxMsg").textContent = "GBIF 가져오기 진행을 알 수 없습니다(도우미에 연결 안 됨): " + e.message; break; }
+        await new Promise((r) => setTimeout(r, 3000));
+        continue;
+      }
+      if (st.state === "run") {
+        $("ctxMsg").textContent = "GBIF 에서 이명을 가져오는 중…" + (st.total ? ` ${st.done}/${st.total}종` : "");
+        await new Promise((r) => setTimeout(r, 1500));
+        continue;
+      }
+      if (st.state === "ok") {
+        const d = st.result;
+        $("ctxMsg").textContent = `GBIF 에서 ${d.groups.join("·")} ${d.taxa}종 중 ${d.matched}종을 찾아 이명 ${d.n}개(학명 동의어 ${d.sci} · 한글 이름 ${d.ko}, 새로 더한 것 ${d.added})를 두었습니다 — 양식 ${d.resent}개에 다시 보냈습니다.`
+          + (d.net_failed ? ` 묻지 못한 ${d.net_failed}종은 다시 누르면 이어서 묻습니다.` : "") + (d.failed.length ? ` 보내지 못함: ${d.failed.join(" / ")}` : "") + ` 출처: ${d.cite}`;
+        await loadForms(SELECTED);
+        loadSpStatus();
+      } else if (st.state === "err") $("ctxMsg").textContent = "GBIF 이명을 가져오지 못했습니다: " + st.error;
+      else $("ctxMsg").textContent = "GBIF 가져오기가 멈췄습니다(도우미를 다시 시작함) — 다시 누르면 물어 둔 종은 건너뛰고 이어서 묻습니다.";
+      break;
+    }
+  } finally { GBIF_POLLING = false; $("spGbif").disabled = false; }
+}
+$("spGbif").addEventListener("click", async () => {
+  const groups = $("spGroups").hidden ? [] : Array.from($("spGList").querySelectorAll("input:checked")).map((x) => x.value);
+  if (!confirm(`${groups.length ? groups.join("·") : "양식들이 쓰는 조사 분류군"}의 종마다 GBIF(세계생물다양성정보기구)에 물어 학명 동의어·한글 이름을 이명으로 더할까요?
+`
+    + "인터넷 연결이 필요하고, 종이 많으면 오래 걸립니다(조류 약 3분 · 관속식물류 약 25분 · 곤충류 1~2시간). 화면을 닫아도 이어서 하고, 물어 둔 종은 다시 묻지 않습니다.")) return;
+  try { await api("/api/species/gbif", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ groups }) }); }
+  catch (e) { if (!/이미/.test(e.message)) { $("ctxMsg").textContent = "GBIF 이명을 가져오지 못했습니다: " + e.message; return; } }   // 이미 하는 중이면 그 진행을 보여 줌
+  gbifPoll();
+});
+api("/api/species/gbif").then((st) => { if (st.state === "run") gbifPoll(); }).catch(() => {});
 $("zonePick").addEventListener("click", () => $("zoneFile").click());
 $("zoneFile").addEventListener("change", () => { const x = $("zoneFile").files[0]; $("zoneFile").value = ""; ctxUpload("zones", x); });
 $("spPick").addEventListener("click", () => $("spFile").click());
@@ -682,6 +969,7 @@ async function refreshEntries(sync) {
         + (r.late ? ` · 닫은 뒤에 도착 ${r.late}건` : "")
         + ` · 전체 ${r.total}건` + (r.closed ? " · 입력 닫힘" : "");
       if (f && f.count !== undefined) renderList();
+      if (r.new || r.photos_fixed || Date.now() - WS_AT > 60000) loadWS();   // 웹 저장공간 통계 — 새 기록·사진이 오면 바로, 아니면 1분에 한 번
     }
     const d = await api(`/api/forms/${id}/entries`);
     if (SELECTED === id) renderEntries(d.form, d.entries || [], d.summary || {});

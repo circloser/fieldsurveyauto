@@ -6,8 +6,11 @@
   이 PC: 관리 키로 '아직 안 받은 기록'(seq 기준)만 받아 data/forms/<id>/ 에 쌓고 → 엑셀·현장조사표 PDF
 
 무엇이 어디에 있나
-  · 오토다타 웹(클라우드플레어 Durable Object): 양식 정의·기록·사진 — 양식을 지울 때까지 남는다
+  · 오토다타 웹(클라우드플레어 Durable Object): 양식 정의·기록·사진 — 양식을 지울 때까지 남는다. 저장공간 절약
+    (core/web_storage): 이 PC 가 받아 보관을 확인하고 백업까지 한 사진은 정한 날 뒤 웹에서 지우고, 닫은 지 7일 지난
+    양식은 '웹에서 비우기'로 기록·사진·그림을 모두 지울 수 있다(이 PC 에는 그대로).
   · 이 PC(data/): forms.json(양식 목록 + 입력 키·관리 키), forms/<id>/template.json(박스 스냅숏)·template.pdf·entries.json·photos/
+    기록의 photo_sha·photo_saved = 받은 사진의 SHA-256·받은 시각, photo_released = 웹에서 지운 시각
   관리 키는 만든 PC에만 있다 — 링크를 아는 사람은 기록을 보낼 수만 있고 남의 기록을 볼 수 없다.
   템플릿을 나중에 고쳐도 이미 만든 양식은 만들 때의 박스(스냅숏)로 PDF 를 채운다.
 
@@ -20,6 +23,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -143,6 +147,7 @@ def build_definition(name: str, boxes: list[dict], *, title: str = "", gps: bool
     for f in fields:                 # 조건 항목은 기준 항목이 양식에 있을 때만
         if f.get("show_if") and f["show_if"]["field"] not in keys:
             del f["show_if"]
+            f.pop("pick", None)
     if not any(f["type"] != "title" for f in fields):
         raise FormsError("템플릿에 입력할 항목(박스)이 없습니다. 템플릿 디자이너에서 박스를 지정해 저장하세요.")
     from core.context import annotate
@@ -170,7 +175,7 @@ class CloudClient:
         data = None
         h = {"accept": "application/json", "user-agent": self.user_agent, **(headers or {})}
         if body is not None:
-            data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            data = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")   # 빈칸 없이(종 사전처럼 큰 본문)
             h["content-type"] = "application/json"
         elif raw is not None:                     # 쪽 그림처럼 JSON 이 아닌 본문
             data = raw
@@ -241,6 +246,13 @@ class CloudClient:
 
     def revoke(self, form_id: str, admin_key: str, sid: str, exp: int = 0) -> dict:
         return self._json("POST", f"/api/forms/{form_id}/revoke", {"sid": sid, "exp": int(exp or 0)}, {"x-admin-key": admin_key})
+
+    # ---- 저장공간 절약(core/web_storage.py)
+    def release_photos(self, form_id: str, admin_key: str, items: list[dict]) -> dict:
+        return self._json("POST", f"/api/forms/{form_id}/photos/release", {"items": items}, {"x-admin-key": admin_key})
+
+    def archive(self, form_id: str, admin_key: str) -> dict:
+        return self._json("POST", f"/api/forms/{form_id}/archive", headers={"x-admin-key": admin_key})
 
     def set_closed(self, form_id: str, admin_key: str, closed: bool) -> dict:
         return self._json("POST", f"/api/forms/{form_id}/{'close' if closed else 'open'}",
@@ -620,7 +632,7 @@ def _refetch_photos(registry: FormRegistry, client: CloudClient, form_id: str, a
             try:
                 ct, data = client.photo(form_id, admin_key, rec["id"], field)
             except FormsError as ex:
-                if ex.code == 404:
+                if ex.code in (404, 410):              # 웹에 없음(410 = PC 에 보관했다며 웹에서 지운 사진)
                     gone = gone + [field]
                     rec["photo_gone"] = gone
                     changed = True
@@ -629,9 +641,16 @@ def _refetch_photos(registry: FormRegistry, client: CloudClient, form_id: str, a
             path = registry.photo_path(form_id, rec["id"], field, ct or "image/jpeg")
             _atomic_write(path, data)
             photos[field] = "photos/" + path.name
+            _note_saved(rec, field, data)
             fixed += 1
             changed = True
     return fixed, changed
+
+
+def _note_saved(rec: dict, field: str, data: bytes) -> None:
+    """받은 사진의 내용 해시·받은 시각 — 웹에서 지울 때 웹의 사진과 같은지 맞춰 본다(core/web_storage)."""
+    rec.setdefault("photo_sha", {})[field] = hashlib.sha256(data).hexdigest()
+    rec.setdefault("photo_saved", {})[field] = _utc_now()
 
 
 def sync(registry: FormRegistry, client: CloudClient, form_id: str) -> dict:
@@ -646,13 +665,25 @@ def sync(registry: FormRegistry, client: CloudClient, form_id: str) -> dict:
         if not form:
             raise FormsError("없는 양식입니다.")
         entries = registry.load_entries(form_id)
+        if form.get("web_cleared"):                    # 웹에서 비운 양식 — 받을 것이 없다(기록은 이 PC 에)
+            _, s = current_records(entries)
+            return {"new": 0, "corrections": 0, "deletions": 0, "late": 0, "photos_fixed": 0,
+                    "total": s["count"], "received": s["received"], "closed": True, "web_cleared": form["web_cleared"]}
         known = {e["id"] for e in entries}
         last = int(form.get("last_seq") or 0)
         closed = bool(form.get("closed"))
         closed_at = str(form.get("closed_at") or "")
         added: list[dict] = []
+        web_bytes = form.get("web_bytes")
         while True:
-            r = client.entries(form_id, form["admin_key"], since=last)
+            try:
+                r = client.entries(form_id, form["admin_key"], since=last)
+            except FormsError as ex:
+                if ex.code == 410:                     # 웹에서 이미 비운 양식(이 PC 가 비운 뒤 기록을 잃었다가 되살린 경우 등)
+                    registry.update(form_id, web_cleared=_utc_now(), closed=True)
+                raise
+            if isinstance(r.get("storage_bytes"), (int, float)):
+                web_bytes = int(r["storage_bytes"])
             closed = bool(r.get("closed"))
             if not closed:
                 closed_at = ""
@@ -671,6 +702,11 @@ def sync(registry: FormRegistry, client: CloudClient, form_id: str) -> dict:
                     rec["late"] = True                   # 닫기 전에 써 둔 기록이 신호가 잡힌 뒤 도착
                 for p in e.get("photos") or []:
                     field = str(p.get("field") or "")
+                    if p.get("released"):                # 웹에서 지운 사진(앞서 이 PC 가 보관) — 받을 수 없다
+                        rec["photos"][field] = ""
+                        rec.setdefault("photo_gone", []).append(field)
+                        rec.setdefault("photo_released", {})[field] = str(p["released"])
+                        continue
                     try:
                         ct, data = client.photo(form_id, form["admin_key"], e["id"], field)
                     except FormsError:
@@ -679,6 +715,7 @@ def sync(registry: FormRegistry, client: CloudClient, form_id: str) -> dict:
                     path = registry.photo_path(form_id, e["id"], field, p.get("mime") or ct)
                     _atomic_write(path, data)            # 쓰기 실패는 가져오기 전체를 실패로 — 다음에 처음부터 다시 받는다
                     rec["photos"][field] = "photos/" + path.name
+                    _note_saved(rec, field, data)
                 entries.append(rec)
                 known.add(e["id"])
                 added.append(rec)
@@ -691,7 +728,7 @@ def sync(registry: FormRegistry, client: CloudClient, form_id: str) -> dict:
         _, s = current_records(entries)
         registry.update(form_id, last_seq=last, count=s["count"], received=s["received"], corrected=s["corrected"],
                         deleted=s["deleted"], late=s["late"], closed=closed, closed_at=closed_at,
-                        synced=time.strftime("%Y-%m-%dT%H:%M:%S"))
+                        synced=time.strftime("%Y-%m-%dT%H:%M:%S"), web_bytes=web_bytes)
     n_del = sum(1 for x in added if _meta(x).get("deleted") is True)
     n_fix = sum(1 for x in added if _meta(x).get("replaces") and _meta(x).get("deleted") is not True)
     return {"new": len(added) - n_del, "corrections": n_fix, "deletions": n_del,
@@ -704,6 +741,8 @@ def set_closed(registry: FormRegistry, client: CloudClient, form_id: str, closed
         form = registry.get(form_id)
         if not form:
             raise FormsError("없는 양식입니다.")
+        if form.get("web_cleared"):
+            raise FormsError("웹에서 비운 양식은 다시 열거나 닫을 수 없습니다(기록은 이 PC 에 보관되어 있습니다).", 409)
         if not closed and form.get("closed"):
             try:       # 다시 열면 웹이 닫은 시각을 지우므로, 닫혀 있는 동안 늦게 온 기록은 먼저 '닫은 뒤 도착'으로 받아 둔다
                 sync(registry, client, form_id)
@@ -767,7 +806,12 @@ def entry_rows(registry: FormRegistry, form_id: str, definition: dict,
     pg_keys = [f["key"] for f in definition.get("fields", []) if f.get("type") == "image"
                and any(photo_gps_of(e, f["key"]) and _photo_file(registry, form_id, e, f["key"]) for e in entries)]
     pg_cols = [f"{k} {x}" for k in pg_keys for x in ("위도", "경도", "촬영시각")]
-    fields = base + [f["key"] for f in definition.get("fields", [])] + ["보낸 사람"] + (["승인"] if approvals else []) + pg_cols
+    # 종명 칸(국가생물종목록을 쓰는 양식) — 정명·학명·원기재명·KTSN 열(맨 끝, 표는 그 종명 열 바로 뒤)
+    from core.species import TAXON_COLS, taxon_info
+    tinfo = taxon_info(registry, registry.get(form_id) or {})
+    sp_keys = [f["key"] for f in definition.get("fields", []) if tinfo and f.get("ctx") == "species" and f.get("type") != "table"]
+    sp_cols = [f"{k} {x}" for k in sp_keys for x in TAXON_COLS]
+    fields = base + [f["key"] for f in definition.get("fields", [])] + ["보낸 사람"] + (["승인"] if approvals else []) + pg_cols + sp_cols
     num_fields = ["위도", "경도", "위치오차m"] if gps else []
     num_fields += [f["key"] for f in definition.get("fields", []) if f.get("type") == "number"]
     num_fields += [f"{k} {x}" for k in pg_keys for x in ("위도", "경도")]
@@ -803,9 +847,23 @@ def entry_rows(registry: FormRegistry, form_id: str, definition: dict,
             elif t == "table":
                 cols = list(f.get("columns") or ["값"])
                 trs = [{c: _text(r.get(c)) for c in cols} for r in (v or []) if isinstance(r, dict)]
+                spc = [c for c in cols if tinfo and (f.get("col_ctx") or {}).get(c) == "species"]
+                if spc:                                 # 표의 종명 열 — 그 열 바로 뒤에 정명·학명·원기재명·KTSN
+                    tx = _meta(e).get("taxa") if isinstance(_meta(e).get("taxa"), dict) else {}
+                    for ri, tr in enumerate(trs):
+                        for c in spc:
+                            got = tinfo(tr.get(c), tx.get(f"{k}#{ri},{cols.index(c)}"))
+                            for x in TAXON_COLS:
+                                tr[f"{c} {x}"] = got[x]
+                    cols = [y for c in cols for y in ([c] + [f"{c} {x}" for x in TAXON_COLS] if c in spc else [c])]
                 row[k] = {TABLE_MARK: True, "columns": cols, "rows": trs}
             else:
                 row[k] = _text(v)
+                if k in sp_keys:
+                    tx = _meta(e).get("taxa") if isinstance(_meta(e).get("taxa"), dict) else {}
+                    got = tinfo(v, tx.get(k))
+                    for x in TAXON_COLS:
+                        row[f"{k} {x}"] = got[x]
         exploded, ef = explode_rows(row, fields)
         for x in exploded[1:]:                     # 표 줄마다 펼친 행 — 사진은 첫 행에만(파일이 커지지 않게)
             for k, v in list(x.items()):

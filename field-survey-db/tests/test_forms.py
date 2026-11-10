@@ -52,6 +52,10 @@ class _Cloud(http.server.BaseHTTPRequestHandler):
     expose_closed_at = True    # 기록 목록에 닫은 시각을 실어 주는 웹인가(False = 예전 웹)
     photo_fail = 0             # 사진 내려받기를 이만큼 끊김(503)으로 — 가져오는 중 신호가 흔들린 경우
     photo_gets = 0             # 사진 내려받기 요청 수
+    late_days = 7              # 닫은 뒤 늦은 기록을 받는 기간(worker LATE_DAYS) — 웹에서 비우기는 이 기간이 지나야
+
+    def _storage(self, f) -> int:
+        return 4096 + sum(len(p[1]) for p in f["photos"].values())
 
     def log_message(self, *a):  # noqa: D401
         pass
@@ -91,10 +95,12 @@ class _Cloud(http.server.BaseHTTPRequestHandler):
                                "closed": False, "closed_at": "", "entries": [], "photos": {}}
             return self._json(201, {"id": fid, "write_key": wk, "admin_key": ak,
                                     "share_url": f"http://127.0.0.1:{self.port}/f/{fid}?k={wk}"})
-        m = re.match(r"^/api/forms/([a-z0-9]+)/(entries|close|open)$", u.path)
+        m = re.match(r"^/api/forms/([a-z0-9]+)/(entries|close|open|photos/release|archive)$", u.path)
         if not m or not self._form(m.group(1)):
             return self._json(404, {"error": "없는 양식입니다."})
         f = self._form(m.group(1))
+        if f.get("archived") and m.group(2) != "archive":       # 웹에서 비운 양식 — worker 처럼 410
+            return self._json(410, {"error": "조사가 끝나 정리된 양식입니다."})
         if m.group(2) == "entries":
             if (q.get("k") or [""])[0] != f["write_key"]:
                 return self._json(403, {"error": "링크의 키가 맞지 않습니다."})
@@ -126,6 +132,39 @@ class _Cloud(http.server.BaseHTTPRequestHandler):
             return self._json(201, {"ok": True, "seq": seq})
         if self.headers.get("x-admin-key") != f["admin_key"]:
             return self._json(403, {"error": "관리 키가 맞지 않습니다."})
+        if m.group(2) == "photos/release":                      # worker releasePhotos — 해시가 같을 때만 지우고 표시를 남김
+            import hashlib
+            results = []
+            for it in (self._body().get("items") or [])[:100]:
+                k = (it.get("entry_id"), it.get("field"))
+                p = f["photos"].get(k)
+                if not p:
+                    rel = f.setdefault("released", {}).get(k)
+                    results.append({**it, "status": "released" if rel else "missing", "at": rel})
+                    continue
+                if hashlib.sha256(p[1]).hexdigest() != it.get("sha256"):
+                    results.append({**it, "status": "mismatch"})
+                    continue
+                at = _iso(_now())
+                del f["photos"][k]
+                f.setdefault("released", {})[k] = at
+                for e in f["entries"]:
+                    if e["id"] == k[0]:
+                        for ph in e["photos"]:
+                            if ph["field"] == k[1]:
+                                ph["released"] = at
+                results.append({**it, "status": "released", "at": at})
+            return self._json(200, {"ok": True, "results": results, "storage_bytes": self._storage(f)})
+        if m.group(2) == "archive":                             # worker archive — 닫은 뒤 late_days 가 지나야
+            if f.get("archived"):
+                return self._json(200, {"ok": True, "archived": f["archived"], "already": True})
+            if not f["closed"]:
+                return self._json(409, {"error": "입력을 닫은 양식만 웹에서 비울 수 있습니다."})
+            if _now() - _ts(f["closed_at"]) < timedelta(days=self.late_days):
+                return self._json(409, {"error": "닫은 뒤 7일 동안은 비울 수 없습니다."})
+            f["archived"] = _iso(_now())
+            f["entries"], f["photos"], f["pages"] = [], {}, {}
+            return self._json(200, {"ok": True, "archived": f["archived"], "storage_bytes": 512})
         closing = m.group(2) == "close"
         if closing and not f["closed"]:
             f["closed_at"] = _iso(_now())
@@ -144,6 +183,8 @@ class _Cloud(http.server.BaseHTTPRequestHandler):
                 return self._json(404, {"error": "없는 양식입니다."})
             if self.headers.get("x-admin-key") != f["admin_key"]:
                 return self._json(403, {"error": "관리 키가 맞지 않습니다."})
+            if f.get("archived"):
+                return self._json(410, {"error": "웹에서 비운 양식입니다."})
             since = int((q.get("since") or ["0"])[0])
             ents = [e for e in f["entries"] if e["seq"] > since]
             if self.delay:
@@ -151,7 +192,7 @@ class _Cloud(http.server.BaseHTTPRequestHandler):
             return self._json(200, {"entries": ents, "total": len(f["entries"]),
                                     "last_seq": len(f["entries"]), "closed": f["closed"],
                                     "closed_at": (f.get("closed_at") or None) if self.expose_closed_at else None,
-                                    "definition": f["definition"]})
+                                    "storage_bytes": self._storage(f), "definition": f["definition"]})
         m = re.match(r"^/api/forms/([a-z0-9]+)/photos/([^/]+)/(.+)$", u.path)
         if m:
             f = self._form(m.group(1))
@@ -163,6 +204,8 @@ class _Cloud(http.server.BaseHTTPRequestHandler):
                 return self._json(503, {"error": "잠시 끊김(시험)"})
             p = f["photos"].get((m.group(2), urllib.parse.unquote(m.group(3))))
             if not p:
+                if (f.get("released") or {}).get((m.group(2), urllib.parse.unquote(m.group(3)))):
+                    return self._json(410, {"error": "PC 에 보관되어 웹에서 지운 사진입니다."})
                 return self._json(404, {"error": "사진 없음"})
             self.send_response(200)
             self.send_header("content-type", p[0])
@@ -268,6 +311,8 @@ def cloud(tmp_path, monkeypatch):
     _Cloud.expose_closed_at = True
     _Cloud.photo_fail = 0
     _Cloud.photo_gets = 0
+    _Cloud.late_days = 7
+    monkeypatch.setattr(app_main, "_maybe_release", lambda form_id: None)   # 가져오기 뒤 사진 정리(따로 도는 일)는 시험마다 직접
     httpd =http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Cloud)
     _Cloud.port = httpd.server_address[1]
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
@@ -794,6 +839,15 @@ def test_overlapping_syncs_do_not_fail_or_duplicate(cloud):
     forms.delete(reg, forms.CloudClient(origin), fid)
     t.join(timeout=30)
     assert not (reg.root / fid).exists() and reg.get(fid) is None
+
+
+def test_page_html_is_never_cached():
+    """화면 주소가 주는 html 도 캐시 금지 — 다시 빌드한 뒤 브라우저가 옛 html(새 단추 없음)에 새 js 를 붙여 멈추지 않게."""
+    c = TestClient(app_main.app)
+    for p in ("/entry", "/pdf-designer", "/extract", "/static/entry.js"):
+        r = c.get(p)
+        assert r.status_code == 200 and r.headers.get("cache-control") == "no-store", p
+    assert "목록에서 고르기" in c.get("/static/entry.js").text and 'id="rvGroupBtn"' in c.get("/entry").text
 
 
 def test_photo_gps_follows_photo_into_records_excel_and_pdf(cloud):

@@ -252,6 +252,8 @@ def _blank_examples(page, pdf_path: str, pno: int, boxes: list[dict], names: set
             marks = f.get("marks") or []
             if marks:                                # 고르기 목록 — 그려진 네모(또는 √ 칸) 안의 √ 만, 칠한 글자 네모는 빈 네모로
                 for m in marks:
+                    if m.get("text"):                    # 묶음의 글 칸 — 그 칸의 박스가 글 칸으로 덮는다
+                        continue
                     mr = fitz.Rect(float(m["x0"]), float(m["y0"]), float(m["x1"]), float(m["y1"]))
                     if m.get("cell"):                    # 묶은 칸 전체가 자리 — 인쇄된 라벨은 두고 예시 표시만(칠한 네모는 빈 네모로)
                         from core.form_fill import _check_square
@@ -366,7 +368,7 @@ def build_view(pdf_path: str, boxes: list[dict], definition: dict) -> tuple[dict
                     if sq is not None:
                         squares[key(b)] = _nr(sq.x0, sq.y0, sq.x1, sq.y1, w, h)
                 for j, m in enumerate((b.get("form") or {}).get("marks") or []):
-                    if not (isinstance(m, dict) and m.get("cell")):
+                    if not (isinstance(m, dict) and m.get("cell")) or m.get("text"):
                         continue
                     try:
                         from core.form_fill import _check_square
@@ -406,10 +408,12 @@ def build_view(pdf_path: str, boxes: list[dict], definition: dict) -> tuple[dict
             it["sq"] = squares[k]
         marks = (b.get("form") or {}).get("marks") or []
         if marks and f.get("type") == "choice":
+            if all(isinstance(m, dict) and m.get("text") for m in marks):
+                continue                               # 글 칸만 묶은 묶음 — 종이에 따로 자리가 없다(쓰는 칸을 누르면 그 선택지)
             try:
                 it["marks"] = [{"label": str(m.get("label", "")),
                                 "r": cell_sq.get((k, j)) or _nr(float(m["x0"]), float(m["y0"]), float(m["x1"]), float(m["y1"]), w, h),
-                                **({"circle": True} if m.get("circle") else {})} for j, m in enumerate(marks)]
+                                **({"circle": True} if m.get("circle") else {})} for j, m in enumerate(marks) if not m.get("text")]
             except (KeyError, TypeError, ValueError):
                 pass                                   # 네모 자리가 이상하면 표시 없이(값은 칸에 글로)
         view["items"][k] = it
