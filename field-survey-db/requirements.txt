@@ -1,13 +1,41 @@
 # 현장조사표 DB화 - 로컬 웹앱 의존성
 # 모두 무료/오픈소스. 로컬에서만 실행됩니다.
-fastapi==0.162.4
-uvicorn==0.34.0
-python-multipart==0.0.33
-openpyxl==3.1.5
-segno==1.6.6
-fonttools==4.61.1
-pdfplumber==0.11.10
-pymupdf==1.25.2
 # hwpx → PDF 변환용(한글 설치된 Windows에서). PDF만 쓰면 없어도 됩니다.
-pywin32==308
+# 하위 의존성까지 버전 고정(보안 검사·재현성) — requirements-lock.txt 와 같은 버전
+annotated-doc==0.0.6
+annotated-types==0.7.0
+anyio==4.16.0
+cffi==2.1.0
+charset-normalizer==3.4.9
+click==8.4.2
+colorama==0.4.6
+cryptography==50.0.2
+et_xmlfile==2.0.0
+fastapi==0.162.4
+fonttools==4.61.1
+h11==0.16.0
+idna==3.18
+numpy==2.4.6
+openpyxl==3.1.5
+opentelemetry-api==1.45.2
+pandas==3.0.3
+pdfminer.six==20260107
+pdfplumber==0.11.10
+pillow==13.0.0
+pycparser==3.0
+pydantic==2.13.4
+pydantic_core==2.46.4
 pyhwpx==1.7.2
+pymupdf==1.25.2
+pypdfium2==5.11.0
+pyperclip==1.11.0
+python-dateutil==2.9.0.post0
+python-multipart==0.0.33
+pywin32==312
+segno==1.6.6
+six==1.17.0
+starlette==1.10.0
+typing-inspection==0.4.2
+typing_extensions==4.16.0
+tzdata==2026.2
+uvicorn==0.34.0
