@@ -1,0 +1,21 @@
+// 기관용 '디지털 입력 양식 서버' — 기관마다 자기 클라우드플레어 계정에 이것을 배포해 쓴다.
+// 조사 기록이 개발자나 다른 기관의 계정을 거치지 않는다. 무료 요금제(Workers + Durable Objects SQLite)로 충분하다.
+//
+//   저장소 루트에서:
+//     npx wrangler@4 login                                              (기관 계정으로 한 번)
+//     npx wrangler@4 deploy --config worker/wrangler.org.jsonc            → https://autodata-forms.<계정 하위 도메인>.workers.dev
+//     npx wrangler@4 secret put PUBLISH_KEY --config worker/wrangler.org.jsonc   (양식 만들기 키 — 길고 추측하기 어려운 값)
+//   그다음 도우미의 환경설정 › 6. 디지털 입력 양식 서버에 주소와 같은 키를 넣는다.
+//   이름을 바꾸려면 아래 "name" 을 고친다(주소가 바뀐다). 자세한 설명: field-survey-db/docs/manual.md '입력 양식 서버 세우기'.
+{
+  "name": "autodata-forms",
+  "main": "index.js",
+  "compatibility_date": "2026-09-15",
+  "assets": { "directory": "./org_assets" },
+  "durable_objects": {
+    "bindings": [{ "name": "FORMS", "class_name": "FormRoom" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["FormRoom"] }],
+  "preview_urls": false,
+  "observability": { "enabled": true }
+}

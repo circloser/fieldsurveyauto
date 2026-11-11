@@ -12,7 +12,8 @@
 | 구분 | 주소 | 설명 |
 |---|---|---|
 | 작업 화면(도우미) | `http://127.0.0.1:<포트>/` | 이 PC에서 실행. `FieldSurveyDB.exe` 또는 `start.bat`을 켜면 브라우저가 자동으로 열립니다. |
-| 웹 시작 페이지·입력 양식 서버 | https://autodata.singlena.workers.dev | 도우미 상태 확인, 휴대전화 입력 양식(`/f/<양식 id>?k=<입력 키>`) |
+| 웹 시작 페이지 | https://autodata.singlena.workers.dev | 도우미 상태 확인·내려받기·사용 설명서 |
+| 입력 양식 서버(기관별) | `https://<이름>.<기관 하위 도메인>.workers.dev` | **기관마다 자기 Cloudflare 계정에 세워** 쓰는 휴대전화 입력 양식 서버(`/f/<양식 id>?k=<입력 키>`). 아래 '입력 양식 서버 세우기' |
 
 ## 주요 기능
 
@@ -33,7 +34,7 @@
 ## 실행 방법
 
 ### 방법 A — 실행 파일(권장, 설치 필요 없음)
-1. 실행 파일 zip(`AutoData_Windows.zip`)을 받아 압축을 풉니다. 위치는 아래 '실행물' 참고.
+1. 실행 파일 zip을 받아 압축을 풉니다. **심사위원은 `AutoData_Windows_심사용.zip`** 을 받으세요(아래 '실행물').
 2. `FieldSurveyDB\FieldSurveyDB.exe`를 더블클릭합니다. "Windows의 PC 보호" 창이 뜨면 **추가 정보 → 실행**을 누릅니다.
 3. 브라우저에 시작 화면이 열립니다. 까만 창은 닫지 마세요(닫으면 종료).
 
@@ -45,17 +46,41 @@
    - AI 기능(선택): `pip install -r requirements-ai.txt`
 
 ### 실행물
-- **Windows 포터블 실행 파일**: 이 프로젝트의 **Releases(배포)** 에 올린 `AutoData_Windows.zip`(약 150MB, 파이썬 포함·설치 필요 없음)
-  - 스캔 문서 글자 인식 엔진은 용량이 커서 빠져 있습니다. 처음 쓸 때 화면의 '받기'로 받습니다(약 270MB).
+이 프로젝트의 **Releases(배포)** 에 Windows 포터블 실행 파일 두 가지를 올렸습니다(각 약 140MB, 파이썬 포함·설치 필요 없음).
+
+| 파일 | 대상 | 입력 양식 서버 |
+|---|---|---|
+| **`AutoData_Windows_심사용.zip`** | **심사위원** | 심사를 위해 시험 서버를 **기본으로 제공** — 미리 연결돼 있어 흐름 1~3을 설정 없이 해 볼 수 있습니다(심사 기간 운영) |
+| `AutoData_Windows.zip` | 기관 배포판 | 없음 — 기관이 자기 서버를 세워 환경설정에 연결(아래 '입력 양식 서버 세우기') |
+
+- 스캔 문서 글자 인식 엔진은 용량이 커서 빠져 있습니다. 처음 쓸 때 화면의 '받기'로 받습니다(약 270MB). 예제 조사표는 zip 안 `예제` 폴더에 있습니다.
+- 구동 순서는 제출한 구동안내서와 시연 영상, `field-survey-db/docs/manual.md`(사용 설명서) 3장을 따르면 됩니다.
 - 실행 파일을 받을 수 없으면 **방법 B(소스로 실행)** 로 같은 프로그램이 실행됩니다.
 - 실행 파일 직접 빌드: `field-survey-db/scripts/make_portable.py`(PyInstaller, `FieldSurveyDB.spec`)
 
 ### 바로 따라 해 보기(모의데이터)
 `field-survey-db/examples/`에 **가상의 야생조류 현장조사표**(빈 양식 1장 + 작성 예시 3장 + 현장 사진)가 있습니다.
 실제 조사자·개인정보는 들어 있지 않습니다.
-1. 템플릿 디자이너 → `야생조류_현장조사표_빈양식.pdf` 올리기 → 자동 박스 확인 → 저장
+1. 템플릿 디자이너 → `야생조류_현장조사표_빈양식.pdf` 올리기 → 자동 박스 확인 → 도보·차량·선박을 [체크], 표 이름 '관찰기록', 사진 칸 [이미지]로 고치기 → 저장
 2. 데이터 추출 관리 → `작성예시_01~03.pdf` 한꺼번에 올리기 → 엑셀 내려받기
 3. 데이터 입력 관리 → 템플릿 고르기 → 양식 만들기 → 링크를 휴대전화(또는 다른 브라우저 창)로 열어 입력
+
+## 입력 양식 서버 세우기(기관별, 처음 한 번)
+
+휴대전화 입력 기록이 잠시 모였다가 PC로 내려오는 서버는 **기관마다 자기 Cloudflare 계정에** 둡니다(무료 요금제로 충분). 기본 서버는 없습니다.
+
+1. Cloudflare 계정을 만들고 Node.js(LTS)를 설치합니다.
+2. 저장소 루트에서:
+   ```
+   npx wrangler@4 login
+   npx wrangler@4 deploy --config worker/wrangler.org.jsonc
+   npx wrangler@4 secret put PUBLISH_KEY --config worker/wrangler.org.jsonc
+   ```
+   배포가 끝나면 주소(예: `https://autodata-forms.<기관>.workers.dev`)가 나옵니다. `PUBLISH_KEY` 는 양식 만들기 키(길고 추측하기 어려운 값)입니다.
+3. 도우미의 **환경설정 › 6. 디지털 입력 양식 서버**에 주소와 키를 넣고 **연결 확인 후 저장**. 키는 Windows DPAPI 로 암호화해 저장합니다.
+   여러 PC 에 나눠 줄 때는 exe 옆 `forms_config.txt`(`ORIGIN=`, `PUBLISH_KEY=`)도 됩니다. 우선순위: 환경변수 → 환경설정 화면 → 파일.
+
+서버를 바꿔도 이미 만든 양식은 만들 때의 서버에서 계속 기록을 받습니다. 자세한 설명은 사용 설명서 8.5절.
 
 ## AI(LLM) 연결과 교체
 
@@ -75,7 +100,7 @@
 | `field-survey-db/tests` | 자동 테스트(pytest) |
 | `field-survey-db/docs` | 사용 설명서(`manual.md`) |
 | `field-survey-db/web` | 웹 시작 페이지(정적) |
-| `worker/` | 휴대전화 입력 양식 서버(Cloudflare Workers + Durable Objects/SQLite) |
+| `worker/` | 휴대전화 입력 양식 서버(Cloudflare Workers + Durable Objects/SQLite). 기관용 배포 설정 `worker/wrangler.org.jsonc` |
 | `claude-proxy/` | AI 키를 서버에만 두는 선택형 프록시(Cloudflare Worker) |
 
 테스트 실행: `cd field-survey-db && .venv\Scripts\python -m pytest -q`
@@ -83,7 +108,7 @@
 ## 알려진 제약
 
 - **hwpx·hwp 입력은 그 PC에 한글(HWP)이 설치돼 있어야 합니다.** 변환에 pyhwpx를 씁니다. 한글이 없으면 한글에서 'PDF로 저장'한 파일을 올리면 결과가 같습니다. **PDF는 한글 없이 됩니다.**
-- 디지털 입력 양식은 인터넷이 필요합니다. 기록은 Cloudflare를 거쳐 이 PC로 내려옵니다. 조사 파일 추출과 엑셀 만들기는 이 PC 안에서만 처리합니다.
+- 디지털 입력 양식은 인터넷과 **기관이 세운 입력 양식 서버**가 필요합니다. 기록은 그 서버(기관의 Cloudflare 계정)를 거쳐 이 PC로 내려오고, 개발자나 다른 기관의 계정을 거치지 않습니다. 서버를 연결하지 않으면 이 기능만 쓸 수 없습니다. 조사 파일 추출과 엑셀 만들기는 이 PC 안에서만 처리합니다.
 - AI 기능을 쓸 때만 해당 페이지가 선택한 외부 AI로 전송됩니다.
 - 입력 원본 파일은 고치지 않습니다. 결과물은 모두 `data/`(작업본·결과 엑셀) 아래에 따로 만듭니다.
 - 오픈소스 라이선스: 의존성은 `field-survey-db/requirements*.txt`에 있습니다. 글꼴 Pretendard는 SIL OFL(`static/fonts/LICENSE-Pretendard.txt`)입니다. pyhwpx는 한글(상용) 설치가 필요합니다.

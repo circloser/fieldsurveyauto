@@ -359,11 +359,43 @@ def test_duplicate_and_placeholder_boxes():
 def test_settings_from_env_and_config_file(tmp_path, monkeypatch):
     monkeypatch.delenv("AUTODATA_FORMS_ORIGIN", raising=False)
     monkeypatch.delenv("AUTODATA_FORMS_PUBLISH_KEY", raising=False)
-    assert forms.settings(tmp_path) == {"origin": "https://autodata.singlena.workers.dev", "publish_key": ""}
+    # 기본 서버는 없다 — 기관이 자기 서버를 연결해야 한다
+    assert forms.settings(tmp_path) == {"origin": "", "publish_key": "", "source": "none"}
+    with pytest.raises(forms.FormsError, match="연결되지 않았습니다"):
+        forms.CloudClient("").entries("abcdef1234", "k" * 32, 0)
     (tmp_path / forms.CONFIG_FILE).write_text("# 주석\nORIGIN = https://forms.example.org/\npublish_key=abc\n", encoding="utf-8")
-    assert forms.settings(tmp_path) == {"origin": "https://forms.example.org", "publish_key": "abc"}
+    assert forms.settings(tmp_path) == {"origin": "https://forms.example.org", "publish_key": "abc", "source": "file"}
+    # 화면에서 저장한 서버가 파일보다 먼저, 키는 암호화돼 파일에 평문으로 남지 않는다
+    forms.save_server(tmp_path, "https://autodata.org-a.workers.dev/", "secret-key-123")
+    raw = (tmp_path / forms.SERVER_FILE).read_text(encoding="utf-8")
+    assert "secret-key-123" not in raw or '"encrypted": false' in raw
+    assert forms.settings(tmp_path) == {"origin": "https://autodata.org-a.workers.dev", "publish_key": "secret-key-123", "source": "settings"}
+    forms.save_server(tmp_path, "https://autodata.org-a.workers.dev", "")          # 빈 키 → 기존 키 유지
+    assert forms.settings(tmp_path)["publish_key"] == "secret-key-123"
+    forms.save_server(tmp_path, "https://other.workers.dev", "")                    # 다른 서버 → 키를 옮기지 않는다
+    assert forms.settings(tmp_path)["publish_key"] == ""
     monkeypatch.setenv("AUTODATA_FORMS_ORIGIN", "http://127.0.0.1:8787")
     assert forms.settings(tmp_path)["origin"] == "http://127.0.0.1:8787"
+    assert forms.settings(tmp_path)["source"] == "env"
+    monkeypatch.delenv("AUTODATA_FORMS_ORIGIN")
+    forms.save_server(tmp_path, "")                                                 # 비우면 연결 해제
+    assert forms.settings(tmp_path)["source"] == "file"
+
+
+def test_normalize_origin_rejects_bad_addresses():
+    assert forms.normalize_origin(" https://a.workers.dev/ ") == "https://a.workers.dev"
+    assert forms.normalize_origin("http://127.0.0.1:8787") == "http://127.0.0.1:8787"
+    for bad in ("http://a.workers.dev", "ftp://a", "https://a.workers.dev/f/x", "a.workers.dev"):
+        with pytest.raises(forms.FormsError):
+            forms.normalize_origin(bad)
+
+
+def test_client_for_uses_form_origin():
+    cur = forms.CloudClient("https://new.workers.dev", "pk")
+    assert forms.client_for({"origin": "https://new.workers.dev"}, cur) is cur
+    assert forms.client_for(None, cur) is cur
+    old = forms.client_for({"origin": "https://old.workers.dev/"}, cur)
+    assert old.origin == "https://old.workers.dev" and old.publish_key == ""
 
 
 def test_cloud_client_sends_own_user_agent(cloud):

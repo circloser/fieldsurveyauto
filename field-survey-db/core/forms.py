@@ -19,7 +19,10 @@
   · meta.deleted = true + meta.replaces = id → 그 기록의 삭제 요청. 대상과 요청 자신이 '현재 기록'에서 빠진다
   · meta.sender = 보낸 사람(조사자가 휴대전화에 한 번 적은 이름)
   받은 기록은 entries.json 에 전부 남기고(이력), 엑셀·PDF·건수·실시간 표는 current_records() 의 '현재 기록'만 쓴다.
-서버 주소: 기본 web_access.WEB_HOME. 바꾸려면 환경변수 AUTODATA_FORMS_ORIGIN 또는 exe 옆 forms_config.txt(ORIGIN=, PUBLISH_KEY=).
+서버 주소: 기본 서버는 없다 — 기관마다 자기 클라우드플레어 계정에 worker/ 를 배포하고(조사 기록이 다른 사람의 계정을
+  거치지 않게) 환경설정 화면(forms_server.enc, 만들기 키는 DPAPI 암호화)에 주소·키를 넣는다. 환경변수 AUTODATA_FORMS_ORIGIN·
+  AUTODATA_FORMS_PUBLISH_KEY 와 exe 옆 forms_config.txt(ORIGIN=, PUBLISH_KEY=)도 된다(우선순위: 환경변수 → 화면 → 파일).
+  이미 만든 양식은 만들 때의 서버(form["origin"])로 계속 통신한다 — 서버를 바꿔도 예전 양식의 기록을 받을 수 있다.
 """
 from __future__ import annotations
 
@@ -38,7 +41,6 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
-from core import web_access
 
 CONFIG_FILE = "forms_config.txt"
 _ID = re.compile(r"^[a-z0-9]{6,32}$")
@@ -62,8 +64,12 @@ def valid_id(form_id: str) -> bool:
     return bool(form_id) and _ID.match(form_id) is not None
 
 
-def settings(base_dir) -> dict:
-    """서버 주소·양식 만들기 키 — 환경변수 → forms_config.txt → 기본(배포 주소)."""
+SERVER_FILE = "forms_server.enc"     # 환경설정 화면에서 저장한 '입력 양식 서버'(만들기 키는 DPAPI 암호화)
+NOT_CONNECTED = ("입력 양식 서버가 연결되지 않았습니다 — 환경설정의 '6. 디지털 입력 양식 서버'에 기관의 서버 주소와 "
+                 "양식 만들기 키를 넣으세요(서버 세우는 법은 사용 설명서 참고).")
+
+
+def _read_config_file(base_dir) -> dict[str, str]:
     cfg: dict[str, str] = {}
     try:
         for line in (Path(base_dir) / CONFIG_FILE).read_text(encoding="utf-8").splitlines():
@@ -73,9 +79,99 @@ def settings(base_dir) -> dict:
                 cfg[k.strip().upper()] = v.strip()
     except OSError:
         pass
-    origin = (os.environ.get("AUTODATA_FORMS_ORIGIN") or cfg.get("ORIGIN") or web_access.WEB_HOME).rstrip("/")
-    key = os.environ.get("AUTODATA_FORMS_PUBLISH_KEY") or cfg.get("PUBLISH_KEY") or ""
+    return cfg
+
+
+def load_server(base_dir) -> dict:
+    """환경설정 화면에서 저장한 서버 → {origin, publish_key}. 없으면 빈 값."""
+    from core import settings_store
+    try:
+        raw = json.loads((Path(base_dir) / SERVER_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"origin": "", "publish_key": ""}
+    return {"origin": str(raw.get("origin") or "").rstrip("/"),
+            "publish_key": settings_store._decrypt(str(raw.get("publish_key") or ""), bool(raw.get("encrypted", True)))}
+
+
+def normalize_origin(origin: str) -> str:
+    """서버 주소 검사·정리 — https://주소 (이 PC 시험용 http://127.0.0.1·localhost 허용). 틀리면 FormsError."""
+    o = (origin or "").strip().rstrip("/")
+    if not o:
+        return ""
+    u = urllib.parse.urlsplit(o)
+    local = u.hostname in ("127.0.0.1", "localhost", "::1")
+    if u.scheme not in ("https", "http") or not u.hostname or (u.scheme == "http" and not local):
+        raise FormsError("서버 주소는 https:// 로 시작해야 합니다(예: https://autodata.기관.workers.dev).")
+    if u.path or u.query or u.fragment:
+        raise FormsError("서버 주소에는 경로를 붙이지 않습니다(예: https://autodata.기관.workers.dev).")
+    return f"{u.scheme}://{u.netloc}"
+
+
+def save_server(base_dir, origin: str, publish_key: str | None = None, clear_key: bool = False) -> dict:
+    """서버 주소·만들기 키 저장. publish_key 가 비면 기존 키 유지(clear_key 면 지움). 주소를 비우면 연결 해제."""
+    from core import settings_store
+    origin = normalize_origin(origin)
+    cur = load_server(base_dir)
+    key = "" if clear_key else ((publish_key or "").strip() or (cur["publish_key"] if cur["origin"] == origin else ""))
+    path = Path(base_dir) / SERVER_FILE
+    if not origin:
+        path.unlink(missing_ok=True)
+        return {"origin": "", "publish_key": ""}
+    stored, enc = settings_store._encrypt(key)
+    path.write_text(json.dumps({"origin": origin, "publish_key": stored, "encrypted": enc}, ensure_ascii=False, indent=2),
+                    encoding="utf-8")
     return {"origin": origin, "publish_key": key}
+
+
+def settings(base_dir) -> dict:
+    """서버 주소·양식 만들기 키 — 환경변수 → 환경설정 화면(forms_server.enc) → forms_config.txt. 기본 서버는 없다
+    (기관마다 자기 클라우드플레어 계정에 서버를 세워 쓴다 — 조사 기록이 다른 사람의 계정을 거치지 않게)."""
+    cfg = _read_config_file(base_dir)
+    ui = load_server(base_dir)
+    if os.environ.get("AUTODATA_FORMS_ORIGIN"):
+        origin, key, source = os.environ["AUTODATA_FORMS_ORIGIN"], os.environ.get("AUTODATA_FORMS_PUBLISH_KEY") or "", "env"
+    elif ui["origin"]:
+        origin, key, source = ui["origin"], ui["publish_key"], "settings"
+    elif cfg.get("ORIGIN"):
+        origin, key, source = cfg["ORIGIN"], cfg.get("PUBLISH_KEY") or "", "file"
+    else:
+        origin, key, source = "", "", "none"
+    key = os.environ.get("AUTODATA_FORMS_PUBLISH_KEY") or key
+    return {"origin": origin.rstrip("/"), "publish_key": key, "source": source}
+
+
+def check_server(origin: str, publish_key: str = "", user_agent: str | None = None, timeout: float = 15.0) -> dict:
+    """서버가 오토다타 입력 양식 서버인지·만들기 키가 맞는지 확인 → {ok, server, key, message}.
+    양식은 만들지 않는다(없는 양식 조회 → 404, 빈 본문 만들기 → 키가 맞으면 400 '본문 필요', 틀리면 403)."""
+    origin = normalize_origin(origin)
+    if not origin:
+        return {"ok": False, "server": False, "key": False, "message": "서버 주소를 넣으세요."}
+    ua = user_agent or USER_AGENT
+
+    def call(method, path, headers=None, data=None):
+        h = {"User-Agent": ua, **(headers or {})}
+        req = urllib.request.Request(origin + path, data=data, method=method, headers=h)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.status, r.read(4096)
+        except urllib.error.HTTPError as e:
+            return e.code, e.read(4096)
+
+    try:
+        st, body = call("GET", "/api/forms/zzzzzz0000/entries?k=x")
+    except (urllib.error.URLError, OSError) as e:
+        return {"ok": False, "server": False, "key": False, "message": f"서버에 연결할 수 없습니다 — 주소와 인터넷 연결을 확인하세요. ({getattr(e, 'reason', e)})"}
+    is_json = body[:1] in (b"{", b"[")
+    if st != 404 or not is_json:
+        return {"ok": False, "server": False, "key": False, "message": f"오토다타 입력 양식 서버가 아닌 것 같습니다(응답 {st})."}
+    st, body = call("POST", "/api/forms", {"Content-Type": "application/json", "X-Publish-Key": publish_key}, b"")
+    text = body.decode("utf-8", "replace")
+    if st == 400:
+        return {"ok": True, "server": True, "key": True, "message": "연결했습니다 — 이 서버에 양식을 만들 수 있습니다."}
+    if st == 403:
+        msg = "양식 만들기 키가 맞지 않습니다." if "맞지 않" in text else "서버에 양식 만들기 키(PUBLISH_KEY)가 설정되지 않았습니다 — 서버 관리자에게 문의하세요."
+        return {"ok": False, "server": True, "key": False, "message": msg}
+    return {"ok": False, "server": True, "key": False, "message": f"키를 확인하지 못했습니다(응답 {st})."}
 
 
 # ---------------------------------------------------------------- 템플릿 → 양식 정의
@@ -163,6 +259,15 @@ def build_definition(name: str, boxes: list[dict], *, title: str = "", gps: bool
 USER_AGENT = "AutoData-helper"      # 클라우드플레어가 파이썬 기본 UA(Python-urllib)를 봇으로 막는다(403, error code 1010)
 
 
+def client_for(form: dict | None, default: "CloudClient") -> "CloudClient":
+    """이 양식을 만든 서버의 클라이언트 — 서버를 바꾼 뒤에도 예전 양식은 만들 때의 서버로 통신한다(관리 키는 양식마다 따로라
+    만들기 키는 필요 없다). 서버가 같거나 기록이 없으면 default 그대로."""
+    o = str((form or {}).get("origin") or "").rstrip("/")
+    if not o or o == default.origin:
+        return default
+    return CloudClient(o, "", timeout=default.timeout, user_agent=default.user_agent)
+
+
 class CloudClient:
     def __init__(self, origin: str, publish_key: str = "", timeout: float = 30.0, user_agent: str = USER_AGENT):
         self.origin = origin.rstrip("/")
@@ -172,6 +277,8 @@ class CloudClient:
 
     def _request(self, method: str, path: str, body=None, headers: dict | None = None,
                  raw: bytes | None = None, raw_type: str = "") -> tuple[int, str, bytes]:
+        if not self.origin:
+            raise FormsError(NOT_CONNECTED, 400)
         data = None
         h = {"accept": "application/json", "user-agent": self.user_agent, **(headers or {})}
         if body is not None:

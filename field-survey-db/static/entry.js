@@ -489,7 +489,12 @@ $("autoCancelBtn").addEventListener("click", () => { resetAuto(); $("autoMsg").t
 
 // ---- 2. 만든 양식 목록·공유
 async function loadForms(selectId) {
-  try { FORMS = (await api("/api/forms")).forms || []; } catch (e) { FORMS = []; }
+  try {
+    const d = await api("/api/forms");
+    FORMS = d.forms || [];
+    const w = $("srvWarn");
+    if (w) w.hidden = !!d.origin;           // 입력 양식 서버가 연결되지 않았으면 안내(기관마다 자기 서버)
+  } catch (e) { FORMS = []; }
   if (selectId) SELECTED = selectId;
   if (SELECTED && !FORMS.find((f) => f.id === SELECTED)) SELECTED = null;
   renderList();

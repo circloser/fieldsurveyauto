@@ -239,6 +239,67 @@
     </script>
   </div>
 
+  <div class="card" id="formsrv">
+    <h2>6. 디지털 입력 양식 서버 <span class="pill" id="pill_srv">확인 중</span></h2>
+    <p class="muted" style="margin:0 0 10px">
+      휴대전화로 입력한 기록이 잠시 모였다가 이 PC 로 내려오는 서버입니다. <b>기관마다 자기 클라우드플레어 계정에 세워</b> 씁니다
+      — 조사 기록이 다른 기관·개발자의 계정을 거치지 않습니다. 세우는 법은
+      <a href="/manual#settings" target="_blank" rel="noopener">사용 설명서</a>를 보세요(무료 요금제로 충분합니다).
+      이 칸을 비워 두면 데이터 입력 관리만 쓸 수 없고, 나머지 기능은 그대로 됩니다.
+    </p>
+    <div class="prow" style="grid-template-columns:150px 1fr">
+      <div class="pname">서버 주소</div>
+      <input type="text" id="srv_origin" placeholder="https://autodata.기관이름.workers.dev" autocomplete="off">
+    </div>
+    <div class="prow">
+      <div class="pname">양식 만들기 키 <span class="pill" id="pill_srvkey">미설정</span></div>
+      <input type="password" id="srv_key" placeholder="서버에 넣은 PUBLISH_KEY (변경 시에만 입력)" autocomplete="off">
+      <label class="clearbox"><input type="checkbox" id="srv_clr"> 지우기</label>
+    </div>
+    <div style="margin-top:12px; display:flex; align-items:center; gap:10px; flex-wrap:wrap">
+      <button id="srv_save" style="padding:9px 16px">연결 확인 후 저장</button>
+      <button id="srv_test" style="padding:9px 16px;background:#fff;color:var(--accent);border:1px solid var(--accent)">🔌 연결 확인만</button>
+      <span class="muted" id="srv_src"></span>
+    </div>
+    <p class="muted" id="srv_msg" style="margin-top:8px"></p>
+    <p class="muted" style="margin:6px 0 0">이미 만든 양식은 서버를 바꿔도 만들 때의 서버에서 계속 기록을 받습니다. 키는 AI 키처럼 이 Windows 계정으로 암호화해 저장합니다.</p>
+    <script>
+    (() => {
+      const el = id => document.getElementById(id);
+      const SRC = { env: "환경변수로 정함(이 화면보다 우선)", file: "forms_config.txt 로 정함", settings: "🔒 이 화면에서 저장함", none: "" };
+      function show(d) {
+        el("srv_origin").value = d.origin || "";
+        const on = !!d.origin;
+        el("pill_srv").textContent = on ? "연결됨" : "연결 안 됨"; el("pill_srv").className = "pill" + (on ? " set" : "");
+        el("pill_srvkey").textContent = d.publish_key_set ? "설정됨" : "미설정"; el("pill_srvkey").className = "pill" + (d.publish_key_set ? " set" : "");
+        el("srv_src").textContent = SRC[d.source] || "";
+      }
+      function say(text, ok) { const m = el("srv_msg"); m.textContent = text; m.style.color = ok ? "#0b7a3b" : "#c92a2a"; }
+      async function refresh() { try { show(await (await fetch("/api/forms/server")).json()); } catch (e) {} }
+      async function post(path, body) {
+        const r = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+        return r.json();
+      }
+      el("srv_save").addEventListener("click", async () => {
+        el("srv_save").disabled = true; say("연결을 확인하는 중…", true);
+        try {
+          const d = await post("/api/forms/server", { origin: el("srv_origin").value, publish_key: el("srv_key").value, clear_key: el("srv_clr").checked });
+          if (d.ok) { say(d.origin ? "✅ 연결을 확인하고 저장했습니다 — 데이터 입력 관리에서 양식을 만들 수 있습니다." : "연결을 해제했습니다.", true);
+                      el("srv_key").value = ""; el("srv_clr").checked = false; show(d); }
+          else say("⚠️ " + (d.error || "저장하지 못했습니다."), false);
+        } catch (e) { say("⚠️ " + e, false); } finally { el("srv_save").disabled = false; }
+      });
+      el("srv_test").addEventListener("click", async () => {
+        el("srv_test").disabled = true; say("연결을 확인하는 중…", true);
+        try { const d = await post("/api/forms/server/test", { origin: el("srv_origin").value, publish_key: el("srv_key").value });
+              say((d.ok ? "✅ " : "⚠️ ") + d.message, d.ok); }
+        catch (e) { say("⚠️ " + e, false); } finally { el("srv_test").disabled = false; }
+      });
+      refresh();
+    })();
+    </script>
+  </div>
+
   <div class="note">
     🔒 <b>키 보관 방식</b>: 입력한 키는 <b>Windows 계정에 귀속되어 암호화(DPAPI)</b>되어 저장됩니다.
     파일을 다른 사용자·다른 PC로 복사해도 열 수 없고, 디스크에 평문으로 남지 않습니다.<br>

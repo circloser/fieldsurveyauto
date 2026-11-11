@@ -21,7 +21,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from core.forms import CloudClient, FormRegistry, FormsError, _atomic_write, _read_text, _utc_now
+from core.forms import CloudClient, FormRegistry, FormsError, client_for, _atomic_write, _read_text, _utc_now
 
 
 def _form(registry: FormRegistry, form_id: str) -> dict:
@@ -178,7 +178,7 @@ def _resend_nsl(registry: FormRegistry, client: CloudClient) -> tuple[int, list[
         f = registry.get(f["id"]) or {}                          # 보내기 바로 전의 분류군(목록을 읽은 뒤 바뀌었을 수 있음)
         if f.get("sp_groups") and not f.get("web_cleared"):
             try:
-                use_nsl(registry, client, f["id"], f["sp_groups"], occ)
+                use_nsl(registry, client_for(f, client), f["id"], f["sp_groups"], occ)
                 resent += 1
             except FormsError as e:
                 failed.append(f"{f.get('title')}: {e}")

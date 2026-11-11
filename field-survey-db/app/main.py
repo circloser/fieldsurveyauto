@@ -422,10 +422,15 @@ def entry_page() -> FileResponse:
 # ─────────────── 데이터 입력 관리 — 디지털 입력 양식(오토다타 웹의 Durable Object 와 통신) ───────────────
 # 모두 이 PC 의 작업 화면에서만 부른다(web_entry_guard 가 다른 출처의 POST 를 막음). 관리 키는 응답에 넣지 않는다.
 
-def _forms_client() -> forms.CloudClient:
+def _helper_ua() -> str:
+    return f"AutoData-helper/{config.APP_VERSION.split(' ')[0]}"
+
+
+def _forms_client(form_id: str | None = None) -> forms.CloudClient:
+    """지금 연결된 입력 양식 서버의 클라이언트. form_id 를 주면 그 양식을 만든 서버로(서버를 바꾼 뒤의 예전 양식)."""
     st = forms.settings(config.BASE_DIR)
-    return forms.CloudClient(st["origin"], st["publish_key"],
-                             user_agent=f"AutoData-helper/{config.APP_VERSION.split(' ')[0]}")
+    client = forms.CloudClient(st["origin"], st["publish_key"], user_agent=_helper_ua())
+    return forms.client_for(_FORMS.get(form_id) if form_id and forms.valid_id(form_id) else None, client)
 
 
 def _forms_err(e: forms.FormsError) -> JSONResponse:
@@ -442,7 +447,51 @@ def _form_or_404(form_id: str):
 def forms_list() -> JSONResponse:
     st = forms.settings(config.BASE_DIR)
     return JSONResponse({"forms": [forms.public_dto(f) for f in _FORMS.list()], "origin": st["origin"],
-                         "publish_key_set": bool(st["publish_key"])})
+                         "publish_key_set": bool(st["publish_key"]), "server_source": st["source"],
+                         "server_message": "" if st["origin"] else forms.NOT_CONNECTED})
+
+
+@app.get("/api/forms/server")
+def forms_server_get() -> JSONResponse:
+    """입력 양식 서버 설정(키는 돌려주지 않는다 — 설정 여부만)."""
+    st = forms.settings(config.BASE_DIR)
+    return JSONResponse({"origin": st["origin"], "publish_key_set": bool(st["publish_key"]), "source": st["source"],
+                         "file": forms.SERVER_FILE})
+
+
+@app.post("/api/forms/server")
+def forms_server_save(payload: dict = Body(...)) -> JSONResponse:
+    """서버 주소·만들기 키 저장(키는 DPAPI 암호화, 빈 값이면 기존 키 유지). 저장 전에 연결을 확인한다(check=false 면 건너뜀)."""
+    origin = str(payload.get("origin") or "")
+    key = str(payload.get("publish_key") or "")
+    try:
+        norm = forms.normalize_origin(origin)
+        if norm and payload.get("check", True):
+            cur = forms.load_server(config.BASE_DIR)
+            k = key.strip() or (cur["publish_key"] if cur["origin"] == norm else "")
+            chk = forms.check_server(norm, k, user_agent=_helper_ua())
+            if not chk["ok"]:
+                return JSONResponse({"ok": False, "error": chk["message"], "check": chk}, status_code=400)
+        forms.save_server(config.BASE_DIR, norm, key, clear_key=bool(payload.get("clear_key")))
+    except forms.FormsError as e:
+        return JSONResponse({"ok": False, "error": str(e)}, status_code=400)
+    st = forms.settings(config.BASE_DIR)
+    return JSONResponse({"ok": True, "origin": st["origin"], "publish_key_set": bool(st["publish_key"]), "source": st["source"]})
+
+
+@app.post("/api/forms/server/test")
+def forms_server_test(payload: dict = Body(default={})) -> JSONResponse:
+    """연결 확인 — 주소를 주면 그 주소로(키는 준 것 또는 저장된 것), 안 주면 지금 설정으로. 양식은 만들지 않는다."""
+    st = forms.settings(config.BASE_DIR)
+    origin = str((payload or {}).get("origin") or st["origin"])
+    key = str((payload or {}).get("publish_key") or "")
+    try:
+        norm = forms.normalize_origin(origin)
+        if not key and norm == st["origin"].rstrip("/"):
+            key = st["publish_key"]
+        return JSONResponse(forms.check_server(norm, key, user_agent=_helper_ua()))
+    except forms.FormsError as e:
+        return JSONResponse({"ok": False, "server": False, "key": False, "message": str(e)})
 
 
 @app.post("/api/forms/publish")
@@ -662,7 +711,7 @@ def _data_dir() -> Path:
 def _release_bg(form_id: str) -> None:
     """가져오기 뒤 — 지울 때가 된 사진을 웹에서 지운다(한 시간에 한 번 · 화면 응답을 막지 않게 따로)."""
     try:
-        r = web_storage.release_due(_FORMS, _forms_client(), form_id, _ws_file(), _data_dir())
+        r = web_storage.release_due(_FORMS, _forms_client(form_id), form_id, _ws_file(), _data_dir())
         if r.get("released_now") or (_FORMS.get(form_id) or {}).get("release_error"):
             _FORMS.update(form_id, release_error="")
     except Exception as e:  # noqa: BLE001 — 실패해도 가져오기는 끝났다. 다음 확인 때 다시
@@ -730,7 +779,7 @@ def forms_release_now(form_id: str) -> JSONResponse:
     if not _form_or_404(form_id):
         return JSONResponse({"error": "없는 양식입니다."}, status_code=404)
     try:
-        r = web_storage.release_due(_FORMS, _forms_client(), form_id, _ws_file(), _data_dir(), force=True)
+        r = web_storage.release_due(_FORMS, _forms_client(form_id), form_id, _ws_file(), _data_dir(), force=True)
     except forms.FormsError as e:
         return _forms_err(e)
     return JSONResponse({"ok": True, **r, "form": forms.public_dto(_FORMS.get(form_id) or {})})
@@ -742,7 +791,7 @@ def forms_web_clear(form_id: str) -> JSONResponse:
     if not _form_or_404(form_id):
         return JSONResponse({"error": "없는 양식입니다."}, status_code=404)
     try:
-        r = web_storage.clear_web(_FORMS, _forms_client(), form_id, _ws_file(), _data_dir())
+        r = web_storage.clear_web(_FORMS, _forms_client(form_id), form_id, _ws_file(), _data_dir())
     except forms.FormsError as e:
         return _forms_err(e)
     return JSONResponse({**r, "form": forms.public_dto(_FORMS.get(form_id) or {})})
@@ -753,7 +802,7 @@ def forms_sync(form_id: str) -> JSONResponse:
     if not _form_or_404(form_id):
         return JSONResponse({"error": "없는 양식입니다."}, status_code=404)
     try:
-        r = forms.sync(_FORMS, _forms_client(), form_id)
+        r = forms.sync(_FORMS, _forms_client(form_id), form_id)
     except forms.FormsError as e:
         return _forms_err(e)
     _maybe_release(form_id)
@@ -820,7 +869,7 @@ def _forms_set_closed(form_id: str, closed: bool) -> JSONResponse:
     if not _form_or_404(form_id):
         return JSONResponse({"error": "없는 양식입니다."}, status_code=404)
     try:
-        form = forms.set_closed(_FORMS, _forms_client(), form_id, closed)
+        form = forms.set_closed(_FORMS, _forms_client(form_id), form_id, closed)
     except forms.FormsError as e:
         return _forms_err(e)
     return JSONResponse({"ok": True, "form": form})
@@ -832,7 +881,7 @@ def forms_delete(form_id: str) -> JSONResponse:
     if not _form_or_404(form_id):
         return JSONResponse({"error": "없는 양식입니다."}, status_code=404)
     try:
-        forms.delete(_FORMS, _forms_client(), form_id)
+        forms.delete(_FORMS, _forms_client(form_id), form_id)
     except forms.FormsError as e:
         return _forms_err(e)
     return JSONResponse({"ok": True, "forms": [forms.public_dto(f) for f in _FORMS.list()]})
@@ -901,7 +950,7 @@ async def forms_sheets_upload(form_id: str, files: list[UploadFile]) -> JSONResp
         def prog(i, n, m):
             st.update(done=i, total=n, msg=m)
         try:
-            st.update(state="ok", result=sheets.upload(_FORMS, _forms_client(), form_id, data, progress=prog))
+            st.update(state="ok", result=sheets.upload(_FORMS, _forms_client(form_id), form_id, data, progress=prog))
         except forms.FormsError as e:
             st.update(state="err", error=str(e))
         except Exception as e:  # noqa: BLE001
@@ -923,7 +972,7 @@ def forms_sheets_job(form_id: str, job: str) -> JSONResponse:
 def forms_sheets_list(form_id: str) -> JSONResponse:
     from core import sheets
     try:
-        return JSONResponse(sheets.list_sheets(_FORMS, _forms_client(), form_id))
+        return JSONResponse(sheets.list_sheets(_FORMS, _forms_client(form_id), form_id))
     except forms.FormsError as e:
         return _forms_err(e)
 
@@ -932,7 +981,7 @@ def forms_sheets_list(form_id: str) -> JSONResponse:
 def forms_sheets_delete(form_id: str, sid: str) -> JSONResponse:
     from core import sheets
     try:
-        sheets.delete_sheet(_FORMS, _forms_client(), form_id, sid)
+        sheets.delete_sheet(_FORMS, _forms_client(form_id), form_id, sid)
     except forms.FormsError as e:
         return _forms_err(e)
     return JSONResponse({"ok": True})
@@ -964,7 +1013,7 @@ def forms_caution(form_id: str, payload: dict = Body(...)) -> JSONResponse:
     from core import sheets
     keys = payload.get("keys") if isinstance(payload.get("keys"), list) else []
     try:
-        return JSONResponse({"ok": True, **sheets.set_caution(_FORMS, _forms_client(), form_id, keys)})
+        return JSONResponse({"ok": True, **sheets.set_caution(_FORMS, _forms_client(form_id), form_id, keys)})
     except forms.FormsError as e:
         return _forms_err(e)
 
@@ -980,7 +1029,7 @@ async def forms_zones(form_id: str, file: UploadFile) -> JSONResponse:
     if len(data) > 20 * 1024 * 1024:
         return JSONResponse({"error": "조사구역 파일이 너무 큽니다(20MB 까지)."}, status_code=413)
     try:
-        return JSONResponse({"ok": True, **fieldctx.upload_zones(_FORMS, _forms_client(), form_id, data, Path(file.filename or "zones.geojson").name)})
+        return JSONResponse({"ok": True, **fieldctx.upload_zones(_FORMS, _forms_client(form_id), form_id, data, Path(file.filename or "zones.geojson").name)})
     except forms.FormsError as e:
         return _forms_err(e)
 
@@ -994,7 +1043,7 @@ async def forms_species(form_id: str, file: UploadFile) -> JSONResponse:
     if len(data) > 40 * 1024 * 1024:
         return JSONResponse({"error": "종 목록 파일이 너무 큽니다(40MB 까지)."}, status_code=413)
     try:
-        r = await run_in_threadpool(fieldctx.upload_species, _FORMS, _forms_client(), form_id, data, Path(file.filename or "species.csv").name)   # 큰 목록(국가생물종목록 22MB)은 따로
+        r = await run_in_threadpool(fieldctx.upload_species, _FORMS, _forms_client(form_id), form_id, data, Path(file.filename or "species.csv").name)   # 큰 목록(국가생물종목록 22MB)은 따로
         return JSONResponse({"ok": True, **r, "form": forms.public_dto(_FORMS.get(form_id) or {})})
     except forms.FormsError as e:
         return _forms_err(e)
@@ -1008,7 +1057,7 @@ def forms_species_nsl(form_id: str, payload: dict = Body(...)) -> JSONResponse:
         return JSONResponse({"error": "없는 양식입니다."}, status_code=404)
     groups = payload.get("groups") if isinstance(payload.get("groups"), list) else []
     try:
-        r = fieldctx.use_nsl(_FORMS, _forms_client(), form_id, [str(g) for g in groups][:30])
+        r = fieldctx.use_nsl(_FORMS, _forms_client(form_id), form_id, [str(g) for g in groups][:30])
         return JSONResponse({"ok": True, **r, "form": forms.public_dto(_FORMS.get(form_id) or {})})
     except forms.FormsError as e:
         return _forms_err(e)
@@ -1107,7 +1156,7 @@ def forms_surveyor_issue(form_id: str, payload: dict = Body(...)) -> JSONRespons
 def forms_surveyor_revoke(form_id: str, sid: str) -> JSONResponse:
     from core import fieldctx
     try:
-        fieldctx.revoke_surveyor(_FORMS, _forms_client(), form_id, sid)
+        fieldctx.revoke_surveyor(_FORMS, _forms_client(form_id), form_id, sid)
     except forms.FormsError as e:
         return _forms_err(e)
     return JSONResponse({"ok": True, "form": forms.public_dto(_FORMS.get(form_id) or {})})
