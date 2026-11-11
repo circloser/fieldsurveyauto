@@ -8,7 +8,7 @@ anyio==4.16.0
 cffi==2.1.0
 charset-normalizer==3.4.9
 click==8.4.2
-colorama==0.4.6
+colorama==0.4.6 ; sys_platform == "win32"
 cryptography==50.0.2
 et_xmlfile==2.0.0
 fastapi==0.162.4
@@ -25,13 +25,13 @@ pillow==13.0.0
 pycparser==3.0
 pydantic==2.13.4
 pydantic_core==2.46.4
-pyhwpx==1.7.2
+pyhwpx==1.7.2 ; sys_platform == "win32"
 pymupdf==1.25.2
 pypdfium2==5.11.0
-pyperclip==1.11.0
+pyperclip==1.11.0 ; sys_platform == "win32"
 python-dateutil==2.9.0.post0
 python-multipart==0.0.33
-pywin32==312
+pywin32==312 ; sys_platform == "win32"
 segno==1.6.6
 six==1.17.0
 starlette==1.10.0

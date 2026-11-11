@@ -10,7 +10,7 @@ certifi==2026.10.23
 cffi==2.1.0
 charset-normalizer==3.4.9
 click==8.4.2
-colorama==0.4.6
+colorama==0.4.6 ; sys_platform == "win32"
 cryptography==50.0.2
 defusedxml==0.7.1
 distro==1.9.0
@@ -53,20 +53,20 @@ pyclipper==1.4.0
 pycparser==3.0
 pydantic==2.13.4
 pydantic_core==2.46.4
-pyhwpx==1.7.2
+pyhwpx==1.7.2 ; sys_platform == "win32"
 pyinstaller==6.21.0
 pyinstaller-hooks-contrib==2026.6
 PyMuPDF==1.25.2
 pypdfium2==5.11.0
-pyperclip==1.11.0
+pyperclip==1.11.0 ; sys_platform == "win32"
 pytest==9.2.0
 python-bidi==0.6.11
 python-dateutil==2.9.0.post0
 python-docx==1.2.0
 python-multipart==0.0.33
 python-pptx==1.0.2
-pywin32==312
-pywin32-ctypes==0.2.3
+pywin32==312 ; sys_platform == "win32"
+pywin32-ctypes==0.2.3 ; sys_platform == "win32"
 PyYAML==6.0.3
 rapidocr-onnxruntime==1.4.4
 scikit-image==0.26.0
