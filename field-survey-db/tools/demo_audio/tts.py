@@ -26,7 +26,6 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
-from xml.sax.saxutils import escape
 
 import numpy as np
 
@@ -56,6 +55,11 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 _OPENER = urllib.request.build_opener(_NoRedirect)
 _RETRY_HTTP = {408, 429, 500, 502, 503, 504}
 _WAITS = (2.0, 5.0, 10.0)                   # 재시도 3번의 간격(초)
+
+
+def escape(s: str) -> str:
+    """XML 글자 이스케이프(&, <, >)."""
+    return str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
 def _credentials() -> tuple[str, str]:

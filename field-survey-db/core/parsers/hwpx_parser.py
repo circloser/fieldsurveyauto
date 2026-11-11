@@ -11,7 +11,7 @@ R9 대응: 한 셀 값이 여러 <hp:t> 런으로 쪼개지므로, 같은 문단
 from __future__ import annotations
 
 import zipfile
-from xml.etree import ElementTree as ET
+from defusedxml import ElementTree as ET   # 외부 엔티티·XML 폭탄 방지(올린 hwpx 를 읽으므로)
 
 from core.normalize import normalize
 from core.parsers.base import Cell, ParsedDoc, Table

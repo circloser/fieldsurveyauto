@@ -14,7 +14,6 @@ import zipfile
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from xml.sax.saxutils import escape
 
 BASE_DIR = Path(__file__).resolve().parent / "hwpx_base"
 TEXT_WIDTH = 48000          # 본문 폭(A4 세로, 좌우 여백 20 mm)
@@ -45,6 +44,11 @@ class Table:
     widths: list[float] | None = None               # 열 너비 가중치
     font_pt: float = 8
     kind: str = "grid"                              # grid | info | text | box
+
+
+def escape(s: str) -> str:
+    """XML 글자 이스케이프(&, <, >)."""
+    return str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
 def _charpr_xml(cid: int, height: int, bold: bool) -> str:

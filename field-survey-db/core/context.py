@@ -20,7 +20,7 @@ import json
 import math
 import re
 import unicodedata
-import xml.etree.ElementTree as ET
+import defusedxml.ElementTree as ET   # 외부 엔티티·XML 폭탄 방지(KML 등 올린 파일을 읽으므로)
 
 from core.cross_check import jamo, jamo_dist, norm_text
 
