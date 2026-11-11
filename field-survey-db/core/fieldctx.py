@@ -22,6 +22,7 @@ from datetime import datetime
 from pathlib import Path
 
 from core.forms import CloudClient, FormRegistry, FormsError, client_for, _atomic_write, _read_text, _utc_now
+from core.net import http_open  # http·https 전용(file:// 등 열지 않음)
 
 
 def _form(registry: FormRegistry, form_id: str) -> dict:
@@ -264,7 +265,7 @@ def _gbif_get(path: str) -> dict:
         wait = 1.5 * (i + 1)
         req = urllib.request.Request(species.GBIF_API + path, headers={"accept": "application/json", "user-agent": "AutoData-helper"})
         try:
-            with urllib.request.urlopen(req, timeout=20) as r:
+            with http_open(req, timeout=20) as r:
                 return json.loads(r.read().decode("utf-8"))
         except urllib.error.HTTPError as e:
             e.close()

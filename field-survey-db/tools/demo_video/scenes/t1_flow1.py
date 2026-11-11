@@ -27,6 +27,7 @@ import urllib.request
 from pathlib import Path
 
 from tools.demo_video.script import Script
+from core.net import http_open  # http·https 전용(file:// 등 열지 않음)
 
 STATE_OUT = "tpl"                      # 이 take 가 저장한 템플릿을 t2 · t3 가 이어받는다 (예제 템플릿은 미리 넣지 않는다)
 
@@ -209,7 +210,7 @@ class Clock:
 
 # ================================================================ 작은 도우미들
 def _get(url: str, timeout: float = 420.0) -> int:
-    with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "AutoData-demo"}), timeout=timeout) as r:
+    with http_open(urllib.request.Request(url, headers={"User-Agent": "AutoData-demo"}), timeout=timeout) as r:
         r.read()
         return r.status
 

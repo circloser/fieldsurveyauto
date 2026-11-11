@@ -39,6 +39,7 @@ from pathlib import Path
 from .common import (EXAMPLES, FORMS_ORIGIN, PC_SCALE, PC_VIEW, PHONE_SCALE, PHONE_VIEW, PKG, ROOT, STATE, TAKES, WORK, ChildJob,
                      acquire_port, acquire_slot, bezier, check_id, ease, hangul_stages, is_hangul, lock_release, log, read_len,
                      read_time, require_local, utf8_console)
+from core.net import http_open  # http·https 전용(file:// 등 열지 않음)
 
 CHANNEL = "msedge"
 CALLOUT = "#c2255c"
@@ -77,7 +78,7 @@ def speed_up_playwright() -> None:
 
 def _http_ok(url: str, timeout: float = 3.0) -> int:
     try:
-        with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "AutoData-demo"}), timeout=timeout) as r:
+        with http_open(urllib.request.Request(url, headers={"User-Agent": "AutoData-demo"}), timeout=timeout) as r:
             return r.status
     except urllib.error.HTTPError as e:
         return e.code

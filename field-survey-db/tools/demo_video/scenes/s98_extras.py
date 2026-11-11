@@ -10,6 +10,7 @@
 """
 import json
 import urllib.request
+from core.net import http_open  # http·https 전용(file:// 등 열지 않음)
 
 SEED_TEMPLATE = True
 STATE_OUT = "extras"
@@ -125,7 +126,7 @@ async def run(studio):
     async with studio.paused():
         req = urllib.request.Request(f"{studio.base}/api/forms/{form_id}/delete", data=b"{}", method="POST",
                                      headers={"content-type": "application/json"})
-        with urllib.request.urlopen(req, timeout=30) as r:
+        with http_open(req, timeout=30) as r:
             studio.log("양식 삭제:", json.loads(r.read().decode("utf-8")))
     studio.layout("pc")
     studio.caption("점검 끝")

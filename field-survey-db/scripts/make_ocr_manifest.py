@@ -23,6 +23,8 @@ import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # field-survey-db (core 불러오기)
+from core.net import http_open  # noqa: E402  (http·https 전용)
 
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "core" / "ocr_manifest.py"
@@ -50,14 +52,14 @@ def pins() -> dict[str, str]:
 
 def head_size(url: str) -> int:
     req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "autodata-manifest"})
-    with urllib.request.urlopen(req, timeout=60) as r:
+    with http_open(req, timeout=60) as r:
         return int(r.headers.get("Content-Length") or 0)
 
 
 def sha256_url(url: str) -> str:
     h = hashlib.sha256()
     req = urllib.request.Request(url, headers={"User-Agent": "autodata-manifest"})
-    with urllib.request.urlopen(req, timeout=600) as r:
+    with http_open(req, timeout=600) as r:
         while chunk := r.read(1 << 20):
             h.update(chunk)
     return h.hexdigest()
@@ -108,7 +110,7 @@ def models() -> list[dict]:
         with tempfile.TemporaryDirectory() as td:
             zpath = Path(td) / "m.zip"
             req = urllib.request.Request(m["url"], headers={"User-Agent": "autodata-manifest"})
-            with urllib.request.urlopen(req, timeout=600) as r, open(zpath, "wb") as f:
+            with http_open(req, timeout=600) as r, open(zpath, "wb") as f:
                 while chunk := r.read(1 << 20):
                     f.write(chunk)
             data = zpath.read_bytes()

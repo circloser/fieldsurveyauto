@@ -33,6 +33,7 @@ import threading
 import time
 import urllib.request
 from pathlib import Path
+from core.net import http_open  # http·https 전용(file:// 등 열지 않음)
 
 SETTLE = 0.15            # 화면이 이만큼 그대로면 정지 화면을 한 장 찍는다
 SNAP_ECHO = 0.15         # 정지 화면을 찍은 직후 이 안에 오는 프레임은 그 촬영이 일으킨 것으로 본다(정지 판단을 다시 시작하지 않는다)
@@ -143,7 +144,7 @@ class WS:
 
 def page_ws_path(port: int, target: str) -> str:
     """디버깅 포트에서 대상(쪽)의 웹소켓 경로를 찾는다."""
-    with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list", timeout=10) as r:
+    with http_open(f"http://127.0.0.1:{port}/json/list", timeout=10) as r:
         items = json.loads(r.read().decode("utf-8"))
     for it in items:
         if it.get("id") == target:

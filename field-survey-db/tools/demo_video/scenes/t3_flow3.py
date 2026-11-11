@@ -28,6 +28,7 @@ import urllib.request
 
 from tools.demo_video.common import require_local
 from tools.demo_video.script import Script
+from core.net import http_open  # http·https 전용(file:// 등 열지 않음)
 
 STATE_IN = "tpl"
 
@@ -114,7 +115,7 @@ def _http(method: str, url: str, body=None, timeout: float = 60.0):
     data = json.dumps(body).encode("utf-8") if body is not None else None
     req = urllib.request.Request(url, data=data, method=method, headers={"content-type": "application/json", "User-Agent": "AutoData-demo"})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with http_open(req, timeout=timeout) as r:
             raw = r.read()
             try:
                 return r.status, json.loads(raw.decode("utf-8"))

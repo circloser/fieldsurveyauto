@@ -40,6 +40,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
+from core.net import http_open  # http·https 전용(file:// 등 열지 않음)
 
 
 CONFIG_FILE = "forms_config.txt"
@@ -152,7 +153,7 @@ def check_server(origin: str, publish_key: str = "", user_agent: str | None = No
         h = {"User-Agent": ua, **(headers or {})}
         req = urllib.request.Request(origin + path, data=data, method=method, headers=h)
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as r:
+            with http_open(req, timeout=timeout) as r:
                 return r.status, r.read(4096)
         except urllib.error.HTTPError as e:
             return e.code, e.read(4096)
@@ -289,7 +290,7 @@ class CloudClient:
             h["content-type"] = raw_type or "application/octet-stream"
         req = urllib.request.Request(self.origin + path, data=data, method=method, headers=h)
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as r:
+            with http_open(req, timeout=self.timeout) as r:
                 return r.status, r.headers.get("content-type", ""), r.read()
         except urllib.error.HTTPError as e:
             payload = e.read()

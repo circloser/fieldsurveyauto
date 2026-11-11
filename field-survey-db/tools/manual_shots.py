@@ -31,6 +31,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+from core.net import http_open  # noqa: E402  (http·https 전용)
 OUT = ROOT / "docs" / "manual_img"
 EXAMPLES = ROOT / "examples"
 WORK = Path(tempfile.mkdtemp(prefix="autodata_manual_"))
@@ -62,7 +63,7 @@ def http_json(method, url, body=None, headers=None, timeout=60):
         h["content-type"] = "application/json"
     req = urllib.request.Request(url, data=data, method=method, headers=h)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with http_open(req, timeout=timeout) as r:
             return r.status, r.read()
     except urllib.error.HTTPError as e:
         return e.code, e.read()

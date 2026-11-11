@@ -27,6 +27,7 @@ from fastapi.testclient import TestClient
 import app.main as app_main
 from core import forms
 from core.template.store import TemplateStore
+from core.net import http_open  # http·https 전용(file:// 등 열지 않음)
 
 ORIGIN_RE = re.compile(r"^http://127\.0\.0\.1:\d+$")
 
@@ -246,7 +247,7 @@ def _phone_submit(origin, fid, wk, entry):
                                  data=json.dumps(entry, ensure_ascii=False).encode("utf-8"),
                                  headers={"content-type": "application/json"})
     try:
-        with urllib.request.urlopen(req, timeout=10) as r:
+        with http_open(req, timeout=10) as r:
             return r.status, json.loads(r.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         return e.code, json.loads(e.read().decode("utf-8"))

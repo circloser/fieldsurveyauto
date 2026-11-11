@@ -21,6 +21,8 @@ import time
 import urllib.request
 from datetime import datetime
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # field-survey-db (core 불러오기)
+from core.net import http_open  # noqa: E402  (http·https 전용)
 
 ROOT = Path(__file__).resolve().parent.parent
 DIST = ROOT / "dist" / "FieldSurveyDB"
@@ -107,7 +109,7 @@ def smoke():
         for _ in range(30):
             time.sleep(1)
             try:
-                with urllib.request.urlopen(
+                with http_open(
                         f"http://127.0.0.1:{PORT}/health", timeout=2) as resp:
                     if resp.status == 200:
                         print("스모크 OK — /health 200")

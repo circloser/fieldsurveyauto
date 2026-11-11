@@ -25,6 +25,7 @@ import zipfile
 from pathlib import Path
 
 from core.ocr_manifest import MANIFEST
+from core.net import http_open  # http·https 전용(file:// 등 열지 않음)
 
 VARIANTS = ("cpu", "gpu")
 GPU_MIN_DRIVER = 580            # GPU판 torch(CUDA 13.0)가 요구하는 NVIDIA 드라이버
@@ -276,7 +277,7 @@ def _download(item: dict, dl_dir: Path, base: int) -> Path:
         if have:
             headers["Range"] = f"bytes={have}-"
         try:
-            with urllib.request.urlopen(urllib.request.Request(item["url"], headers=headers), timeout=60) as r:
+            with http_open(urllib.request.Request(item["url"], headers=headers), timeout=60) as r:
                 if have and r.status != 206:          # 이어 받기를 안 받아 주는 서버 — 처음부터
                     h, have = hashlib.sha256(), 0
                 with open(part, "ab" if have else "wb") as f:
