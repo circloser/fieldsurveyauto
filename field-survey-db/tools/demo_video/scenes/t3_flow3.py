@@ -572,6 +572,9 @@ async def run(studio):
         async with studio.paused():
             if len(sync.req) < 2:
                 await sync.next_request()
+            # 실시간 기록 표가 화면 안에 보이게(0.9.0 에서 위에 '조사 프로젝트' 칸이 생겨 표가 화면 밖으로 밀렸다)
+            await pc.page.evaluate("document.getElementById('entriesCard').scrollIntoView({block: 'start', behavior: 'instant'})")
+            await settle_scroll(pc.page)
             y_now = await pc.page.evaluate("Math.round(window.scrollY)")
             studio.log(f"가져오기 주기 {sync.period():.2f}초 · 요청 {len(sync.req)}회 · PC scrollY {y_now}(공유 상자 {y_share})")
             await asyncio.sleep(sync.wait_for(sync.period() - LEAD))  # 시점 맞추기(잘라 낸다)

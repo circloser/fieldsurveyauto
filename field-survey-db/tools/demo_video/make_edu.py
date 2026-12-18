@@ -60,6 +60,10 @@ def main() -> int:
                "--out-dir", str(out), "--quality", "80", "--max-mb", str(a.max_mb)]
         print(f"== {title}: {' + '.join(takes)}", flush=True)
         r = subprocess.run(cmd, cwd=ROOT)
+        if r.returncode != 0:                          # 실패하면 이전 보고·자막을 덮어쓰지 않는다(열려 있는 영상 파일 등)
+            print(f"!! {title}: 만들기 실패(종료 코드 {r.returncode}) — 자막·보고는 그대로 둡니다", flush=True)
+            summary.append({"편": title, "ok": False})
+            continue
         rep = json.loads((FINAL / "final_report.json").read_text(encoding="utf-8"))
         (out / f"{name}.srt").write_text(srt(rep.get("events", [])), encoding="utf-8-sig")
         (out / "_보고").mkdir(exist_ok=True)
