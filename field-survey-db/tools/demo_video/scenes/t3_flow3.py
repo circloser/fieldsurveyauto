@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import statistics
 import time
@@ -37,6 +38,9 @@ PRETTY = "https://autodata.singlena.workers.dev"          # 화면에만 보이�
 FAKE_ID, FAKE_KEY = "demo2026ab", "demoKey0demoKey0"      # 시연용 가짜 값 — 형식만 같다(id 10자 · 키 16자)
 FAKE_LINK = f"{PRETTY}/f/{FAKE_ID}?k={FAKE_KEY}"
 CHIP = "흐름 3 · 휴대전화로 입력"
+EDU = os.environ.get("AUTODATA_EDU") == "1"                      # 교육 영상판: 공모전 도입 카드를 빼고 표지를 '파트'로
+if EDU:
+    CHIP = "파트 2 · 디지털 입력 양식"
 KICKER = "앱 설치 없음 · 휴대전화 크기 브라우저의 실제 화면"
 PC_LABEL = "사무실 · PC"
 CPS = 7                                                   # 휴대전화 입력 속도(초당 글자) — 한글도 조합 단계 없이 한 글자씩(ime=False): 부하가 큰 PC 에서 조합 단계마다 CDP 호출이 0.3~0.4초씩 걸려 beat 가 넘쳤다
@@ -347,7 +351,7 @@ async def run(studio):
         # ============================================================ s11 흐름 카드 3
         studio.chip(CHIP)
         async with S.beat("s11_card3.1"):
-            await studio.card("휴대전화로 입력", ["[데이터 입력 관리] · 시작 화면의 2번 메뉴 · 인터넷 필요"], kicker="흐름 3", theme="green",
+            await studio.card("휴대전화로 입력", ["[데이터 입력 관리] · 시작 화면의 2번 메뉴 · 인터넷 필요"], kicker="파트 2" if EDU else "흐름 3", theme="green",
                               seconds=beat_need("s11_card3.1") - 0.03, prepare=open_extract())
 
         # ============================================================ s12 저장된 템플릿으로 디지털 양식 만들기

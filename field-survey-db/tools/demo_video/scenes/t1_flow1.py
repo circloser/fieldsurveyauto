@@ -29,6 +29,8 @@ from pathlib import Path
 from tools.demo_video.script import Script
 from core.net import http_open  # http·https 전용(file:// 등 열지 않음)
 
+EDU = os.environ.get("AUTODATA_EDU") == "1"                      # 교육 영상판: 공모전 도입 카드를 빼고 표지를 '파트'로
+
 STATE_OUT = "tpl"                      # 이 take 가 저장한 템플릿을 t2 · t3 가 이어받는다 (예제 템플릿은 미리 넣지 않는다)
 
 TEMPLATE = "야생조류 현장 조사표"
@@ -45,6 +47,8 @@ CARD_A3 = {"kicker": "오토다타는", "title": "조사표를 엑셀 DB 로,\n�
            "lines": ["종이·한글(hwp·hwpx)·PDF·스캔본 → 엑셀 DB", "같은 조사표 → 휴대전화 입력 양식 → 실시간으로 모음"],
            "foot": "출품 기관 국립생태원 · 화면의 조사표·이름·수치는 모두 가상의 예제입니다"}
 CARD_B1 = {"kicker": "흐름 1", "title": "템플릿 만들기", "lines": ["[1. 템플릿 디자이너] · 예제 폴더의 빈 양식 PDF"]}
+if EDU:
+    CARD_B1 = {"kicker": "파트 1 · ①", "title": "템플릿 만들기", "lines": ["[1. 템플릿 디자이너] · 빈 양식 PDF 한 장"]}
 
 # ---- 양식(595×842pt) 위의 자리 — 화면 조사(map_designer/flow_designer.py)에서 검증한 점들
 PT_METHOD = (300, 180)                 # 도보~선박을 한 칸으로 덮은 긴 박스 '조사 방법'
@@ -401,16 +405,20 @@ async def run(studio):
             await leak_check(studio, card, "도입 카드")
         checkpoint("s01_intro.3")
 
-    await studio.card(CARD_A1["title"], CARD_A1["lines"], kicker=CARD_A1["kicker"], theme="dark", seconds=1.0, prepare=intro())
+    if EDU:                                                         # 도입·시작 화면은 교육 영상의 도입 편이 맡는다
+        async with studio.paused():
+            await open_start_screen()
+    else:
+        await studio.card(CARD_A1["title"], CARD_A1["lines"], kicker=CARD_A1["kicker"], theme="dark", seconds=1.0, prepare=intro())
 
-    # ------------------------------------------------------------ s02 시작 화면(정지 — 조작·강조·스크롤 없음)
-    studio.chip("실행 · 시작 화면")
-    async with S.beat("s02_start.1"):
-        pass
-    checkpoint("s02_start.1")
+        # ------------------------------------------------------------ s02 시작 화면(정지 — 조작·강조·스크롤 없음)
+        studio.chip("실행 · 시작 화면")
+        async with S.beat("s02_start.1"):
+            pass
+        checkpoint("s02_start.1")
 
     # ------------------------------------------------------------ s03 흐름 카드 1
-    studio.chip("흐름 1 · 템플릿 만들기")
+    studio.chip("파트 1 · 템플릿 만들기" if EDU else "흐름 1 · 템플릿 만들기")
     async with S.beat("s03_card1.1") as b:
         await studio.card(CARD_B1["title"], CARD_B1["lines"], kicker=CARD_B1["kicker"], theme="green", seconds=S.need(b) - 0.03)
     checkpoint("s03_card1.1")

@@ -9,6 +9,7 @@
 그림은 scenes/_t2_stills.py 가 만든다(엑셀 그림은 이 take 에서 내려받은 xlsx 로). 자막·시간은 script.Script 가 구성안에서 가져온다.
 """
 import asyncio
+import os
 import re
 
 from tools.demo_video.script import Script
@@ -19,6 +20,10 @@ STATE_IN = "tpl"
 
 CHIP = "흐름 2 · 조사표 3장을 엑셀로"
 CARD = {"kicker": "흐름 2", "title": "조사표 3장을 엑셀로", "lines": ["[데이터 추출 관리] · 시작 화면의 3번 메뉴"], "theme": "green", "foot": None}
+EDU = os.environ.get("AUTODATA_EDU") == "1"                      # 교육 영상판: 공모전 도입 카드를 빼고 표지를 '파트'로
+if EDU:
+    CHIP = "파트 1 · 조사표를 엑셀로"
+    CARD = {"kicker": "파트 1 · ②", "title": "쌓인 조사표를 한꺼번에 엑셀로", "lines": ["[데이터 추출 관리] · 템플릿으로 여러 장을 한 번에"], "theme": "green", "foot": None}
 TITLE_ORIGINALS = "작성예시_01~03.pdf · 작성된 조사표 3장(가상의 예제)"
 TITLE_EXCEL = "받은 엑셀 · 열 너비를 맞추고 메모를 펼친 모습"
 TITLE_COMPARE = "원본 작성예시_02.pdf 와 받은 엑셀"
