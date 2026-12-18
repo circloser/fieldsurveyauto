@@ -1154,6 +1154,7 @@ export default {
       if (path === "/f/sw.js") {                // 신호 없는 현장에서도 양식을 다시 열게 — 입력 페이지·쪽 그림을 기기에 보관
         return new Response(SW_SCRIPT, { headers: { "content-type": "text/javascript; charset=utf-8", "cache-control": "no-cache", "x-content-type-options": "nosniff" } });
       }
+      if (path === "/edu/video.mp4" && (request.method === "GET" || request.method === "HEAD")) return await eduVideo(request);
       if (path === "/f/icon.svg") return new Response(ICON_SVG, { headers: { "content-type": "image/svg+xml", "cache-control": "public, max-age=604800" } });
       if ((m = /^\/f\/([a-z0-9]{6,32})\/manifest$/.exec(path))) return await formManifest(env, m[1], url);
       if ((m = /^\/f\/([a-z0-9]{6,32})\/?$/.exec(path))) return await formPage(env, m[1], url);
@@ -1164,6 +1165,20 @@ export default {
     return new Response("Not found", { status: 404 });
   },
 };
+
+// 교육 영상(통합편) — 정적 파일 한도(25MiB)를 넘어 GitHub 릴리스 'edu-video' 에 두고 여기서 이어 준다.
+// GitHub 은 application/octet-stream 으로 내보내므로 video/mp4 로 바꾸고, 구간 요청(Range)은 그대로 넘겨 앞뒤로 옮겨 볼 수 있게 한다.
+const EDU_VIDEO = "https://github.com/circloser/fieldsurveyauto/releases/download/edu-video/autodata_edu_full.mp4";
+async function eduVideo(request) {
+  const h = {};
+  const range = request.headers.get("range");
+  if (range && /^bytes=\d*-\d*$/.test(range)) h.range = range;
+  const r = await fetch(EDU_VIDEO, { method: request.method, headers: h, redirect: "follow" });
+  if (r.status !== 200 && r.status !== 206) return new Response("교육 영상을 가져오지 못했습니다.", { status: 502 });
+  const out = new Headers({ "content-type": "video/mp4", "cache-control": "public, max-age=3600", "x-content-type-options": "nosniff", "accept-ranges": "bytes" });
+  for (const k of ["content-length", "content-range", "etag", "last-modified"]) { const v = r.headers.get(k); if (v) out.set(k, v); }
+  return new Response(request.method === "HEAD" ? null : r.body, { status: r.status, headers: out });
+}
 
 async function createForm(request, env, url) {
   const local = /^(localhost|127\.0\.0\.1|\[::1\])$/.test(url.hostname);   // 이 PC 의 wrangler dev(시험)만 키 없이

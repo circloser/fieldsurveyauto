@@ -127,3 +127,20 @@
   });
   run();
 })();
+
+// 교육 영상 — 차례 단추로 그 장면부터 재생하고, 지금 보는 장을 표시한다.
+(() => {
+  "use strict";
+  const v = document.getElementById("eduVideo");
+  if (!v) return;
+  const btns = Array.from(document.querySelectorAll(".chapters button[data-t]"));
+  btns.forEach((b) => b.addEventListener("click", () => {
+    v.currentTime = Number(b.dataset.t) || 0;
+    v.play().catch(() => {});
+  }));
+  v.addEventListener("timeupdate", () => {
+    let cur = null;
+    for (const b of btns) if (v.currentTime + 0.5 >= Number(b.dataset.t)) cur = b;
+    btns.forEach((b) => b.setAttribute("aria-current", b === cur && v.currentTime > 0 ? "true" : "false"));
+  });
+})();
