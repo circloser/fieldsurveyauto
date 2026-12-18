@@ -422,6 +422,97 @@ def shot_entry_live(s: Shooter, base: str, form: dict):
            crop=(0, live[1], WIDTH, live[3]))
 
 
+def shot_project(pw, s: Shooter, base: str, form: dict, origin: str):
+    """조사 프로젝트 — 도우미의 프로젝트 카드(관리자)와 휴대전화 포털(조사자). 예제 이름·가상 기록만."""
+    st, raw = http_json("POST", f"{base}/api/projects", {"title": "가온천 생태 모니터링 (예제)", "name": "박담당", "password": "manual-pass-1"})
+    if st != 200:
+        log("경고: 프로젝트를 만들지 못해 프로젝트 그림을 건너뜁니다 —", raw[:200])
+        return None
+    pid = json.loads(raw)["id"]
+    http_json("POST", f"{base}/api/projects/{pid}/forms", {"form_id": form["id"]})
+    st, me = http_json("GET", f"{base}/api/projects/{pid}")
+    join = json.loads(me)["join_url"]
+    code = join.split("j=")[1]
+    # 조사자 두 사람 가입 + 한 사람이 기록 두 건(하나는 다른 기기에서 고침)
+    sess = {}
+    for name, pin in (("김하늘", "2468"), ("이나래", "1357")):
+        st, r = http_json("POST", f"{origin}/api/projects/{pid}/join", {"code": code, "name": name, "pin": pin})
+        sess[name] = json.loads(r)
+    tok = sess["김하늘"]["token"]
+    fid, wk = form["id"], form["write_key"]
+    vals = dict(_entries()[0]["values"])
+    for i, (eid, extra) in enumerate((("manualpj000001", {}), ("manualpj000002", {"조사지역": "가온천 상류 여울"}))):
+        v = {**vals, **extra}
+        http_json("POST", f"{origin}/api/forms/{fid}/entries?k={wk}",
+                  {"id": eid, "client_id": "manual-phone", "created": f"2026-04-1{6 + i}T00:30:00.000Z", "values": v,
+                   "photos": {}, "meta": {"fs": {"sv": v, "sot": {}, "tx": {}, "sh": ""}}}, {"x-member": f"{pid}.{tok}"})
+    # 부관리자 한 사람(초대 코드로 수락)
+    st, inv = http_json("POST", f"{base}/api/projects/{pid}/invite")
+    http_json("POST", f"{origin}/api/projects/{pid}/accept", {"code": json.loads(inv)["code"], "name": "최부관", "password": "manual-pass-2"})
+    # 사업관리 — 기간·목표·공지, 배정, 검수(하나는 승인, 하나는 보완 요청)
+    http_json("POST", f"{base}/api/projects/{pid}/settings", {"start": "2026-04-01", "end": "2027-10-31", "goal": 40,
+                                                            "notice": "4월 20일은 비 예보로 조사를 쉽니다.\n사진은 개체가 잘 보이게 찍어 주세요."})
+    http_json("POST", f"{base}/api/projects/{pid}/members/{sess['김하늘']['member']['id']}",
+              {"assign": {"zones": "상류 여울, 중류 소", "from": "2026-04-15", "to": "2026-05-15", "note": "오전 조사"}, "org": "가온생태연구소"})
+    http_json("POST", f"{base}/api/forms/{fid}/sync")
+    http_json("POST", f"{base}/api/forms/{fid}/approve", {"entry": "manualpj000001", "name": "박담당"})
+    http_json("POST", f"{base}/api/forms/{fid}/approve", {"entry": "manualpj000002", "fix": True, "name": "박담당",
+                                                         "note": "관찰 시각을 적어 주세요."})
+    # 1) 도우미 — 프로젝트 카드
+    p = s.page
+    p.goto(base + "/entry")
+    p.wait_for_selector("#projPick [data-pid]")
+    p.click(f'#projPick [data-pid="{pid}"]')
+    p.wait_for_selector("#pjInvite", timeout=30000)
+    p.wait_for_function("document.querySelector('.pj-qr') && document.querySelector('.pj-qr').complete")
+    pretty = f"{PRETTY_ORIGIN}/p/{pid}?j={code}"
+    from core.forms import qr_svg
+    qr = "data:image/svg+xml;base64," + base64.b64encode(qr_svg(pretty).encode("utf-8")).decode("ascii")
+    p.evaluate("""([u, q, o]) => { document.getElementById('pjJoinUrl').value = u; document.querySelector('.pj-qr').src = q;
+                  document.querySelectorAll('#projView .muted b').forEach((b) => { b.textContent = b.textContent.replace(/^https?:\/\/[^/]+/, o); }); }""",
+               [pretty, qr, PRETTY_ORIGIN])
+    p.click("#pjInvite")
+    p.wait_for_function("document.getElementById('pjInviteOut').innerText.includes('한 번만')")   # 안내 글에도 '초대 코드'가 있어 결과 글로 기다린다
+    p.evaluate("""(o) => { const el = document.getElementById('pjInviteOut'); el.innerHTML = el.innerHTML.replace(/https?:\/\/[^/ <]+/, o); }""", PRETTY_ORIGIN)
+    p.wait_for_timeout(400)
+    s.fit()
+    card = s.rect("#projCard", 16)
+    s.shot("project_admin", [s.rect("#projPick"), s.rect("#projView .share-box"), s.rect("label:has(#pjOpen)", 3), s.rect("label:has(#pjOnly)", 3),
+                             s.rect("#projView table.pj-tbl", 4, nth=0), s.rect("#projView table.pj-tbl", 4, nth=1),
+                             s.rect("#pjInvite", 4)],
+           crop=(0, card[1], WIDTH, card[3]))
+    # 1-1) 진행 현황
+    p.click("#pjDash")
+    p.wait_for_selector("#pjDashOut .pj-tiles", timeout=60000)
+    p.wait_for_timeout(300)
+    s.fit()
+    top = s.rect("#pjStart", 10)
+    out = s.rect("#pjDashOut", 10)
+    s.shot("project_dash", [s.union(s.rect("#pjStart", 2), s.rect("#pjPlanSave", 2)), s.union(s.rect("#pjNotice", 2), s.rect("#pjNoticeSave", 2)),
+                            s.union(s.rect("#pjDash", 2), s.rect("#pjAudit", 2)), s.rect("#pjDashOut .pj-tiles", 3),
+                            s.rect("#pjDashOut table.pj-tbl", 3), s.rect("#pjDashOut .pj-days", 3)],
+           crop=(0, top[1] - 30, WIDTH, out[3]))
+    # 2) 휴대전화 — 조사자 포털(로그인한 화면)
+    ctx = pw.chromium.launch(channel=CHANNEL, headless=True).new_context(
+        viewport={"width": 390, "height": 844}, device_scale_factor=2, is_mobile=True, has_touch=True, locale="ko-KR", bypass_csp=True)
+    q = ctx.new_page()
+    q.goto(f"{origin}/p/{pid}")
+    m = sess["김하늘"]["member"]
+    q.evaluate("([k, v]) => localStorage.setItem(k, v)",
+               [f"autodata_ms_{pid}", json.dumps({"token": tok, "id": m["id"], "name": m["name"], "role": m["role"]})])
+    q.reload()
+    q.wait_for_selector("#in:not([hidden])")
+    q.wait_for_function("document.querySelectorAll('#mine .ent').length >= 2", timeout=20000)
+    q.wait_for_timeout(300)
+    ps = Shooter(q, width=390)
+    ps.fit()
+    ps.shot("project_portal", [ps.rect("#in .card:has(#who)", -2), ps.rect("#forms", 4), ps.rect("#mine .ent", 2, nth=0),
+                               ps.rect("#mine .ent .b", 2, nth=0), ps.rect("#noticeCard", -2), ps.rect("#todoCard", -2),
+                               ps.rect("#mine .fixnote", 2)])
+    ctx.close()
+    return pid
+
+
 def shot_filled_pdf(base: str, form: dict):
     """현장조사표 PDF 로 내보낸 첫 기록 — 도우미가 만든 PDF 의 첫 쪽."""
     import fitz
@@ -573,11 +664,14 @@ def main():
             shot_desk(pw, made["share"], made["third"])
             shot_entry_live(s, base, made["form"])
             shot_filled_pdf(base, made["form"])
+            made["pid"] = shot_project(pw, s, base, made["form"], a.forms_origin)
         shot_extract(s, base)
         shot_ai(s, base)
         shot_settings(s, base)
         shot_system(s, base)
-        if made:   # 시험 서버의 양식은 지운다
+        if made:   # 시험 서버의 양식·프로젝트는 지운다
+            if made.get("pid"):
+                http_json("DELETE", f"{base}/api/projects/{made['pid']}")
             http_json("POST", f"{base}/api/forms/{made['form']['id']}/delete")
         browser.close()
     log("완료:", OUT)

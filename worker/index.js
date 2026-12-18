@@ -105,6 +105,45 @@ export class FormRoom extends DurableObject {
     this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS released (
       entry_id TEXT NOT NULL, field TEXT NOT NULL, mime TEXT NOT NULL, size INTEGER NOT NULL, sha256 TEXT NOT NULL, at TEXT NOT NULL,
       PRIMARY KEY (entry_id, field))`);
+    // 프로젝트 회원이 보낸 기록 — 서버가 확인한 회원 id(내 기록 찾기). 예전 양식에는 열을 보탠다
+    if (!this.ctx.storage.sql.exec("SELECT 1 FROM pragma_table_info('entries') WHERE name = 'member_id'").toArray().length)
+      this.ctx.storage.sql.exec("ALTER TABLE entries ADD COLUMN member_id TEXT");
+    this.ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS entries_member ON entries (member_id)");
+    // 검수 — 원래 기록(root)마다 상태(fix: 보완 요청, ok: 승인)·메모. entry_id: 검수할 때의 현재 기록(그 뒤에 고쳐 보냈는지 알려고)
+    this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS reviews (root TEXT PRIMARY KEY, entry_id TEXT NOT NULL, status TEXT NOT NULL,
+      note TEXT, by_name TEXT, at TEXT NOT NULL)`);
+  }
+
+  _reviews(sql, ...a) {
+    return this.ctx.storage.sql.exec(sql, ...a).toArray().map((r) => ({ root: r.root, entry_id: r.entry_id, status: r.status, note: r.note || "", by: r.by_name || "", at: r.at }));
+  }
+
+  /** 검수 상태 적기(관리 키) — [{root, entry_id, status: fix|ok|"", note, by}]. status 가 "" 이면 지운다. */
+  setReview(adminKey, items) {
+    if (!this.exists()) return { error: "없는 양식입니다.", status: 404 };
+    if (!this._checkAdmin(adminKey)) return { error: "관리 키가 맞지 않습니다.", status: 403 };
+    if (!Array.isArray(items) || items.length > 500) return { error: "검수 목록이 맞지 않습니다.", status: 400 };
+    const idRe = /^[A-Za-z0-9_-]{8,64}$/, now = new Date().toISOString();
+    for (const x of items) {
+      if (!x || !idRe.test(String(x.root || "")) || !idRe.test(String(x.entry_id || x.root))) return { error: "기록 id 형식 오류", status: 400 };
+      if (!["fix", "ok", ""].includes(x.status)) return { error: "검수 상태가 맞지 않습니다.", status: 400 };
+    }
+    for (const x of items) {
+      if (!x.status) { this.ctx.storage.sql.exec("DELETE FROM reviews WHERE root = ?", x.root); continue; }
+      this.ctx.storage.sql.exec("INSERT OR REPLACE INTO reviews (root, entry_id, status, note, by_name, at) VALUES (?, ?, ?, ?, ?, ?)",
+        x.root, x.entry_id || x.root, x.status, String(x.note || "").replace(/[\u0000-\u0008\u000b-\u001f]/g, "").slice(0, 500),
+        String(x.by || "").replace(/[\u0000-\u001f<>]/g, "").slice(0, 40), now);
+    }
+    return { ok: true, n: items.length, at: now };
+  }
+
+  /** 프로젝트 공지(관리 키 — ProjectRoom 이 부른다). 입력 화면 위에 보인다. */
+  setNotice(adminKey, text, at) {
+    if (!this.exists()) return { error: "없는 양식입니다.", status: 404 };
+    if (!this._checkAdmin(adminKey)) return { error: "관리 키가 맞지 않습니다.", status: 403 };
+    this._setMeta("notice", String(text || "").slice(0, 1000));
+    this._setMeta("notice_at", String(at || ""));
+    return { ok: true };
   }
 
   _archived() { return this._meta("archived"); }    // '웹에서 비우기'를 한 양식 — 기록·사진·그림은 도우미 PC 에만
@@ -161,7 +200,46 @@ export class FormRoom extends DurableObject {
     try { zones = JSON.parse(this._meta("zones") || "[]"); } catch (e) {}
     return { definition: JSON.parse(this._meta("definition")), closed: this._meta("closed") === "1",
              created: this._meta("created"), pages, caution, zones,    // 올라온 쪽 그림 — 휴대전화는 그림이 다 있을 때만 '조사표 보며 입력'
-             species: !!this._meta("species") };
+             species: !!this._meta("species"), project: this._meta("project") || "", members_only: this._meta("members_only") === "1",
+             notice: this._meta("project") ? (this._meta("notice") || "") : "", notice_at: this._meta("notice_at") || "" };
+  }
+
+  /** 프로젝트에 넣기·빼기(관리 키 — ProjectRoom 이 부른다). members_only: 가입한 조사자만 보낼 수 있게. */
+  setProject(adminKey, pid, membersOnly) {
+    if (!this.exists()) return { error: "없는 양식입니다.", status: 404 };
+    if (!this._checkAdmin(adminKey)) return { error: "관리 키가 맞지 않습니다.", status: 403 };
+    const cur = this._meta("project") || "";
+    if (pid && cur && cur !== pid) return { error: "이미 다른 프로젝트에 들어 있는 양식입니다.", status: 409 };
+    this._setMeta("project", pid || "");
+    this._setMeta("members_only", pid && membersOnly ? "1" : "0");
+    return { ok: true, write_key: this._meta("write_key"), title: (JSON.parse(this._meta("definition") || "{}").title || "") };
+  }
+  projectOf() { return this._meta("project") || ""; }
+
+  /** 회원의 기록(내 기록) — 서버가 붙인 회원 id 로만 찾는다. entryId 를 주면 그 한 건. */
+  mine(memberId, entryId) {
+    if (this._archived()) return { error: "조사가 끝나 정리된 양식입니다(기록은 담당자 PC 에 보관되어 있습니다).", status: 410 };
+    if (!this.exists()) return { error: "없는 양식입니다.", status: 404 };
+    const rows = entryId
+      ? this.ctx.storage.sql.exec("SELECT seq, id, created, received, values_json, meta_json FROM entries WHERE member_id = ? AND id = ?", memberId, entryId).toArray()
+      : this.ctx.storage.sql.exec("SELECT seq, id, created, received, values_json, meta_json FROM entries WHERE member_id = ? ORDER BY seq DESC LIMIT 3000", memberId).toArray();
+    const out = rows.map((r) => ({ seq: r.seq, id: r.id, created: r.created, received: r.received, values: JSON.parse(r.values_json), meta: JSON.parse(r.meta_json), photos: [] }));
+    if (out.length) {
+      const by = new Map(out.map((e) => [e.id, e]));
+      for (const p of this.ctx.storage.sql.exec("SELECT p.entry_id, p.field FROM entries e JOIN photos p ON p.entry_id = e.id WHERE e.member_id = ?", memberId).toArray()) {
+        const e = by.get(p.entry_id); if (e) e.photos.push({ field: p.field });
+      }
+      for (const p of this.ctx.storage.sql.exec("SELECT r.entry_id, r.field, r.at FROM entries e JOIN released r ON r.entry_id = e.id WHERE e.member_id = ?", memberId).toArray()) {
+        const e = by.get(p.entry_id); if (e) e.photos.push({ field: p.field, released: p.at });
+      }
+    }
+    const reviews = this._reviews("SELECT * FROM reviews WHERE root IN (SELECT id FROM entries WHERE member_id = ?) OR entry_id IN (SELECT id FROM entries WHERE member_id = ?)", memberId, memberId);
+    return { entries: out, definition: JSON.parse(this._meta("definition")), closed: this._meta("closed") === "1", reviews };
+  }
+
+  myPhoto(memberId, entryId, field) {
+    if (!this.ctx.storage.sql.exec("SELECT 1 FROM entries WHERE id = ? AND member_id = ?", entryId, memberId).toArray().length) return { error: "내 기록이 아닙니다.", status: 403 };
+    return this.photo(this._meta("admin_key"), entryId, field);
   }
 
   // ---- 현장 맥락(조사구역·종 목록·조사자 토큰)
@@ -316,10 +394,12 @@ export class FormRoom extends DurableObject {
   }
 
   /** 현장에서 보낸 기록 하나 저장 — 같은 id 가 다시 오면(재전송) 기존 번호를 돌려준다. */
-  async submit(writeKey, entry, tKey) {
+  async submit(writeKey, entry, tKey, member) {
     if (this._archived()) return { error: "조사가 끝나 정리된 양식이라 기록을 받지 않습니다. 담당자에게 문의하세요.", status: 410 };
     if (!this.exists()) return { error: "없는 양식입니다.", status: 404 };
     if (!this._checkWrite(writeKey)) return { error: "링크의 키가 맞지 않습니다.", status: 403 };
+    if (!member && this._meta("project") && this._meta("members_only") === "1")
+      return { error: "이 양식은 프로젝트에 가입한 조사자만 보낼 수 있습니다 — 로그인해 주세요.", status: 401, login: this._meta("project") };
     // 조사자 링크로 보낸 기록 — 서명을 확인해 보낸 사람을 인증된 값으로(서명 확인은 기다림이 있어 저장 전에 먼저 끝낸다)
     let auth = null, authErr = "";
     const tok = entry && entry.meta && typeof entry.meta.tok === "string" ? entry.meta.tok : "";
@@ -336,7 +416,7 @@ export class FormRoom extends DurableObject {
     }
     const values = entry.values && typeof entry.values === "object" ? entry.values : {};
     const meta = entry.meta && typeof entry.meta === "object" ? entry.meta : {};
-    delete meta.tok; delete meta.auth; delete meta.auth_err;   // 인증 결과는 서버만 쓴다
+    delete meta.tok; delete meta.auth; delete meta.auth_err; delete meta.member;   // 인증 결과는 서버만 쓴다
     if (meta.photo_gps !== undefined) {                       // 사진의 촬영 위치(EXIF GPS) — 사진 칸마다 숫자만 남긴다
       const src = meta.photo_gps && typeof meta.photo_gps === "object" && !Array.isArray(meta.photo_gps) ? meta.photo_gps : {}, pg = {};
       for (const [k, g] of Object.entries(src).slice(0, 16)) {
@@ -363,6 +443,19 @@ export class FormRoom extends DurableObject {
         for (const [role, v] of [["surveyor", auth.n], ["org", auth.o], ["license", auth.l]]) if (v && typeof locks[role] === "string") values[locks[role]] = v;
       }
     } else if (authErr) meta.auth_err = authErr;
+    if (member) {                                             // 프로젝트에 로그인한 회원 — 보낸 사람은 그 이름(조사자 링크가 없으면 조사자 칸도)
+      meta.member = { id: member.id, n: member.name };
+      if (!auth) {
+        meta.sender = member.name;
+        if (!meta.sheet && member.role === "surveyor") {
+          const def = JSON.parse(this._meta("definition")), locks = def.locks || {};
+          if (typeof locks.surveyor === "string") values[locks.surveyor] = member.name;
+          if (member.org && typeof locks.org === "string") values[locks.org] = member.org;               // 회원 소속(가입 때 본인이 적거나 관리자가 고친 값)·자격번호(관리자가 적은 값)
+          if (member.license && typeof locks.license === "string") values[locks.license] = member.license;
+        }
+      }
+    }
+    if (meta.fs !== undefined && (!member || JSON.stringify(meta.fs).length > 512 * 1024)) delete meta.fs;   // 고치기용 입력 상태 — 회원 기록만
     const photos = entry.photos && typeof entry.photos === "object" ? entry.photos : {};
     const photoRows = [];
     if (Object.keys(photos).length > MAX_PHOTOS) return { error: `사진은 기록 하나에 ${MAX_PHOTOS}장까지 보낼 수 있습니다.`, status: 413 };
@@ -375,8 +468,8 @@ export class FormRoom extends DurableObject {
     const created = typeof entry.created === "string" && entry.created.length <= 40 ? entry.created : now;
     const n0 = this._count();                         // 넣기 전에 센다(처음이면 COUNT 가 새 기록을 빼고 세도록)
     const seq = this.ctx.storage.sql.exec(
-      "INSERT INTO entries (id, created, received, client_id, values_json, meta_json) VALUES (?, ?, ?, ?, ?, ?) RETURNING seq",
-      id, created, now, String(entry.client_id || "").slice(0, 64), JSON.stringify(values), JSON.stringify(meta)).one().seq;
+      "INSERT INTO entries (id, created, received, client_id, values_json, meta_json, member_id) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING seq",
+      id, created, now, String(entry.client_id || "").slice(0, 64), JSON.stringify(values), JSON.stringify(meta), member ? member.id : null).one().seq;
     for (const [field, mime, buf] of photoRows) {
       this.ctx.storage.sql.exec("INSERT OR REPLACE INTO photos (entry_id, field, mime, data) VALUES (?, ?, ?, ?)", id, field, mime, buf);
     }
@@ -414,7 +507,8 @@ export class FormRoom extends DurableObject {
     const last = this.ctx.storage.sql.exec("SELECT COALESCE(MAX(seq), 0) AS last FROM entries").one().last;
     return { entries, total: this._count(), last_seq: last, closed: this._meta("closed") === "1",
              closed_at: this._meta("closed_at") || null, storage_bytes: this.ctx.storage.sql.databaseSize,
-             definition: JSON.parse(this._meta("definition")), created: this._meta("created") };
+             definition: JSON.parse(this._meta("definition")), created: this._meta("created"),
+             reviews: this._reviews("SELECT * FROM reviews") };
   }
 
   /** 저장공간 절약(관리 키) — 도우미가 받아 보관한 사진 [{entry_id, field, sha256}] 을 웹에서 지운다.
@@ -509,6 +603,543 @@ export class FormRoom extends DurableObject {
   }
 }
 
+// ---------------------------------------------------------------- 프로젝트(조사 사업) = Durable Object 하나
+// 관리자가 도우미에서 프로젝트를 만들고 양식을 넣으면, 조사자는 가입 링크(/p/<프로젝트>?j=<가입 코드>)에서 이름+PIN 으로 가입해
+// 어느 기기에서든 로그인하고 '내 기록'을 보고 고친다.
+//   · 역할: owner(만든 사람, 한 명 — 가장 큰 권한) · admin(부관리자 — owner 가 초대) · surveyor(조사자)
+//   · 비밀: 조사자는 숫자 PIN(4~8자리), 관리자는 비밀번호(8자 이상). PBKDF2-SHA256 해시만 저장.
+//     틀리면 5번마다 잠금(15분 → 30분 → … 최대 하루). 없는 이름도 같은 오류와 같은 잠금(이름을 알아내지 못하게).
+//   · 로그인 = 세션 토큰(기기마다). 서버는 토큰의 SHA-256 만 저장. 정지하거나 역할을 바꾸면 그 사람의 세션은 바로 끊긴다.
+//   · 양식의 관리 키는 프로젝트에 맡긴다 — 다른 PC 의 관리자는 관리 키 대신 'ps.<프로젝트>.<세션>' 으로 기록을 가져가고,
+//     부관리자를 빼면 그 PC 는 바로 못 가져간다.
+//   · 조사자가 보낸 기록에는 서버가 확인한 meta.member = {id, n} 를 붙인다(휴대전화가 보낸 값은 버림) — 내 기록·고치기의 근거.
+const PBKDF2_ITER = 20000;
+const PIN_RE = /^\d{4,8}$/;
+const SESSION_DAYS = 365;
+
+async function secretHash(secret, salt) {
+  const k = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), "PBKDF2", false, ["deriveBits"]);
+  return b64url(await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt: new TextEncoder().encode(salt), iterations: PBKDF2_ITER }, k, 256));
+}
+async function sha256b64(s) { return b64url(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s))); }
+function cleanName(s) { return String(s || "").normalize("NFC").replace(/[\u0000-\u001f<>]/g, "").replace(/\s+/g, " ").trim().slice(0, 30); }
+function nameKey(s) { return cleanName(s).replace(/\s/g, "").toLowerCase(); }
+function cleanText(s, n) { return String(s == null ? "" : s).normalize("NFC").replace(/[\u0000-\u001f<>]/g, "").replace(/\s+/g, " ").trim().slice(0, n); }
+const DATE_RE = { test: (v) => { const s = String(v || ""); if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return false;    // 있는 날짜만(2월 31일 등은 안 됨)
+  const t = Date.parse(s + "T00:00:00Z"); return Number.isFinite(t) && new Date(t).toISOString().slice(0, 10) === s; } };
+function lockMs(fails) { return fails < 5 ? 0 : Math.min(86400000, 15 * 60000 * 2 ** (Math.floor(fails / 5) - 1)); }
+const ROLE_KO = { owner: "관리자(만든 사람)", admin: "부관리자", surveyor: "조사자" };
+
+export class ProjectRoom extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env);
+    ctx.blockConcurrencyWhile(async () => this._schema());
+  }
+
+  _schema() {
+    const q = (s) => this.ctx.storage.sql.exec(s);
+    q(`CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)`);
+    q(`CREATE TABLE IF NOT EXISTS members (id TEXT PRIMARY KEY, name TEXT NOT NULL, nkey TEXT UNIQUE NOT NULL, role TEXT NOT NULL,
+       salt TEXT NOT NULL, hash TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active', created TEXT NOT NULL, last_login TEXT,
+       fails INTEGER NOT NULL DEFAULT 0, lock_until INTEGER NOT NULL DEFAULT 0, note TEXT)`);
+    q(`CREATE TABLE IF NOT EXISTS sessions (th TEXT PRIMARY KEY, member_id TEXT NOT NULL, created TEXT NOT NULL, seen TEXT NOT NULL, ua TEXT)`);
+    q(`CREATE TABLE IF NOT EXISTS attempts (nkey TEXT PRIMARY KEY, fails INTEGER NOT NULL, lock_until INTEGER NOT NULL)`);   // 없는 이름으로 한 시도
+    q(`CREATE TABLE IF NOT EXISTS invites (ch TEXT PRIMARY KEY, role TEXT NOT NULL, created TEXT NOT NULL, expires INTEGER NOT NULL, used_by TEXT)`);
+    q(`CREATE TABLE IF NOT EXISTS forms (form_id TEXT PRIMARY KEY, title TEXT NOT NULL, write_key TEXT NOT NULL, admin_key TEXT NOT NULL, added TEXT NOT NULL)`);
+    q(`CREATE TABLE IF NOT EXISTS files (form_id TEXT NOT NULL, name TEXT NOT NULL, part INTEGER NOT NULL, mime TEXT NOT NULL, data BLOB NOT NULL,
+       PRIMARY KEY (form_id, name, part))`);
+    // 회원 소속·자격번호(조사표의 소속·자격번호 칸을 채움), 처음 받은 PIN(일괄 등록 — 바꿀 때까지 표시), 배정(구역·기간·메모)
+    for (const [c, t] of [["org", "TEXT"], ["license", "TEXT"], ["must_change", "INTEGER NOT NULL DEFAULT 0"], ["assign_json", "TEXT"]])
+      if (!this.ctx.storage.sql.exec(`SELECT 1 FROM pragma_table_info('members') WHERE name = '${c}'`).toArray().length) q(`ALTER TABLE members ADD COLUMN ${c} ${t}`);
+    // 활동 기록 — 누가 언제 무엇을(가입·정지·역할·PIN·양식·설정). 최근 5000건
+    q(`CREATE TABLE IF NOT EXISTS audit (seq INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL, target TEXT, detail TEXT)`);
+  }
+
+  _log(actor, action, target, detail) {
+    const a = actor ? (actor.name + (actor.role ? "(" + (ROLE_KO[actor.role] || actor.role) + ")" : "")) : "-";
+    this.ctx.storage.sql.exec("INSERT INTO audit (at, actor, action, target, detail) VALUES (?, ?, ?, ?, ?)",
+      new Date().toISOString(), a.slice(0, 60), action, String(target || "").slice(0, 80), String(detail || "").slice(0, 300));
+    const last = this.ctx.storage.sql.exec("SELECT MAX(seq) AS s FROM audit").one().s || 0;
+    if (last % 200 === 0) this.ctx.storage.sql.exec("DELETE FROM audit WHERE seq <= ?", last - 5000);
+  }
+
+  _meta(k) { const r = this.ctx.storage.sql.exec("SELECT v FROM meta WHERE k = ?", k).toArray(); return r.length ? r[0].v : null; }
+  _setMeta(k, v) { this.ctx.storage.sql.exec("INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)", k, String(v)); }
+  exists() { return this._meta("title") !== null; }
+  _info() {
+    return { title: this._meta("title"), created: this._meta("created"), join_open: this._meta("join_open") === "1",
+             members_only: this._meta("members_only") === "1", notice: this._meta("notice") || "", notice_at: this._meta("notice_at") || "",
+             start: this._meta("start") || "", end: this._meta("end") || "", goal: Number(this._meta("goal") || 0),
+             ended: !!this._meta("end") && this._meta("ended_done") === this._meta("end") };
+  }
+  _pub(m) {
+    let assign = null; try { assign = m.assign_json ? JSON.parse(m.assign_json) : null; } catch (e) {}
+    return { id: m.id, name: m.name, role: m.role, role_ko: ROLE_KO[m.role] || m.role, status: m.status, created: m.created, last_login: m.last_login || null,
+             locked: Number(m.lock_until || 0) > Date.now(), org: m.org || "", license: m.license || "", must_change: !!m.must_change, assign };
+  }
+  _checkSecret(role, secret) {
+    if (role === "surveyor") return PIN_RE.test(secret || "") ? "" : "PIN 은 숫자 4~8자리로 정해 주세요.";
+    return typeof secret === "string" && secret.length >= 8 && secret.length <= 128 ? "" : "관리자 비밀번호는 8자 이상으로 정해 주세요.";
+  }
+
+  async _newMember(name, role, secret, extra) {
+    const n = cleanName(name), key = nameKey(n);
+    if (!key) return { error: "이름을 적어 주세요.", status: 400 };
+    const bad = this._checkSecret(role, secret);
+    if (bad) return { error: bad, status: 400 };
+    if (this.ctx.storage.sql.exec("SELECT 1 FROM members WHERE nkey = ?", key).toArray().length)
+      return { error: "이 프로젝트에 같은 이름이 이미 있습니다 — 이름 뒤에 소속이나 숫자를 붙여 주세요(예: 김철수2).", status: 409 };
+    const id = randomId(12), salt = randomId(16), hash = await secretHash(secret, salt), now = new Date().toISOString();
+    const x = extra || {};
+    this.ctx.storage.sql.exec("INSERT INTO members (id, name, nkey, role, salt, hash, created, org, license, must_change) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      id, n, key, role, salt, hash, now, cleanText(x.org, 60), cleanText(x.license, 40), x.must_change ? 1 : 0);
+    return { member: this._row(id) };
+  }
+  _row(id) { const r = this.ctx.storage.sql.exec("SELECT * FROM members WHERE id = ?", id).toArray(); return r.length ? r[0] : null; }
+
+  async _openSession(m, ua) {
+    const token = randomId(32), now = new Date().toISOString();
+    this.ctx.storage.sql.exec("INSERT INTO sessions (th, member_id, created, seen, ua) VALUES (?, ?, ?, ?, ?)", await sha256b64(token), m.id, now, now, String(ua || "").slice(0, 120));
+    this.ctx.storage.sql.exec("UPDATE members SET last_login = ? WHERE id = ?", now, m.id);
+    return { token, member: this._pub(this._row(m.id)), project: this._info() };
+  }
+
+  /** 세션 토큰 → 활동 중인 회원(없거나 정지·기한 지남이면 null). 마지막 사용 시각은 한 시간에 한 번만 적는다. */
+  async _who(token) {
+    if (typeof token !== "string" || !/^[a-z0-9]{20,64}$/.test(token) || !this.exists()) return null;
+    const th = await sha256b64(token);
+    const r = this.ctx.storage.sql.exec("SELECT s.seen AS s_seen, s.created AS s_created, m.* FROM sessions s JOIN members m ON m.id = s.member_id WHERE s.th = ?", th).toArray();
+    if (!r.length) return null;
+    const m = r[0];
+    if (m.status !== "active") return null;
+    if (Date.now() - Date.parse(m.s_created) > SESSION_DAYS * 86400000) { this.ctx.storage.sql.exec("DELETE FROM sessions WHERE th = ?", th); return null; }
+    if (Date.now() - Date.parse(m.s_seen) > 3600000) this.ctx.storage.sql.exec("UPDATE sessions SET seen = ? WHERE th = ?", new Date().toISOString(), th);
+    return m;
+  }
+  async _need(token, roles) {
+    const m = await this._who(token);
+    if (!m) return { error: "로그인이 끊겼습니다 — 다시 로그인해 주세요.", status: 401 };
+    if (roles && !roles.includes(m.role)) return { error: "이 일은 " + roles.map((r) => ROLE_KO[r]).join("·") + "만 할 수 있습니다.", status: 403 };
+    return { m };
+  }
+
+  /** 프로젝트 만들기 — 만든 사람이 owner. */
+  async init(pid, title, name, password, ua) {
+    if (this.exists()) return { error: "이미 있는 프로젝트입니다.", status: 409 };
+    const t = String(title || "").replace(/[\u0000-\u001f<>]/g, "").trim().slice(0, 80);
+    if (!t) return { error: "프로젝트 이름을 적어 주세요.", status: 400 };
+    const r = await this._newMember(name, "owner", password);
+    if (r.error) return r;
+    this._setMeta("title", t);
+    this._setMeta("pid", pid);
+    this._setMeta("created", new Date().toISOString());
+    this._setMeta("owner", r.member.id);
+    this._setMeta("join_code", randomId(8));
+    this._setMeta("join_open", "1");
+    this._setMeta("members_only", "0");
+    const s = await this._openSession(r.member, ua);
+    return Object.assign(s, { join_code: this._meta("join_code") });
+  }
+
+  /** 공개 정보 — 가입 링크의 코드가 맞을 때만 가입 가능 여부를 알려 준다. */
+  info(code) {
+    if (!this.exists()) return { error: "없는 프로젝트입니다.", status: 404 };
+    const okCode = !!code && timingSafeEqual(this._meta("join_code") || "", code);
+    return { title: this._meta("title"), can_join: okCode && this._meta("join_open") === "1" };
+  }
+
+  async login(name, secret, ua) {
+    if (!this.exists()) return { error: "없는 프로젝트입니다.", status: 404 };
+    const key = nameKey(name), now = Date.now();
+    const FAIL = { error: "이름 또는 PIN(비밀번호)이 맞지 않습니다.", status: 401 };
+    if (!key || typeof secret !== "string" || !secret || secret.length > 128) return FAIL;
+    const rows = this.ctx.storage.sql.exec("SELECT * FROM members WHERE nkey = ?", key).toArray();
+    if (!rows.length) {                                // 없는 이름 — 있는 이름과 같은 잠금
+      const a = this.ctx.storage.sql.exec("SELECT * FROM attempts WHERE nkey = ?", key).toArray()[0] || { fails: 0, lock_until: 0 };
+      if (a.lock_until > now) return { error: "여러 번 틀려 잠시 잠겼습니다 — " + Math.ceil((a.lock_until - now) / 60000) + "분 뒤에 다시 해 주세요.", status: 429 };
+      await secretHash(secret, "x".repeat(16));        // 걸리는 시간도 같게
+      const f = a.fails + 1;
+      this.ctx.storage.sql.exec("INSERT OR REPLACE INTO attempts (nkey, fails, lock_until) VALUES (?, ?, ?)", key, f, f % 5 === 0 ? now + lockMs(f) : 0);
+      return FAIL;
+    }
+    const m = rows[0];
+    if (m.lock_until > now) return { error: "여러 번 틀려 잠시 잠겼습니다 — " + Math.ceil((m.lock_until - now) / 60000) + "분 뒤에 다시 해 주세요(관리자가 PIN 을 다시 정해 줄 수도 있습니다).", status: 429 };
+    const ok = timingSafeEqual(await secretHash(secret, m.salt), m.hash);
+    if (!ok) {
+      const f = m.fails + 1;
+      this.ctx.storage.sql.exec("UPDATE members SET fails = ?, lock_until = ? WHERE id = ?", f, f % 5 === 0 ? now + lockMs(f) : 0, m.id);
+      if (f % 5 === 0) this._log(null, "로그인 잠김", m.name, "틀린 PIN·비밀번호 " + f + "번");
+      return FAIL;
+    }
+    if (m.status !== "active") return { error: "사용이 정지된 계정입니다 — 관리자에게 문의하세요.", status: 403 };
+    this.ctx.storage.sql.exec("UPDATE members SET fails = 0, lock_until = 0 WHERE id = ?", m.id);
+    return this._openSession(m, ua);
+  }
+
+  /** 조사자 가입 — 가입 링크의 코드가 맞고 가입을 받는 중일 때. */
+  async join(code, name, pin, ua, org) {
+    if (!this.exists()) return { error: "없는 프로젝트입니다.", status: 404 };
+    if (!code || !timingSafeEqual(this._meta("join_code") || "", code)) return { error: "가입 링크가 맞지 않거나 바뀌었습니다 — 관리자에게 새 링크를 받으세요.", status: 403 };
+    if (this._meta("join_open") !== "1") return { error: "지금은 가입을 받지 않습니다 — 관리자에게 문의하세요.", status: 403 };
+    const r = await this._newMember(name, "surveyor", pin, { org });
+    if (r.error) return r;
+    this._log(r.member, "가입", r.member.name, r.member.org ? "소속 " + r.member.org : "");
+    return this._openSession(r.member, ua);
+  }
+
+  /** 부관리자 초대 수락 — owner 가 만든 한 번 쓰는 코드(7일). */
+  async accept(code, name, password, ua) {
+    if (!this.exists()) return { error: "없는 프로젝트입니다.", status: 404 };
+    const ch = await sha256b64(String(code || ""));
+    const inv = this.ctx.storage.sql.exec("SELECT * FROM invites WHERE ch = ?", ch).toArray()[0];
+    if (!inv || inv.used_by || inv.expires < Date.now()) return { error: "초대 코드가 맞지 않거나 이미 썼거나 기한이 지났습니다.", status: 403 };
+    // 먼저 차지한다 — 같은 코드로 두 요청이 겹쳐도 한 번만(아래 비밀번호 계산 동안 다른 요청이 끼어들 수 있다)
+    const claim = this.ctx.storage.sql.exec("UPDATE invites SET used_by = '-' WHERE ch = ? AND used_by IS NULL", ch);
+    if (!claim.rowsWritten) return { error: "초대 코드가 맞지 않거나 이미 썼거나 기한이 지났습니다.", status: 403 };
+    const r = await this._newMember(name, inv.role, password);
+    if (r.error) { this.ctx.storage.sql.exec("UPDATE invites SET used_by = NULL WHERE ch = ?", ch); return r; }   // 이름이 겹치는 등 — 코드는 다시 쓸 수 있게
+    this.ctx.storage.sql.exec("UPDATE invites SET used_by = ? WHERE ch = ?", r.member.id, ch);
+    this._log(r.member, "부관리자 초대 수락", r.member.name, "");
+    return this._openSession(r.member, ua);
+  }
+
+  async logout(token) {
+    if (typeof token === "string" && token) this.ctx.storage.sql.exec("DELETE FROM sessions WHERE th = ?", await sha256b64(token));
+    return { ok: true };
+  }
+
+  /** 내 정보 + 프로젝트의 양식(조사자는 입력 링크용 키만). 관리자에게는 가입 코드도. */
+  async me(token) {
+    const n = await this._need(token);
+    if (n.error) return n;
+    const forms = this.ctx.storage.sql.exec("SELECT form_id, title, write_key, added FROM forms ORDER BY added").toArray()
+      .map((f) => ({ id: f.form_id, title: f.title, write_key: f.write_key, added: f.added }));
+    const out = { member: this._pub(n.m), project: this._info(), forms };
+    if (n.m.role !== "surveyor") out.join_code = this._meta("join_code");
+    return out;
+  }
+
+  async changeSecret(token, oldSecret, newSecret) {
+    const n = await this._need(token);
+    if (n.error) return n;
+    const bad = this._checkSecret(n.m.role, newSecret);
+    if (bad) return { error: bad, status: 400 };
+    if (!timingSafeEqual(await secretHash(String(oldSecret || ""), n.m.salt), n.m.hash)) {
+      const f = (this._row(n.m.id) || n.m).fails + 1;     // 로그인과 같은 틀린 횟수 — 세션만 가진 사람이 PIN 을 맞혀 보지 못하게
+      if (f % 5 === 0) {
+        this.ctx.storage.sql.exec("UPDATE members SET fails = ?, lock_until = ? WHERE id = ?", f, Date.now() + lockMs(f), n.m.id);
+        this.ctx.storage.sql.exec("DELETE FROM sessions WHERE member_id = ?", n.m.id);
+        return { error: "여러 번 틀려 로그아웃하고 잠갔습니다 — 잠시 뒤 다시 로그인하세요.", status: 401 };
+      }
+      this.ctx.storage.sql.exec("UPDATE members SET fails = ? WHERE id = ?", f, n.m.id);
+      return { error: "지금 쓰는 PIN(비밀번호)이 맞지 않습니다.", status: 403 };
+    }
+    const salt = randomId(16), th = await sha256b64(token);
+    this.ctx.storage.sql.exec("UPDATE members SET salt = ?, hash = ?, fails = 0, lock_until = 0, must_change = 0 WHERE id = ?", salt, await secretHash(newSecret, salt), n.m.id);
+    this.ctx.storage.sql.exec("DELETE FROM sessions WHERE member_id = ? AND th != ?", n.m.id, th);
+    this._log(n.m, n.m.role === "surveyor" ? "PIN 바꿈" : "비밀번호 바꿈", n.m.name, "");   // 다른 기기의 로그인은 끊는다
+    return { ok: true };
+  }
+
+  async members(token) {
+    const n = await this._need(token, ["owner", "admin"]);
+    if (n.error) return n;
+    return { members: this.ctx.storage.sql.exec("SELECT * FROM members ORDER BY CASE role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END, created").toArray().map((m) => this._pub(m)) };
+  }
+
+  /** 회원 바꾸기 — {status: active|suspended, role: admin|surveyor, secret: 새 PIN(비밀번호)}.
+   *  owner 는 누구든(자기 역할 빼고), admin 은 조사자만. 역할 바꾸기는 owner 만. 역할·정지·새 PIN 이면 그 사람의 세션을 끊는다.
+   *  unlock: 틀린 비밀번호 잠금 풀기(owner 는 자기 계정도). 하나라도 틀리면 아무것도 바꾸지 않는다. */
+  async setMember(token, mid, ch) {
+    const n = await this._need(token, ["owner", "admin"]);
+    if (n.error) return n;
+    const t = this._row(String(mid || ""));
+    if (!t) return { error: "없는 사람입니다.", status: 404 };
+    if (t.role === "owner") {
+      if (n.m.role === "owner" && ch && ch.unlock && Object.keys(ch).length === 1) {   // 남이 틀린 비밀번호로 잠가 둔 것 풀기
+        this.ctx.storage.sql.exec("UPDATE members SET fails = 0, lock_until = 0 WHERE id = ?", t.id);
+        this._log(n.m, "회원 바꾸기", t.name, "잠금 풀기");
+        return { ok: true, member: this._pub(this._row(t.id)) };
+      }
+      return { error: "만든 사람의 계정은 바꿀 수 없습니다.", status: 403 };
+    }
+    if (n.m.role === "admin" && t.role !== "surveyor") return { error: "부관리자는 조사자만 관리할 수 있습니다.", status: 403 };
+    ch = ch || {};
+    // 먼저 모두 확인하고(하나라도 틀리면 아무것도 바꾸지 않는다) 한꺼번에 적용한다
+    let role = t.role;
+    if (ch.role !== undefined) {
+      if (n.m.role !== "owner") return { error: "역할은 만든 사람만 바꿀 수 있습니다.", status: 403 };
+      if (!["admin", "surveyor"].includes(ch.role)) return { error: "역할이 맞지 않습니다.", status: 400 };
+      if (ch.role !== t.role && ch.secret === undefined) return { error: "역할을 바꿀 때는 새 " + (ch.role === "surveyor" ? "PIN" : "비밀번호") + "도 정해 주세요.", status: 400 };
+      role = ch.role;
+    }
+    if (ch.status !== undefined && !["active", "suspended"].includes(ch.status)) return { error: "상태가 맞지 않습니다.", status: 400 };
+    if (ch.secret !== undefined) { const bad = this._checkSecret(role, ch.secret); if (bad) return { error: bad, status: 400 }; }
+    let assign;
+    if (ch.assign !== undefined) {
+      const a = ch.assign;
+      if (a === null || a === "") assign = null;
+      else if (typeof a === "object") {
+        const from = String(a.from || ""), to = String(a.to || "");
+        if ((from && !DATE_RE.test(from)) || (to && !DATE_RE.test(to))) return { error: "배정 기간은 YYYY-MM-DD 로 적어 주세요.", status: 400 };
+        if (from && to && from > to) return { error: "배정 기간의 시작이 끝보다 늦습니다.", status: 400 };
+        assign = { zones: cleanText(a.zones, 200), from, to, note: cleanText(a.note, 200) };
+        if (!assign.zones && !from && !to && !assign.note) assign = null;
+      } else return { error: "배정 형식이 맞지 않습니다.", status: 400 };
+    }
+    let salt = null, hash = null;
+    if (ch.secret !== undefined) { salt = randomId(16); hash = await secretHash(ch.secret, salt); }
+    const q = (sql, ...a) => this.ctx.storage.sql.exec(sql, ...a);
+    this.ctx.storage.transactionSync(() => {
+      if (role !== t.role) q("UPDATE members SET role = ? WHERE id = ?", role, t.id);
+      if (ch.status !== undefined) q("UPDATE members SET status = ? WHERE id = ?", ch.status, t.id);
+      if (hash) q("UPDATE members SET salt = ?, hash = ?, fails = 0, lock_until = 0 WHERE id = ?", salt, hash, t.id);
+      if (ch.unlock) q("UPDATE members SET fails = 0, lock_until = 0 WHERE id = ?", t.id);
+      if (hash) q("UPDATE members SET must_change = 0 WHERE id = ?", t.id);
+      if (assign !== undefined) q("UPDATE members SET assign_json = ? WHERE id = ?", assign ? JSON.stringify(assign) : null, t.id);
+      if (ch.org !== undefined) q("UPDATE members SET org = ? WHERE id = ?", cleanText(ch.org, 60), t.id);
+      if (ch.license !== undefined) q("UPDATE members SET license = ? WHERE id = ?", cleanText(ch.license, 40), t.id);
+      // 역할이 바뀌거나, 정지했거나, PIN 을 새로 정하면(잃어버린 기기) 그 사람의 로그인을 모두 끊는다
+      if (role !== t.role || ch.status === "suspended" || hash) q("DELETE FROM sessions WHERE member_id = ?", t.id);
+    });
+    const did = [];
+    if (role !== t.role) did.push("역할 → " + ROLE_KO[role]);
+    if (ch.status !== undefined && ch.status !== t.status) did.push(ch.status === "suspended" ? "중지" : "다시 허용");
+    if (hash) did.push(t.role === "surveyor" && role === "surveyor" ? "PIN 새로 정함" : "비밀번호 새로 정함");
+    if (ch.unlock) did.push("잠금 풀기");
+    if (assign !== undefined) did.push(assign ? "배정: " + [assign.zones, assign.from || assign.to ? (assign.from || "") + "~" + (assign.to || "") : "", assign.note].filter(Boolean).join(" · ") : "배정 지움");
+    if (ch.org !== undefined || ch.license !== undefined) did.push("소속·자격번호");
+    if (did.length) this._log(n.m, "회원 바꾸기", t.name, did.join(", "));
+    return { ok: true, member: this._pub(this._row(t.id)) };
+  }
+
+  /** 부관리자 초대 코드(owner) — 한 번 쓰고, 7일 뒤 끝. 코드는 이 응답에만 있다. */
+  async invite(token) {
+    const n = await this._need(token, ["owner"]);
+    if (n.error) return n;
+    const code = randomId(12);
+    this.ctx.storage.sql.exec("INSERT INTO invites (ch, role, created, expires) VALUES (?, 'admin', ?, ?)", await sha256b64(code), new Date().toISOString(), Date.now() + 7 * 86400000);
+    this._log(n.m, "부관리자 초대 코드 만듦", "", "7일");
+    return { code, expires: new Date(Date.now() + 7 * 86400000).toISOString() };
+  }
+
+  /** 프로젝트 설정(관리자) — {join_open, members_only, rotate_join, title}. members_only 는 프로젝트의 모든 양식에 알린다. */
+  async settings(token, s) {
+    const n = await this._need(token, ["owner", "admin"]);
+    if (n.error) return n;
+    s = s || {};
+    for (const k of ["start", "end"]) if (s[k] !== undefined && s[k] !== "" && !DATE_RE.test(String(s[k]))) return { error: "조사 기간은 YYYY-MM-DD 로 적어 주세요.", status: 400 };
+    const st = s.start !== undefined ? String(s.start) : (this._meta("start") || ""), en = s.end !== undefined ? String(s.end) : (this._meta("end") || "");
+    if (st && en && st > en) return { error: "조사 기간의 시작이 끝보다 늦습니다.", status: 400 };
+    if (s.goal !== undefined && !(Number.isInteger(Number(s.goal)) && Number(s.goal) >= 0 && Number(s.goal) <= 1e7)) return { error: "목표 건수는 0 이상의 정수로 적어 주세요.", status: 400 };
+    const did = [];
+    if (s.title !== undefined) { const t = String(s.title).replace(/[\u0000-\u001f<>]/g, "").trim().slice(0, 80); if (t) { this._setMeta("title", t); did.push("이름 " + t); } }
+    if (s.goal !== undefined) { this._setMeta("goal", String(Number(s.goal))); did.push("목표 " + Number(s.goal) + "건"); }
+    if (s.start !== undefined || s.end !== undefined) {
+      this._setMeta("start", st); this._setMeta("end", en); did.push("기간 " + (st || "…") + " ~ " + (en || "…"));
+      if (this._meta("auto_closed") && (!en || Date.now() < Date.parse(en + "T15:00:00Z"))) {   // 기간을 늘림 — 끝나서 닫았던 양식을 다시 연다
+        let shut = []; try { shut = JSON.parse(this._meta("auto_closed") || "[]"); } catch (e) {}
+        const keys = new Map(this.ctx.storage.sql.exec("SELECT form_id, admin_key FROM forms").toArray().map((f) => [f.form_id, f.admin_key]));
+        let n = 0;
+        for (const fid of shut) { if (!keys.has(fid)) continue; try { const r = await this.env.FORMS.getByName(fid).setClosed(keys.get(fid), false); if (!r.error) n++; } catch (e) {} }
+        this._setMeta("auto_closed", ""); this._setMeta("ended_done", "");
+        if (n) did.push("끝나서 닫았던 양식 " + n + "개 다시 엶");
+      }
+      // 끝나는 날 다음 날 0시(한국 시각)에 프로젝트 양식의 입력을 닫는다
+      if (en) await this.ctx.storage.setAlarm(Math.max(Date.now() + 1000, Date.parse(en + "T15:00:00Z")));
+      else await this.ctx.storage.deleteAlarm();
+    }
+    if (s.join_open !== undefined) did.push(s.join_open ? "가입 받기" : "가입 닫기");
+    if (s.members_only !== undefined) did.push(s.members_only ? "회원만 보내기 켬" : "회원만 보내기 끔");
+    if (s.rotate_join) did.push("가입 링크 새로 만듦");
+    if (s.notice !== undefined) did.push(String(s.notice || "").trim() ? "공지 올림" : "공지 내림");
+    if (s.join_open !== undefined) this._setMeta("join_open", s.join_open ? "1" : "0");
+    if (s.rotate_join) this._setMeta("join_code", randomId(8));
+    const failed = [];
+    if (s.members_only !== undefined) {
+      this._setMeta("members_only", s.members_only ? "1" : "0");
+      for (const f of this.ctx.storage.sql.exec("SELECT form_id, admin_key FROM forms").toArray()) {
+        const r = await this.env.FORMS.getByName(f.form_id).setProject(f.admin_key, this._meta("pid"), !!s.members_only);
+        if (r.error) failed.push(f.form_id);
+      }
+    }
+    if (s.notice !== undefined) {
+      const text = String(s.notice || "").replace(/[\u0000-\u0008\u000b-\u001f]/g, "").trim().slice(0, 1000), at = text ? new Date().toISOString() : "";
+      this._setMeta("notice", text); this._setMeta("notice_at", at);
+      for (const f of this.ctx.storage.sql.exec("SELECT form_id, admin_key FROM forms").toArray()) {
+        try { const r = await this.env.FORMS.getByName(f.form_id).setNotice(f.admin_key, text, at); if (r.error) failed.push(f.form_id); } catch (e) { failed.push(f.form_id); }
+      }
+    }
+    if (did.length) this._log(n.m, "설정", "", did.join(", "));
+    return { ok: true, project: this._info(), join_code: this._meta("join_code"), failed };
+  }
+
+  /** 조사 기간이 끝남(알람) — 프로젝트 양식의 입력을 모두 닫는다(닫기 전에 써 둔 기록은 양식이 7일 더 받음). */
+  async alarm() {
+    const en = this._meta("end");
+    if (!en || this._meta("ended_done") === en) return;
+    if (Date.now() < Date.parse(en + "T15:00:00Z")) { await this.ctx.storage.setAlarm(Date.parse(en + "T15:00:00Z")); return; }
+    let n = 0, fail = 0;
+    let shut = []; try { shut = JSON.parse(this._meta("auto_closed") || "[]"); } catch (e) {}
+    for (const f of this.ctx.storage.sql.exec("SELECT form_id, admin_key FROM forms").toArray()) {
+      if (shut.includes(f.form_id)) continue;
+      try { const r = await this.env.FORMS.getByName(f.form_id).setClosed(f.admin_key, true); if (!r.error) { n++; shut.push(f.form_id); } else fail++; } catch (e) { fail++; }
+    }
+    this._setMeta("auto_closed", JSON.stringify(shut));      // 기간을 늘리면 이 양식들을 다시 연다
+    if (fail) { await this.ctx.storage.setAlarm(Date.now() + 5 * 60000); return; }   // 닫지 못한 양식 — 5분 뒤 다시
+    this._setMeta("ended_done", en);
+    this._log(null, "조사 기간 끝", "", "양식 " + shut.length + "개 입력 닫음");
+  }
+
+  /** 만든 사람 넘기기(owner) — 활동 중인 부관리자에게. 넘긴 사람은 부관리자가 된다. */
+  async transfer(token, mid) {
+    const n = await this._need(token, ["owner"]);
+    if (n.error) return n;
+    const t = this._row(String(mid || ""));
+    if (!t || t.role !== "admin" || t.status !== "active") return { error: "활동 중인 부관리자에게만 넘길 수 있습니다.", status: 400 };
+    this.ctx.storage.transactionSync(() => {
+      this.ctx.storage.sql.exec("UPDATE members SET role = 'owner' WHERE id = ?", t.id);
+      this.ctx.storage.sql.exec("UPDATE members SET role = 'admin' WHERE id = ?", n.m.id);
+      this._setMeta("owner", t.id);
+    });
+    this._log(n.m, "만든 사람 넘기기", t.name, n.m.name + " → 부관리자");
+    return { ok: true, member: this._pub(this._row(n.m.id)) };
+  }
+
+  /** 활동 기록(관리자) — 최근부터 100건씩. before: 이 번호보다 앞의 것. */
+  async audit(token, before) {
+    const n = await this._need(token, ["owner", "admin"]);
+    if (n.error) return n;
+    const b = Number(before) > 0 ? Number(before) : 1e15;
+    return { items: this.ctx.storage.sql.exec("SELECT seq, at, actor, action, target, detail FROM audit WHERE seq < ? ORDER BY seq DESC LIMIT 100", b).toArray() };
+  }
+
+  /** 조사자 일괄 등록(관리자) — [{name, org, license}] 를 조사자로 만들고 처음 PIN(6자리)을 이 응답에만 준다. 한 번에 5명(PIN 계산 시간). */
+  async bulk(token, list) {
+    const n = await this._need(token, ["owner", "admin"]);
+    if (n.error) return n;
+    if (!Array.isArray(list) || !list.length || list.length > 5) return { error: "한 번에 1~5명씩 보내 주세요.", status: 400 };
+    const created = [], skipped = [];
+    for (const x of list) {
+      const pin = String(100000 + (crypto.getRandomValues(new Uint32Array(1))[0] % 900000));
+      const r = await this._newMember(x && x.name, "surveyor", pin, { org: x && x.org, license: x && x.license, must_change: true });
+      if (r.error) { skipped.push({ name: cleanName(x && x.name), reason: r.error }); continue; }
+      created.push({ id: r.member.id, name: r.member.name, org: r.member.org || "", license: r.member.license || "", pin });
+    }
+    if (created.length) this._log(n.m, "조사자 일괄 등록", created.map((c) => c.name).join(", "), created.length + "명");
+    return { created, skipped };
+  }
+
+  /** 양식 넣기(관리자) — 관리 키가 맞는지 양식에게 확인받고 맡아 둔다. */
+  async addForm(token, fid, adminKey, title) {
+    const n = await this._need(token, ["owner", "admin"]);
+    if (n.error) return n;
+    if (!/^[a-z0-9]{6,32}$/.test(fid || "")) return { error: "양식 id 가 맞지 않습니다.", status: 400 };
+    const pid = this._meta("pid");
+    const r = await this.env.FORMS.getByName(fid).setProject(String(adminKey || ""), pid, this._meta("members_only") === "1");
+    if (r.error) return r;
+    this.ctx.storage.sql.exec("INSERT OR REPLACE INTO forms (form_id, title, write_key, admin_key, added) VALUES (?, ?, ?, ?, ?)",
+      fid, String(title || r.title || fid).slice(0, 120), r.write_key, String(adminKey), new Date().toISOString());
+    if (this._meta("notice")) { try { await this.env.FORMS.getByName(fid).setNotice(String(adminKey), this._meta("notice"), this._meta("notice_at") || ""); } catch (e) {} }
+    if (this._info().ended) {                // 조사 기간이 끝난 프로젝트 — 넣은 양식도 닫는다
+      try { await this.env.FORMS.getByName(fid).setClosed(String(adminKey), true); } catch (e) {}
+      let shut = []; try { shut = JSON.parse(this._meta("auto_closed") || "[]"); } catch (e) {}
+      if (!shut.includes(fid)) { shut.push(fid); this._setMeta("auto_closed", JSON.stringify(shut)); }
+    }
+    this._log(n.m, "양식 넣기", String(title || r.title || fid).slice(0, 80), "");
+    return { ok: true, form: { id: fid, write_key: r.write_key } };
+  }
+
+  /** 양식이 지워졌을 때(양식 쪽에서 부름) — 목록·맡긴 파일만 지운다. */
+  dropForm(fid) {
+    this.ctx.storage.sql.exec("DELETE FROM forms WHERE form_id = ?", fid);
+    this.ctx.storage.sql.exec("DELETE FROM files WHERE form_id = ?", fid);
+    return { ok: true };
+  }
+
+  async removeForm(token, fid) {
+    const n = await this._need(token, ["owner", "admin"]);
+    if (n.error) return n;
+    const f = this.ctx.storage.sql.exec("SELECT admin_key FROM forms WHERE form_id = ?", fid).toArray()[0];
+    if (!f) return { error: "이 프로젝트의 양식이 아닙니다.", status: 404 };
+    await this.env.FORMS.getByName(fid).setProject(f.admin_key, "", false);
+    try { await this.env.FORMS.getByName(fid).setNotice(f.admin_key, "", ""); } catch (e) {}
+    const ft = this.ctx.storage.sql.exec("SELECT title FROM forms WHERE form_id = ?", fid).toArray()[0];
+    this._log(n.m, "양식 빼기", ft ? ft.title : fid, "");
+    this.ctx.storage.sql.exec("DELETE FROM forms WHERE form_id = ?", fid);
+    this.ctx.storage.sql.exec("DELETE FROM files WHERE form_id = ?", fid);
+    return { ok: true };
+  }
+
+  /** 관리자: 양식 목록(관리 키는 주지 않는다 — 기록은 세션으로 가져간다) + 맡겨 둔 파일 이름. */
+  async forms(token) {
+    const n = await this._need(token, ["owner", "admin"]);
+    if (n.error) return n;
+    const files = new Map();
+    for (const r of this.ctx.storage.sql.exec("SELECT form_id, name, SUM(length(data)) AS size FROM files GROUP BY form_id, name").toArray()) {
+      if (!files.has(r.form_id)) files.set(r.form_id, []);
+      files.get(r.form_id).push({ name: r.name, size: r.size });
+    }
+    return { forms: this.ctx.storage.sql.exec("SELECT form_id, title, write_key, added FROM forms ORDER BY added").toArray()
+      .map((f) => ({ id: f.form_id, title: f.title, write_key: f.write_key, added: f.added, files: files.get(f.form_id) || [] })) };
+  }
+
+  /** 양식 파일 맡기기(관리자) — 다른 PC 의 관리자가 엑셀·PDF 를 만들 수 있게 템플릿·조사표 PDF 를 둔다(1.5MB 조각). */
+  async putFile(token, fid, name, mime, buf) {
+    const n = await this._need(token, ["owner", "admin"]);
+    if (n.error) return n;
+    if (!this.ctx.storage.sql.exec("SELECT 1 FROM forms WHERE form_id = ?", fid).toArray().length) return { error: "이 프로젝트의 양식이 아닙니다.", status: 404 };
+    if (!/^[A-Za-z0-9._-]{1,40}$/.test(name || "")) return { error: "파일 이름이 맞지 않습니다.", status: 400 };
+    this.ctx.storage.sql.exec("DELETE FROM files WHERE form_id = ? AND name = ?", fid, name);
+    const CH = 1500 * 1024, u = new Uint8Array(buf);
+    for (let i = 0, p = 0; i < u.byteLength || p === 0; i += CH, p++) {
+      this.ctx.storage.sql.exec("INSERT INTO files (form_id, name, part, mime, data) VALUES (?, ?, ?, ?, ?)", fid, name, p, mime, u.slice(i, i + CH).buffer);
+      if (i + CH >= u.byteLength) break;
+    }
+    return { ok: true, size: u.byteLength };
+  }
+
+  async getFile(token, fid, name) {
+    const n = await this._need(token, ["owner", "admin"]);
+    if (n.error) return n;
+    const parts = this.ctx.storage.sql.exec("SELECT mime, data FROM files WHERE form_id = ? AND name = ? ORDER BY part", fid, name).toArray();
+    if (!parts.length) return { error: "맡겨 둔 파일이 없습니다.", status: 404 };
+    const total = parts.reduce((a, p) => a + p.data.byteLength, 0), out = new Uint8Array(total);
+    let o = 0; for (const p of parts) { out.set(new Uint8Array(p.data), o); o += p.data.byteLength; }
+    return { mime: parts[0].mime, data: out.buffer };
+  }
+
+  /** 양식 API 가 묻는다: 이 세션이 이 양식의 관리자인가 → 맡아 둔 관리 키(아니면 ""). */
+  async adminKeyFor(token, fid) {
+    const m = await this._who(token);
+    if (!m || (m.role !== "owner" && m.role !== "admin")) return "";
+    const f = this.ctx.storage.sql.exec("SELECT admin_key FROM forms WHERE form_id = ?", fid).toArray()[0];
+    return f ? f.admin_key : "";
+  }
+
+  /** 양식 API 가 묻는다: 이 세션이 이 양식에 기록을 보낼 수 있는 회원인가 → {id, name, role}. */
+  async memberFor(token, fid) {
+    const m = await this._who(token);
+    if (!m) return { error: "프로젝트 로그인이 끊겼습니다 — 다시 로그인해 주세요.", status: 401 };
+    if (!this.ctx.storage.sql.exec("SELECT 1 FROM forms WHERE form_id = ?", fid).toArray().length) return { error: "이 프로젝트의 양식이 아닙니다.", status: 403 };
+    return { id: m.id, name: m.name, role: m.role, org: m.org || "", license: m.license || "" };
+  }
+
+  /** 프로젝트 지우기(owner) — 양식은 남기고(기록은 양식에) 프로젝트 연결만 푼다. */
+  async destroy(token) {
+    const n = await this._need(token, ["owner"]);
+    if (n.error) return n;
+    for (const f of this.ctx.storage.sql.exec("SELECT form_id, admin_key FROM forms").toArray()) {
+      try { await this.env.FORMS.getByName(f.form_id).setProject(f.admin_key, "", false); } catch (e) {}
+      try { await this.env.FORMS.getByName(f.form_id).setNotice(f.admin_key, "", ""); } catch (e) {}
+    }
+    await this.ctx.storage.deleteAlarm();
+    await this.ctx.storage.deleteAll();
+    this._schema();
+    return { ok: true };
+  }
+}
+
 // ---------------------------------------------------------------- 라우팅
 export default {
   async fetch(request, env) {
@@ -517,6 +1148,9 @@ export default {
     let m;
     try {
       if (path === "/api/forms" && request.method === "POST") return await createForm(request, env, url);
+      if (path === "/api/projects" && request.method === "POST") return await createProject(request, env, url);
+      if ((m = /^\/api\/projects\/([a-z0-9]{6,32})(?:\/(.*))?$/.exec(path))) return await projectApi(request, env, m[1], m[2] || "", url);
+      if ((m = /^\/p\/([a-z0-9]{6,32})\/?$/.exec(path))) return portalPage(m[1]);
       if (path === "/f/sw.js") {                // 신호 없는 현장에서도 양식을 다시 열게 — 입력 페이지·쪽 그림을 기기에 보관
         return new Response(SW_SCRIPT, { headers: { "content-type": "text/javascript; charset=utf-8", "cache-control": "no-cache", "x-content-type-options": "nosniff" } });
       }
@@ -550,10 +1184,105 @@ async function createForm(request, env, url) {
   return json({ id, write_key: writeKey, admin_key: adminKey, share_url: share }, 201);
 }
 
+/** 'ps.<프로젝트>.<세션>' — 다른 PC 의 관리자가 관리 키 대신 쓰는 값 → 프로젝트가 맡아 둔 관리 키(아니면 ""). */
+async function projectAdminKey(env, fid, v) {
+  const m = /^ps\.([a-z0-9]{6,32})\.([a-z0-9]{20,64})$/.exec(v || "");
+  if (!m) return v;
+  return await env.PROJECTS.getByName(m[1]).adminKeyFor(m[2], fid);
+}
+
+/** 휴대전화·포털의 회원 표시 'x-member: <프로젝트>.<세션>' → 그 양식이 그 프로젝트의 것일 때 회원 {id, name, role}. 없으면 null. */
+async function memberOf(env, stub, fid, request) {
+  const v = request.headers.get("x-member") || "";
+  if (!v) return null;
+  const m = /^([a-z0-9]{6,32})\.([a-z0-9]{20,64})$/.exec(v);
+  if (!m) return { error: "프로젝트 로그인 정보가 맞지 않습니다 — 다시 로그인해 주세요.", status: 401 };
+  if ((await stub.projectOf()) !== m[1]) return { error: "이 양식은 그 프로젝트의 양식이 아닙니다.", status: 403 };
+  return await env.PROJECTS.getByName(m[1]).memberFor(m[2], fid);
+}
+
+/** 프로젝트 만들기 — 양식 만들기와 같은 키(PUBLISH_KEY: 이 서버를 쓰는 기관의 도우미만). */
+async function createProject(request, env, url) {
+  const local = /^(localhost|127\.0\.0\.1|\[::1\])$/.test(url.hostname);
+  if (!env.PUBLISH_KEY && !local) return bad("만들기 키가 설정되지 않은 서버입니다(관리자: PUBLISH_KEY 비밀 값).", 403);
+  if (env.PUBLISH_KEY && !timingSafeEqual(request.headers.get("x-publish-key") || "", env.PUBLISH_KEY)) return bad("만들기 키가 맞지 않습니다.", 403);
+  let b;
+  try { b = await request.json(); } catch (e) { return bad("JSON 본문이 필요합니다."); }
+  b = b || {};
+  const pid = randomId(10);
+  const r = await env.PROJECTS.getByName(pid).init(pid, b.title, b.name, b.password, request.headers.get("user-agent"));
+  if (r.error) return bad(r.error, r.status);
+  return json(Object.assign({ id: pid, portal: `${url.origin}/p/${pid}`, join_url: `${url.origin}/p/${pid}?j=${r.join_code}` }, r), 201);
+}
+
+async function projectApi(request, env, pid, rest, url) {
+  const stub = env.PROJECTS.getByName(pid);
+  const token = request.headers.get("x-session") || "";
+  const ua = request.headers.get("user-agent") || "";
+  const method = request.method;
+  let m;
+  const body = async () => {
+    if (Number(request.headers.get("content-length") || 0) > 64 * 1024) return null;
+    try { return (await request.json()) || {}; } catch (e) { return {}; }
+  };
+  const out = (r, ok = 200) => (r && r.error ? bad(r.error, r.status) : json(r, ok));
+  if (rest === "" && method === "GET") return out(await stub.info(url.searchParams.get("j") || ""));
+  if (rest === "login" && method === "POST") { const b = await body(); if (!b) return bad("너무 큽니다.", 413); return out(await stub.login(b.name, b.secret, ua)); }
+  if (rest === "join" && method === "POST") { const b = await body(); if (!b) return bad("너무 큽니다.", 413); return out(await stub.join(b.code, b.name, b.pin, ua, b.org), 201); }
+  if (rest === "accept" && method === "POST") { const b = await body(); if (!b) return bad("너무 큽니다.", 413); return out(await stub.accept(b.code, b.name, b.password, ua), 201); }
+  if (rest === "logout" && method === "POST") return out(await stub.logout(token));
+  if (rest === "me" && method === "GET") {
+    const r = await stub.me(token);
+    if (r.error) return bad(r.error, r.status);
+    r.portal = `${url.origin}/p/${pid}`;
+    if (r.join_code) r.join_url = `${url.origin}/p/${pid}?j=${r.join_code}`;
+    r.forms = r.forms.map((f) => Object.assign(f, { url: `${url.origin}/f/${f.id}?k=${f.write_key}` }));
+    return json(r);
+  }
+  if (rest === "secret" && method === "POST") { const b = await body(); return out(await stub.changeSecret(token, b && b.old, b && b.new)); }
+  if (rest === "members" && method === "GET") return out(await stub.members(token));
+  if ((m = /^members\/([a-z0-9]{8,32})$/.exec(rest)) && method === "POST") { const b = await body(); return out(await stub.setMember(token, m[1], b)); }
+  if (rest === "invite" && method === "POST") return out(await stub.invite(token));
+  if (rest === "transfer" && method === "POST") { const b = await body(); return out(await stub.transfer(token, b && b.member_id)); }
+  if (rest === "audit" && method === "GET") return out(await stub.audit(token, url.searchParams.get("before") || 0));
+  if (rest === "members/bulk" && method === "POST") { const b = await body(); if (!b) return bad("너무 큽니다.", 413); return out(await stub.bulk(token, b.members)); }
+  if (rest === "settings" && method === "POST") {
+    const r = await stub.settings(token, await body());
+    if (r.error) return bad(r.error, r.status);
+    r.join_url = `${url.origin}/p/${pid}?j=${r.join_code}`;
+    return json(r);
+  }
+  if (rest === "forms" && method === "GET") return out(await stub.forms(token));
+  if (rest === "forms" && method === "POST") { const b = (await body()) || {}; return out(await stub.addForm(token, String(b.form_id || ""), b.admin_key, b.title)); }
+  if ((m = /^forms\/([a-z0-9]{6,32})$/.exec(rest)) && method === "DELETE") return out(await stub.removeForm(token, m[1]));
+  if ((m = /^forms\/([a-z0-9]{6,32})\/files\/([A-Za-z0-9._-]{1,40})$/.exec(rest))) {
+    if (method === "PUT") {
+      const len = Number(request.headers.get("content-length") || 0);
+      if (!len || len > 20 * 1024 * 1024) return bad("파일이 비었거나 너무 큽니다(20MB 까지).", 413);
+      const buf = await request.arrayBuffer();
+      const mime = (request.headers.get("content-type") || "application/octet-stream").split(";")[0].trim().slice(0, 60);
+      return out(await stub.putFile(token, m[1], m[2], mime, buf));
+    }
+    if (method === "GET") {
+      const r = await stub.getFile(token, m[1], m[2]);
+      if (r.error) return bad(r.error, r.status);
+      return new Response(r.data, { headers: { "content-type": r.mime, "cache-control": "no-store", "x-content-type-options": "nosniff" } });
+    }
+  }
+  if (rest === "" && method === "DELETE") return out(await stub.destroy(token));
+  return bad("없는 주소입니다.", 404);
+}
+
 async function formApi(request, env, id, rest, url) {
   let m;
   const stub = env.FORMS.getByName(id);
-  const adminKey = request.headers.get("x-admin-key") || url.searchParams.get("admin") || "";
+  const rawAdmin = request.headers.get("x-admin-key") || url.searchParams.get("admin") || "";
+  const viaProject = rawAdmin.startsWith("ps.");
+  // 프로젝트 세션으로 온 관리자(다른 PC)는 양식 지우기·웹에서 비우기·사진 지우기를 못 한다 — 다른 PC 가 아직 못 받은 기록·사진이 웹에서 사라지지 않게
+  if (viaProject && ((rest === "" && request.method === "DELETE") || rest === "archive" || rest === "photos/release"
+                     || (/^sheets\//.test(rest) && request.method === "DELETE")))
+    return bad("이 일은 양식을 만든 PC 에서만 할 수 있습니다(다른 관리자가 아직 받지 못한 기록·사진이 있을 수 있습니다).", 403);
+  const adminKey = await projectAdminKey(env, id, rawAdmin);
   const writeKey = request.headers.get("x-write-key") || url.searchParams.get("k") || "";
   const tKey = request.headers.get("x-transcribe-key") || url.searchParams.get("t") || "";   // 옮겨 적기 링크(종이 원본)
   if (rest === "" && request.method === "GET") {              // 입력 페이지가 쓰는 공개 정의
@@ -565,8 +1294,31 @@ async function formApi(request, env, id, rest, url) {
     if (len > MAX_ENTRY_JSON) return bad("기록이 너무 큽니다(사진을 줄여 주세요).", 413);
     let entry;
     try { entry = await request.json(); } catch (e) { return bad("JSON 본문이 필요합니다."); }
-    const r = await stub.submit(writeKey, entry || {}, tKey);
-    return r.error ? bad(r.error, r.status) : json(r, r.duplicate ? 200 : 201);
+    const mem = await memberOf(env, stub, id, request);
+    if (mem && mem.error) return json({ error: mem.error, login: true }, mem.status);
+    const r = await stub.submit(writeKey, entry || {}, tKey, mem);
+    return r.error ? json({ error: r.error, login: !!r.login }, r.status) : json(r, r.duplicate ? 200 : 201);
+  }
+  if (rest === "mine" && request.method === "GET") {          // 회원: 내 기록(포털·고치기)
+    const mem = await memberOf(env, stub, id, request);
+    if (!mem) return bad("프로젝트에 로그인해 주세요.", 401);
+    if (mem.error) return bad(mem.error, mem.status);
+    const r = await stub.mine(mem.id, (url.searchParams.get("entry") || "").slice(0, 64));
+    return r.error ? bad(r.error, r.status) : json(r);
+  }
+  if ((m = /^myphotos\/([A-Za-z0-9_-]{8,64})\/(.{1,200})$/.exec(rest)) && request.method === "GET") {
+    const mem = await memberOf(env, stub, id, request);
+    if (!mem) return bad("프로젝트에 로그인해 주세요.", 401);
+    if (mem.error) return bad(mem.error, mem.status);
+    const r = await stub.myPhoto(mem.id, m[1], decodeURIComponent(m[2]));
+    if (r.error) return bad(r.error, r.status);
+    return new Response(r.data, { headers: { "content-type": r.mime, "cache-control": "private, max-age=3600", "x-content-type-options": "nosniff" } });
+  }
+  if (rest === "reviews" && request.method === "POST") {       // 검수(보완 요청·승인) — 조사자 '내 기록'에 보인다
+    if (Number(request.headers.get("content-length") || 0) > 512 * 1024) return bad("너무 큽니다.", 413);
+    let b; try { b = await request.json(); } catch (e) { return bad("JSON 본문이 필요합니다."); }
+    const r = await stub.setReview(adminKey, b && b.items);
+    return r.error ? bad(r.error, r.status) : json(r);
   }
   if (rest === "entries" && request.method === "GET") {       // 도우미가 가져가기
     const r = await stub.list(adminKey, url.searchParams.get("since") || 0);
@@ -658,7 +1410,9 @@ async function formApi(request, env, id, rest, url) {
     return r.error ? bad(r.error, r.status) : json(r);
   }
   if (rest === "" && request.method === "DELETE") {
+    const pj = await stub.projectOf();
     const r = await stub.destroy(adminKey);
+    if (!r.error && pj) { try { await env.PROJECTS.getByName(pj).dropForm(id); } catch (e) {} }   // 포털에 없는 양식이 남지 않게
     return r.error ? bad(r.error, r.status) : json(r);
   }
   return bad("없는 주소입니다.", 404);
@@ -720,7 +1474,8 @@ async function formPage(env, id, url) {
   let profile = null, profileErr = "";
   if (tok) { const v = await stub.profile(key, tok); if (v.p && !v.err) profile = v.p; else profileErr = v.err || ""; }
   const payload = JSON.stringify({ id, key, t, tok: profile ? tok : "", profile, profileErr, definition: r.definition, closed: r.closed,
-                                   pages: r.pages || [], caution: r.caution || [], zones: r.zones || [], species: !!r.species }).replace(/</g, "\\u003c");
+                                   pages: r.pages || [], caution: r.caution || [], zones: r.zones || [], species: !!r.species,
+                                   project: r.project || "", members_only: !!r.members_only, notice: r.notice || "", notice_at: r.notice_at || "" }).replace(/</g, "\\u003c");
   const head = `<link rel="manifest" href="/f/${id}/manifest?k=${encodeURIComponent(key)}"><meta name="theme-color" content="#1e2126">`;
   return new Response(shellHtml(r.definition.title || "오토다타 입력 양식", FORM_BODY, `window.__FORM__ = ${payload};` + XV_CORE + CTX_CORE + FORM_SCRIPT, FORM_VIEW, head), { headers });
 }
@@ -737,6 +1492,228 @@ async function formManifest(env, id, url) {
     icons: [{ src: "/f/icon.svg", sizes: "any", type: "image/svg+xml", purpose: "any" }],
   }, 200, { "content-type": "application/manifest+json; charset=utf-8" });
 }
+
+// ---------------------------------------------------------------- 프로젝트 포털(/p/<프로젝트>) — 조사자 가입·로그인·내 기록
+function portalPage(pid) {
+  const headers = {
+    "content-type": "text/html; charset=utf-8", "cache-control": "no-store",
+    "content-security-policy": "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; form-action 'none'; base-uri 'none'",
+    "x-content-type-options": "nosniff", "referrer-policy": "no-referrer", "x-robots-tag": "noindex, nofollow",
+  };
+  const payload = JSON.stringify({ pid }).replace(/</g, "\\u003c");
+  return new Response(shellHtml("오토다타 조사 프로젝트", PORTAL_BODY, "window.__P__ = " + payload + ";" + PORTAL_SCRIPT), { headers });
+}
+
+const PORTAL_BODY = `
+<style>
+  input[type=password], input.pin { width:100%; font:inherit; font-size:16px; padding:11px 12px; border:1px solid var(--line); border-radius:10px; background:#fff; letter-spacing:.1em; }
+  .pf { margin:0 0 10px; } .pf label { display:block; font-size:14px; font-weight:600; margin:0 0 4px; }
+  .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+  .tabs { display:flex; gap:6px; margin:0 0 12px; } .tabs button { flex:1; }
+  .ent { border-top:1px solid var(--line); padding:9px 0; display:flex; gap:8px; justify-content:space-between; align-items:flex-start; }
+  .ent:first-child { border-top:none; }
+  .ent .s { font-size:14px; } .ent .t { font-size:12px; color:var(--muted); }
+  .ent .b { display:flex; gap:6px; flex-shrink:0; }
+  .tagx { display:inline-block; font-size:11px; padding:1px 6px; border-radius:8px; background:var(--soft); color:#2f6e18; margin-left:4px; }
+  .tagx.w { background:var(--warn); color:#7a5b00; }
+  .tagx.ok { background:#e6fcf5; color:#087f5b; } .tagx.fix { background:#ffe3e3; color:#b42323; }
+  .fixnote { margin-top:4px; padding:6px 8px; border-radius:8px; background:#fff5f5; color:#8a1c1c; font-size:13px; white-space:pre-wrap; }
+  .notice { background:#fff9db; border:1px solid #ffe066; } .notice .body { white-space:pre-wrap; font-size:15px; line-height:1.6; }
+  .kv { font-size:14px; line-height:1.7; } .kv b { display:inline-block; min-width:64px; color:var(--muted); font-weight:600; }
+  details > summary { cursor:pointer; font-weight:700; padding:4px 0; }
+</style>
+<div id="status" class="status" hidden></div>
+<div id="out" class="card" hidden>
+  <h1 id="ptitle">조사 프로젝트</h1>
+  <div class="tabs"><button class="btn small" type="button" id="tLogin">로그인</button><button class="btn small ghost" type="button" id="tJoin" hidden>처음이면 가입</button></div>
+  <div id="fLogin">
+    <div class="pf"><label for="lName">이름</label><input type="text" id="lName" autocomplete="username" maxlength="30"></div>
+    <div class="pf"><label for="lPin">PIN (관리자는 비밀번호)</label><input type="password" id="lPin" autocomplete="current-password" maxlength="128"></div>
+    <button class="btn" type="button" id="lGo">로그인</button>
+    <p class="muted">PIN 을 잊었으면 관리자에게 다시 정해 달라고 하세요.</p>
+  </div>
+  <div id="fJoin" hidden>
+    <div class="pf"><label for="jName">이름</label><input type="text" id="jName" autocomplete="username" maxlength="30" placeholder="예: 김철수"></div>
+    <div class="pf"><label for="jOrg">소속 (선택)</label><input type="text" id="jOrg" maxlength="60" placeholder="예: ○○생태연구소"></div>
+    <div class="pf"><label for="jPin">PIN (숫자 4~8자리)</label><input class="pin" type="password" id="jPin" inputmode="numeric" pattern="[0-9]*" autocomplete="new-password" maxlength="8"></div>
+    <div class="pf"><label for="jPin2">PIN 한 번 더</label><input class="pin" type="password" id="jPin2" inputmode="numeric" pattern="[0-9]*" autocomplete="new-password" maxlength="8"></div>
+    <button class="btn" type="button" id="jGo">가입하기</button>
+    <p class="muted">같은 이름이 이미 있으면 뒤에 소속이나 숫자를 붙여 주세요. 이 이름과 PIN 으로 다른 휴대전화에서도 로그인해 내 기록을 보고 고칠 수 있습니다.</p>
+  </div>
+</div>
+<div id="in" hidden>
+  <div class="card notice" id="noticeCard" hidden><div class="sec" style="margin-top:0">📢 공지</div><div class="body" id="noticeBody"></div><div class="t muted" id="noticeAt"></div></div>
+  <div class="card">
+    <h1 id="ptitle2"></h1>
+    <div class="row"><span id="who"></span><button class="btn small ghost" type="button" id="pinBtn">PIN 바꾸기</button><button class="btn small ghost" type="button" id="outBtn">로그아웃</button></div>
+    <div id="pinBox" hidden style="margin-top:10px">
+      <div class="pf"><label for="pOld">지금 PIN</label><input type="password" id="pOld" maxlength="128"></div>
+      <div class="pf"><label for="pNew">새 PIN</label><input type="password" id="pNew" maxlength="128"></div>
+      <button class="btn small" type="button" id="pGo">바꾸기</button>
+    </div>
+  </div>
+  <div class="card" id="todoCard" hidden><div class="sec" style="margin-top:0">내 할 일</div><div id="todo" class="kv"></div></div>
+  <div class="card"><div class="sec" style="margin-top:0">조사 양식 — 눌러서 기록하기</div><div id="forms"></div></div>
+  <div class="card"><div class="sec" style="margin-top:0">내 기록 — 어느 기기에서 보냈든 여기서 보고 고칩니다</div><div id="mine"><p class="muted">불러오는 중…</p></div></div>
+</div>`;
+
+const PORTAL_SCRIPT = String.raw`
+(() => {
+  const P = window.__P__, $ = (id) => document.getElementById(id);
+  const qs = new URLSearchParams(location.search), JOIN = (qs.get("j") || "").slice(0, 40);
+  const NEXT = /^\/f\/[a-z0-9]{6,32}\?/.test(qs.get("next") || "") ? qs.get("next") : "";
+  const SK = "autodata_ms_" + P.pid;
+  let S = null; try { S = JSON.parse(localStorage.getItem(SK) || "null"); } catch (e) {}
+  let ME = null;
+  function esc(s) { return String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])); }
+  function rid(n) { const a = "abcdefghjkmnpqrstuvwxyz23456789"; let s = ""; const b = new Uint8Array(n); crypto.getRandomValues(b); for (const x of b) s += a[x % a.length]; return s; }
+  function ftime(iso) { const d = new Date(iso); if (isNaN(d)) return String(iso || ""); const p = (n) => String(n).padStart(2, "0"); return d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate()) + " " + p(d.getHours()) + ":" + p(d.getMinutes()); }
+  let stT = null;
+  function status(msg, kind, ms) { const el = $("status"); el.textContent = msg; el.className = "status " + (kind || "ok"); el.hidden = !msg; clearTimeout(stT); if (ms) stT = setTimeout(() => { el.hidden = true; }, ms); }
+  async function api(path, opt) {
+    opt = opt || {};
+    const h = Object.assign({ "content-type": "application/json" }, opt.headers || {});
+    if (S && S.token) h["x-session"] = S.token;
+    const r = await fetch("/api/projects/" + P.pid + path, { method: opt.method || "GET", headers: h, body: opt.body ? JSON.stringify(opt.body) : undefined });
+    let d = {}; try { d = await r.json(); } catch (e) {}
+    if (r.status === 401 && S && path !== "/login") { forget(); }
+    if (!r.ok) throw new Error(d.error || ("오류 " + r.status));
+    return d;
+  }
+  function keep(d) { S = { token: d.token, id: d.member.id, name: d.member.name, role: d.member.role }; try { localStorage.setItem(SK, JSON.stringify(S)); } catch (e) {} }
+  function forget() { S = null; ME = null; try { localStorage.removeItem(SK); } catch (e) {} show(); }
+  function tab(join) { $("fLogin").hidden = join; $("fJoin").hidden = !join; $("tLogin").classList.toggle("ghost", join); $("tJoin").classList.toggle("ghost", !join); }
+  $("tLogin").onclick = () => tab(false); $("tJoin").onclick = () => tab(true);
+  $("lGo").onclick = async () => {
+    try { const d = await api("/login", { method: "POST", body: { name: $("lName").value, secret: $("lPin").value } }); keep(d); $("lPin").value = ""; after(); }
+    catch (e) { status(e.message, "err"); }
+  };
+  $("lPin").addEventListener("keydown", (e) => { if (e.key === "Enter") $("lGo").click(); });
+  $("jGo").onclick = async () => {
+    if ($("jPin").value !== $("jPin2").value) { status("두 번 적은 PIN 이 다릅니다.", "err"); return; }
+    try { const d = await api("/join", { method: "POST", body: { code: JOIN, name: $("jName").value, pin: $("jPin").value, org: $("jOrg").value } }); keep(d); status("가입했습니다 — " + d.member.name + " 님, 이제 양식을 눌러 기록하세요.", "ok", 8000); after(); }
+    catch (e) { status(e.message, "err"); }
+  };
+  $("outBtn").onclick = async () => {
+    const ids = ME ? ME.forms.map((f) => f.id) : [];
+    try { await api("/logout", { method: "POST" }); } catch (e) {}
+    // 함께 쓰는 기기 — 이 프로젝트 양식의 '보낸 기록' 목록과 쓰던 기록도 지운다(다음 사람이 보지 않게. 보내지 못한 기록 대기열은 남긴다)
+    for (const id of ids) { try { localStorage.removeItem("autodata_h_" + id); localStorage.removeItem("autodata_d_" + id); } catch (e) {} }
+    forget(); status("로그아웃했습니다 — 이 기기에 남은 보낸 기록 목록도 지웠습니다.", "ok", 5000);
+  };
+  $("pinBtn").onclick = () => { $("pinBox").hidden = !$("pinBox").hidden; };
+  $("pGo").onclick = async () => {
+    try { await api("/secret", { method: "POST", body: { old: $("pOld").value, new: $("pNew").value } }); $("pOld").value = $("pNew").value = ""; $("pinBox").hidden = true; status("PIN 을 바꿨습니다.", "ok", 5000); show(); }
+    catch (e) { status(e.message, "err"); }
+  };
+  function after() { if (NEXT) { location.href = NEXT; return; } show(); }
+
+  // 고침·지우기 요청 사슬을 접어 '지금 기록'만 — 도우미 PC 의 규칙과 같게(내 기록끼리만)
+  function reviewTag(rv, e) {
+    if (!rv) return "";
+    const after = rv.entry_id !== e.id;   // 검수한 뒤에 고쳐 보냄
+    if (rv.status === "ok") return after ? '<span class="tagx w">승인 뒤 고침 — 다시 검토</span>' : '<span class="tagx ok">승인</span>';
+    if (rv.status === "fix") return after ? '<span class="tagx w">보완해 보냄 — 검토 기다림</span>'
+      : '<span class="tagx fix">보완 요청</span>' + (rv.note ? '<div class="fixnote">' + esc(rv.note) + (rv.by ? " — " + esc(rv.by) : "") + "</div>" : "");
+    return "";
+  }
+  let NFIX = 0;
+  function current(list) {
+    const byId = new Map(list.map((e) => [e.id, e])), hidden = new Set(), latest = new Map();
+    const asc = list.slice().sort((a, b) => a.seq - b.seq);
+    for (const e of asc) { const t = (e.meta || {}).replaces; if (t && byId.has(t)) { hidden.add(t); latest.set(t, e.id); } }
+    for (const e of asc) if ((e.meta || {}).deleted) hidden.add(e.id);
+    return asc.filter((e) => !hidden.has(e.id)).reverse();
+  }
+  function brief(def, e) {
+    const out = [];
+    for (const f of (def.fields || [])) {
+      const v = (e.values || {})[f.key];
+      if (v === undefined || v === null || v === "" || f.type === "image" || f.type === "title" || typeof v === "object") continue;
+      out.push((f.label || f.key) + " " + (v === true ? "✓" : String(v)));
+      if (out.length >= 3) break;
+    }
+    return out.join(" · ");
+  }
+  async function loadMine() {
+    const box = $("mine");
+    if (!ME.forms.length) { box.innerHTML = '<p class="muted">아직 프로젝트에 양식이 없습니다.</p>'; return; }
+    let html = "", total = 0; NFIX = 0;
+    for (const f of ME.forms) {
+      let d;
+      try {
+        const r = await fetch("/api/forms/" + f.id + "/mine", { headers: { "x-member": P.pid + "." + S.token } });
+        d = await r.json(); if (!r.ok) throw new Error(d.error || ("오류 " + r.status));
+      } catch (e) { html += "<details open><summary>" + esc(f.title) + '</summary><p class="muted">불러오지 못했습니다: ' + esc(e.message) + "</p></details>"; continue; }
+      const cur = current(d.entries || []); total += cur.length;
+      const byId = new Map((d.entries || []).map((e) => [e.id, e])), rvs = d.reviews || [];
+      const rv = { get: (e) => {           // 고침 사슬의 어느 기록이든 검수의 root·검수한 기록과 맞으면(로그인 전에 보낸 원본을 고친 경우 등)
+        const ids = new Set(); let c = e;
+        while (c && !ids.has(c.id)) { ids.add(c.id); c = (c.meta || {}).replaces ? byId.get(c.meta.replaces) : null; }
+        return rvs.find((r) => ids.has(r.root) || ids.has(r.entry_id)) || null; } };
+      html += "<details" + (cur.length ? " open" : "") + "><summary>" + esc(f.title) + " — " + cur.length + "건</summary>";
+      html += cur.map((e) => {
+        const m = e.meta || {}, np = (e.photos || []).length;
+        const can = !!m.fs && !d.closed, r = rv.get(e);
+        if (r && r.status === "fix" && r.entry_id === e.id) NFIX++;
+        return '<div class="ent"><div><div class="s">' + esc(brief(d.definition || {}, e) || "(값 없음)") + (m.replaces ? '<span class="tagx">고침</span>' : "") + (np ? '<span class="tagx">사진 ' + np + "</span>" : "") + reviewTag(r, e) + "</div>"
+          + '<div class="t">' + esc(ftime(e.created)) + "</div></div>"
+          + '<div class="b">' + (can ? '<a class="btn small ghost" href="/f/' + f.id + "?k=" + encodeURIComponent(f.write_key) + "&edit=" + encodeURIComponent(e.id) + '">고치기</a>' : "")
+          + (d.closed ? "" : '<button class="btn small ghost" type="button" data-del="' + esc(e.id) + '" data-f="' + f.id + '" data-k="' + esc(f.write_key) + '">지우기 요청</button>') + "</div></div>";
+      }).join("") || '<p class="muted">아직 보낸 기록이 없습니다.</p>';
+      if (d.closed) html += '<p class="muted">입력이 닫힌 양식이라 고칠 수 없습니다.</p>';
+      html += "</details>";
+    }
+    box.innerHTML = html;
+    if (NFIX) status("보완 요청을 받은 기록이 " + NFIX + "건 있습니다 — 아래 ‘내 기록’에서 고쳐 보내 주세요.", "warn");
+  }
+  $("mine").addEventListener("click", async (ev) => {
+    const b = ev.target.closest && ev.target.closest("[data-del]"); if (!b) return;
+    if (!confirm("이 기록을 지워 달라고 요청할까요?\n(담당자 PC 에서 이 기록이 빠집니다)")) return;
+    let cid = ""; try { cid = localStorage.getItem("autodata_client") || ""; if (!cid) { cid = rid(12); localStorage.setItem("autodata_client", cid); } } catch (e) { cid = rid(12); }
+    const entry = { id: rid(16), client_id: cid, created: new Date().toISOString(), values: {}, photos: {}, meta: { replaces: b.dataset.del, deleted: true } };
+    try {
+      const r = await fetch("/api/forms/" + b.dataset.f + "/entries?k=" + encodeURIComponent(b.dataset.k), { method: "POST", headers: { "content-type": "application/json", "x-member": P.pid + "." + S.token }, body: JSON.stringify(entry) });
+      const d = await r.json().catch(() => ({})); if (!r.ok) throw new Error(d.error || ("오류 " + r.status));
+      status("지우기 요청을 보냈습니다.", "ok", 5000); loadMine();
+    } catch (e) { status("보내지 못했습니다: " + e.message, "err"); }
+  });
+
+  async function show() {
+    if (!S) {
+      $("in").hidden = true; $("out").hidden = false;
+      try {
+        const info = await api(JOIN ? "?j=" + encodeURIComponent(JOIN) : "");
+        $("ptitle").textContent = info.title; document.title = info.title + " · 오토다타";
+        $("tJoin").hidden = !info.can_join; tab(!!info.can_join && !!JOIN);
+        if (JOIN && !info.can_join) status("가입 링크가 바뀌었거나 지금은 가입을 받지 않습니다 — 이미 가입했다면 로그인하세요.", "warn");
+        if (NEXT) status("이 양식은 가입한 조사자만 보낼 수 있습니다 — 로그인하면 양식으로 돌아갑니다.", "warn");
+      } catch (e) { $("ptitle").textContent = "프로젝트를 열 수 없습니다"; status(e.message, "err"); }
+      return;
+    }
+    $("out").hidden = true; $("in").hidden = false;
+    try { ME = await api("/me"); } catch (e) { status(e.message, "err"); return; }
+    keep({ token: S.token, member: ME.member });
+    $("ptitle2").textContent = ME.project.title; document.title = ME.project.title + " · 오토다타";
+    $("who").innerHTML = "<b>" + esc(ME.member.name) + "</b> " + esc(ME.member.role_ko) + (ME.member.org ? ' <span class="muted">' + esc(ME.member.org) + "</span>" : "");
+    const pj = ME.project;
+    $("noticeCard").hidden = !pj.notice;
+    if (pj.notice) { $("noticeBody").textContent = pj.notice; $("noticeAt").textContent = ftime(pj.notice_at); }
+    const a = ME.member.assign, rows = [];
+    if (pj.start || pj.end) rows.push("<b>조사 기간</b>" + esc((pj.start || "…") + " ~ " + (pj.end || "…")) + (pj.ended ? ' <span class="tagx w">끝남</span>' : ""));
+    if (a && a.zones) rows.push("<b>맡은 구역</b>" + esc(a.zones));
+    if (a && (a.from || a.to)) rows.push("<b>내 기간</b>" + esc((a.from || "…") + " ~ " + (a.to || "…")));
+    if (a && a.note) rows.push("<b>메모</b>" + esc(a.note));
+    $("todoCard").hidden = !rows.length; $("todo").innerHTML = rows.join("<br>");
+    if (ME.member.must_change) { $("pinBox").hidden = false; status("관리자가 정해 준 처음 PIN 입니다 — 나만 아는 PIN 으로 바꿔 주세요.", "warn"); }
+    $("pinBtn").textContent = ME.member.role === "surveyor" ? "PIN 바꾸기" : "비밀번호 바꾸기";
+    $("forms").innerHTML = ME.forms.map((f) => '<div class="ent"><div class="s">' + esc(f.title) + '</div><div class="b"><a class="btn small" href="/f/' + f.id + "?k=" + encodeURIComponent(f.write_key) + '">기록하기</a></div></div>').join("")
+      || '<p class="muted">아직 프로젝트에 양식이 없습니다 — 관리자가 양식을 넣으면 여기에 나타납니다.</p>';
+    loadMine();
+  }
+  show();
+})();
+`;
 
 const ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#4e9f2f"/><text x="32" y="42" font-family="Arial,Helvetica,sans-serif" font-size="26" font-weight="700" fill="#fff" text-anchor="middle">AD</text></svg>`;
 
@@ -2751,11 +3728,18 @@ const FORM_SCRIPT = String.raw`
     if (PROF) localStorage.setItem(PKEY, JSON.stringify(PROF));
     else if (!F.profileErr) { const s = JSON.parse(localStorage.getItem(PKEY) || "null"); if (s && s.tok && s.p) PROF = s; }
   } catch (e) {}
+  // 프로젝트 회원(포털 /p/<프로젝트> 에서 로그인한 이 기기) — 보낸 사람·조사자 칸은 회원 이름, 기록은 '내 기록'으로 어느 기기에서든 고친다
+  const MSK = F.project ? "autodata_ms_" + F.project : "";
+  let MS = null;
+  try { if (MSK) { const v = JSON.parse(localStorage.getItem(MSK) || "null"); if (v && v.token && v.name) MS = v; } } catch (e) {}
+  const PORTAL = F.project ? "/p/" + F.project : "";
+  function toPortal(next) { location.href = PORTAL + (next ? "?next=" + encodeURIComponent(location.pathname + "?" + KEYQ) : ""); }
   const ctxF = (k) => NAV.filter((f) => f.ctx === k);
   const LOCK = new Map();                             // 조사자 링크로 잠근 칸 → 값(옮겨 적기 링크에서는 잠그지 않는다 — 종이의 조사자가 따로 있다)
   if (PROF && !X.on) for (const [k, v] of [["surveyor", PROF.p.n], ["org", PROF.p.o], ["license", PROF.p.l]]) {   // 잠글 칸은 PC 가 정한 것(서버와 같게)
     const key = (def.locks || {})[k]; if (key && byKey.get(key) && v) LOCK.set(key, v);
   }
+  if (!PROF && MS && MS.role === "surveyor" && !X.on) { const key = (def.locks || {}).surveyor; if (key && byKey.get(key)) LOCK.set(key, MS.name); }
   const AUTO = new Map();                             // 이 기록에서 자동으로 채운 칸 → 출처(위치·구역·기상·시계·종 목록) — 사람이 고치면 빠진다
   const OFFER = new Set();                            // 이 기록에서 '위치로 채우기'를 권한 칸(한 번만)
   let ctxStarted = false;
@@ -3404,7 +4388,11 @@ const FORM_SCRIPT = String.raw`
     try { [qq, ff] = await Promise.all([loadQ(), loadF()]); } catch (e) {}
     const pend = new Set(qq.concat(ff).map((x) => x.rep).filter(Boolean));
     const h = histList();
-    let html = PROF && !X.on
+    let html = MS && !(PROF && !X.on)
+      ? '<div class="hsend">프로젝트 회원: <b>' + esc(MS.name) + '</b> <button type="button" class="vmini" data-act="portal">내 기록 · 로그아웃</button></div>'
+      : F.project && !(PROF && !X.on) && F.members_only
+      ? '<div class="hsend">프로젝트에 로그인하지 않았습니다 <button type="button" class="vmini" data-act="login">로그인</button></div>'
+      : PROF && !X.on
       ? '<div class="hsend">조사자 링크: <b>' + esc(PROF.p.n) + "</b>" + (PROF.p.o ? " · " + esc(PROF.p.o) : "") + ' <button type="button" class="vmini" data-act="forget">이 기기에서 지우기</button></div>'
       : '<div class="hsend">보낸 사람: <b>' + (sender() ? esc(sender()) : "이름 없음") + '</b> <button type="button" class="vmini" data-act="who">바꾸기</button></div>';
     if (ff.length) html += '<div class="hfail"><b>⚠ 보내지 못한 기록 ' + ff.length + "건</b><div>" + esc(ff[ff.length - 1].reason || "") + '</div><div class="hbtns"><button type="button" class="vmini" data-act="retry">다시 보내기</button><button type="button" class="vmini" data-act="save">파일로 저장</button></div></div>';
@@ -3427,6 +4415,8 @@ const FORM_SCRIPT = String.raw`
     const b = e.target.closest && e.target.closest("[data-act]"); if (!b) return;
     const a = b.dataset.act, x = histList().find((y) => y.id === b.dataset.id);
     if (a === "who") askSender(true);
+    else if (a === "portal") toPortal(false);
+    else if (a === "login") toPortal(true);
     else if (a === "forget") {                        // 함께 쓰는 기기 — 조사자 링크 정보를 지운다(다음부터 이 양식은 일반 링크로)
       if (!confirm("이 기기에 기억한 조사자 링크(" + PROF.p.n + ")를 지울까요?\n지운 뒤에는 이름을 직접 적어 보내고, 조사자 칸도 잠기지 않습니다.")) return;
       try { localStorage.removeItem(PKEY); } catch (x) {}
@@ -3447,14 +4437,24 @@ const FORM_SCRIPT = String.raw`
 
   // ---- 보내기
   async function post(entry) {
+    if (F.project && entry._mid && (!MS || MS.id !== entry._mid)) {   // 함께 쓰는 기기 — 다른 회원의 이름으로 올라가지 않게, 쓴 사람이 로그인할 때까지 둔다
+      throw Object.assign(new Error("쓴 회원이 로그인해야 보냅니다"), { hold: entry._mn || "다른 회원" });
+    }
     const body = {}; for (const k of ["id", "client_id", "created", "values", "photos", "meta"]) body[k] = entry[k];
     const txt = JSON.stringify(body);
     const ac = window.AbortController ? new AbortController() : null;
     const tm = ac ? setTimeout(() => ac.abort(), Math.min(600000, 45000 + txt.length / 8)) : null;   // 사진이 많으면 오래 기다린다(약 8KB/초 기준, 최대 10분)
     let r;
-    try { r = await fetch(API, { method: "POST", headers: { "content-type": "application/json" }, body: txt, signal: ac ? ac.signal : undefined }); }
+    const hd = { "content-type": "application/json" };
+    if (MS) hd["x-member"] = F.project + "." + MS.token;
+    try { r = await fetch(API, { method: "POST", headers: hd, body: txt, signal: ac ? ac.signal : undefined }); }
     finally { clearTimeout(tm); }
     let d = {}; try { d = await r.json(); } catch (e) {}
+    if (r.status === 401 && d.login) {               // 로그인이 끊겼거나 가입한 조사자만 받는 양식 — 버리지 않고 기기에 두었다가 로그인 뒤 보낸다
+      if (MS) { MS = null; try { localStorage.removeItem(MSK); } catch (e) {} }
+      if (PORTAL) status("프로젝트에 로그인해야 보낼 수 있습니다 — 기록은 이 기기에 두었습니다.", "err", 0, { label: "로그인하러 가기", fn: () => toPortal(true) });
+      throw new Error(d.error || "로그인이 필요합니다");
+    }
     if ([400, 403, 404, 409, 410, 413].includes(r.status)) throw Object.assign(new Error(d.error || ("오류 " + r.status)), { fatal: true });
     if (!r.ok) throw new Error(d.error || ("오류 " + r.status));
     if (!d.ok) throw new Error("서버 응답을 확인하지 못했습니다");   // 와이파이 로그인 화면 등
@@ -3473,18 +4473,27 @@ const FORM_SCRIPT = String.raw`
     if (flushing) return;
     flushing = true;
     let sent = 0, bad = 0;
+    const held = new Set(), who = new Set();       // 다른 회원이 쓴 기록 — 건너뛰고 뒤의 기록은 보낸다
     try {
       let qq = await loadQ();
       if (!qq.length) { if (manual) status("보낼 기록이 없습니다.", "ok"); return; }
       status("대기 중인 기록 " + qq.length + "건을 보내는 중…", "warn");
-      for (; qq.length; qq = await loadQ()) {
-        const h = qq[0], e = await store.get("qe_" + h.id, null);
+      for (; ; qq = await loadQ()) {
+        const h = qq.find((x) => !held.has(x.id));
+        if (!h) break;
+        const e = await store.get("qe_" + h.id, null);
         if (!e) { await failQ(h, "기기에서 기록 내용을 찾지 못했습니다"); bad++; continue; }
         try { await post(e); await remember(e); await dropQ(h.id); sent++; }
         catch (err) {
+          if (err.hold) { held.add(h.id); who.add(err.hold); continue; }
           if (err.fatal) { await failQ(h, err.message); bad++; continue; }
           status("신호가 잡히면 자동으로 보냅니다 (대기 " + qq.length + "건)", "warn"); return;
         }
+      }
+      if (held.size) {
+        status((sent ? "보냈습니다 " + sent + "건 · " : "") + [...who].join(", ") + " 님이 쓴 기록 " + held.size + "건은 그 사람이 로그인해야 보냅니다(이 기기에 둠).", "warn", 0,
+               PORTAL ? { label: "로그인하러 가기", fn: () => toPortal(true) } : undefined);
+        return;
       }
       if (bad) status("보냈습니다 " + sent + "건 · ⚠ 보내지 못한 기록 " + bad + "건 — '보낸 기록'에서 다시 보내거나 파일로 저장하세요.", "err", 12000);
       else status("대기 중이던 기록 " + sent + "건을 모두 보냈습니다.", "ok");
@@ -3546,11 +4555,12 @@ const FORM_SCRIPT = String.raw`
     if (!any && !Object.keys(photos).length && !kept.length) { status("입력한 내용이 없습니다.", "warn"); return; }
     if (Object.keys(photos).length > 8) { status("사진은 기록 하나에 8장까지 보낼 수 있습니다.", "err"); return; }
     if (def.gps && !gps && !S.rep && !confirm("위치를 넣지 않았습니다. 위치 없이 보낼까요?\n(취소를 누르면 지금 위치를 찾습니다)")) { getGps(); return; }
-    if (!PROF || X.on) askSender(false);               // 조사자 링크면 이름을 묻지 않는다(프로필 이름)
+    if ((!PROF || X.on) && !MS) askSender(false);      // 조사자 링크·프로젝트 회원이면 이름을 묻지 않는다
     const meta = {};
     if (gps) meta.gps = gps;
-    if (PROF && PROF.p.n && !X.on) meta.sender = PROF.p.n; else if (sender()) meta.sender = sender();
+    if (PROF && PROF.p.n && !X.on) meta.sender = PROF.p.n; else if (MS) meta.sender = MS.name; else if (sender()) meta.sender = sender();
     if (S.rep) meta.replaces = S.rep;
+    if (MS) meta.fs = { sv: S.v, sot: S.ot, tx: S.tx, sh: S.sheet || "" };   // 다른 기기에서도 이 기록을 고칠 수 있게 입력 상태를 함께(회원 기록만 서버가 보관)
     if (S.rep && S.drop && S.drop.length) meta.drop_photos = S.drop.slice();   // 고칠 때 지운 원래 사진
     const pgs = {}; for (const k of Object.keys(photos)) if (S.pg[k]) pgs[k] = S.pg[k];
     if (Object.keys(pgs).length) meta.photo_gps = pgs;  // 사진마다 촬영 위치 — 담당자 PC 의 엑셀 열·조사표 PDF 사진 아래 글
@@ -3562,6 +4572,7 @@ const FORM_SCRIPT = String.raw`
     const tx = spTaxa(values); if (Object.keys(tx).length) meta.taxa = tx;   // 종명 칸의 분류군(KTSN)·원래 적은 이름 — 엑셀의 원기재명·학명·KTSN
     const fixing = !!S.rep, wasSheet = xv;
     const entry = { id: S.id || rid(16), client_id: clientId, created: new Date().toISOString(), values, photos, meta, summary: summary(values),
+                    _mid: MS && MS.id ? MS.id : "", _mn: MS ? MS.name : "",
                     _sv: JSON.parse(JSON.stringify(S.v)), _sot: JSON.parse(JSON.stringify(S.ot)), _keep: kept, _tx: JSON.parse(JSON.stringify(S.tx)) };
     busy(true);
     try {
@@ -3623,6 +4634,27 @@ const FORM_SCRIPT = String.raw`
     editLabels(); refreshAll(false);
     if (def.gps) gpsLabel();
     status("보낸 기록(" + S.repT + ")을 고치는 중 — 고친 뒤 '고쳐 보내기'를 누르세요." + (S.keep.length ? " 사진을 다시 찍지 않으면 원래 사진이 그대로 쓰입니다." : ""), "warn", 8000);
+  }
+  // 포털 '내 기록'의 고치기(?edit=<기록 id>) — 서버에 둔 입력 상태로 불러온다(사진은 다시 찍지 않으면 원래 사진 그대로)
+  async function editFromServer(eid) {
+    try { history.replaceState(null, "", location.pathname + "?" + KEYQ); } catch (e) {}
+    let d;
+    try {
+      const r = await fetch("/api/forms/" + F.id + "/mine?entry=" + encodeURIComponent(eid), { headers: { "x-member": F.project + "." + MS.token } });
+      d = await r.json(); if (!r.ok) throw new Error(d.error || ("오류 " + r.status));
+    } catch (e) { status("고칠 기록을 불러오지 못했습니다: " + e.message, "err"); return; }
+    const e = (d.entries || [])[0], m = (e && e.meta) || {};
+    if (!e || !m.fs) { status("이 기록은 고칠 수 있는 정보가 없습니다(예전 방식으로 보낸 기록).", "warn"); return; }
+    const pk = (e.photos || []).map((p) => p.field);
+    await startEdit({ id: e.id, t: ftime(e.created), s: summary(e.values || {}), sv: m.fs.sv || {}, sot: m.fs.sot || {}, tx: m.fs.tx || {},
+                      gps: m.gps || null, pk, pg: m.photo_gps || undefined, sh: m.fs.sh || "" });
+    const rv = (d.reviews || []).find((r) => r.entry_id === e.id && r.status === "fix");
+    if (rv) {                                          // 보완 요청 메모 — 다른 알림에 덮이지 않게 따로 둔다
+      const nb = document.createElement("div");
+      nb.className = "status err"; nb.style.whiteSpace = "pre-wrap";
+      nb.textContent = "✏️ 보완 요청" + (rv.by ? "(" + rv.by + ")" : "") + ": " + (rv.note || "확인해 고쳐 보내 주세요.");
+      const st = document.getElementById("status"); st.parentNode.insertBefore(nb, st);
+    }
   }
   // 직전(또는 고른) 기록의 값으로 새 기록 — 바뀐 칸만 고쳐 '새 기록'으로 보낸다(고쳐 보내기가 아님).
   // 날짜·시각·좌표·확인자처럼 기록마다 새로 넣는 칸과 사진, 잠긴 칸(조사자 링크)은 가져오지 않는다(날짜·시각은 쓰기 시작하면 자동으로 다시).
@@ -3737,11 +4769,26 @@ const FORM_SCRIPT = String.raw`
       S.photos = dp.p; S.pg = dp.g && typeof dp.g === "object" ? dp.g : {}; refreshAll(true);
     }
     if (X.on) xvInit();                               // 옮겨 적기 링크 — 종이 원본 목록·이어 쓰던 원본
+    const editId = new URLSearchParams(location.search).get("edit");
+    if (editId && MS) await editFromServer(editId);
     if (inAppNotice()) return;
     if (F.closed) { busy(false); status("이 양식은 입력이 닫혔습니다. 담당자에게 문의하세요.", "warn", 8000); }
     else if (S.rep) status("보낸 기록(" + S.repT + ")을 고치던 중입니다 — 이어서 고치거나 '고치기 취소'를 누르세요.", "warn", 6000);
     else if (restored) status("쓰던 기록을 불러왔습니다 — 이어서 쓰거나 '새로 쓰기'로 지우세요.", "ok", 5000);
     if (navigator.onLine === false) netBadge();
+    if (F.members_only && !MS) status("이 양식은 프로젝트에 가입한 조사자만 보낼 수 있습니다 — 먼저 로그인하세요.", "err", 0, { label: "로그인하러 가기", fn: () => toPortal(true) });
+    if (F.notice) {                                    // 프로젝트 공지 — 닫으면 같은 공지는 다시 띄우지 않는다
+      let seen = ""; try { seen = localStorage.getItem("autodata_nt_" + F.id) || ""; } catch (e) {}
+      if (seen !== F.notice_at) {
+        const nb = document.createElement("div");
+        nb.className = "status warn"; nb.style.whiteSpace = "pre-wrap";
+        nb.textContent = "📢 " + F.notice + "  ";
+        const x = document.createElement("button"); x.type = "button"; x.className = "vmini"; x.textContent = "닫기";
+        x.onclick = () => { nb.remove(); try { localStorage.setItem("autodata_nt_" + F.id, F.notice_at); } catch (e) {} };
+        nb.appendChild(x);
+        const st = document.getElementById("status"); st.parentNode.insertBefore(nb, st);
+      }
+    }
   })();
 })();
 `;

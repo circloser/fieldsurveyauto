@@ -861,6 +861,7 @@ def forms_entries(form_id: str, limit: int = 0, offset: int = 0, day_from: str =
     out = []
     for e in picked:
         e["approval"] = fieldctx.approval_of(e, ap)   # 확인자 승인(승인 뒤 고쳐졌으면 valid=False)
+        e["review"] = fieldctx.review_of(e, ap)       # 검수 상태(보완 요청·보완해 보냄 포함)
         src = e.pop("photo_src", {})        # 고쳐 보낸 기록이 다시 안 보낸 사진은 앞선 기록의 것 — 그 기록 id 로 주소를 만든다
         photos = {k: f"/api/forms/{form_id}/photo/{src.get(k, e['id'])}/{k}" for k, v in (e.get("photos") or {}).items() if v}
         out.append({**e, "photos": photos})
@@ -934,6 +935,218 @@ def forms_photo(form_id: str, entry_id: str, field: str, thumb: int = 0):
     if not path or not path.exists():
         return JSONResponse({"error": "사진이 없습니다."}, status_code=404)
     return FileResponse(str(path), headers={"Cache-Control": "private, max-age=3600"})
+
+
+# ─────────────── 조사 프로젝트 — 관리자·부관리자·조사자 계정(core/projects.py, worker 의 ProjectRoom) ───────────────
+
+def _projects():
+    from core import projects
+    return projects, projects.ProjectStore(_FORMS.path.parent / "projects.json")
+
+
+def _project_client(p: dict | None = None):
+    """프로젝트 서버 클라이언트 — 로그인한 프로젝트면 그 서버로, 아니면 지금 연결된 입력 양식 서버로(만들기 키 포함)."""
+    from core import projects
+    st = forms.settings(config.BASE_DIR)
+    if p:
+        return projects.ProjectClient(p["origin"], "", user_agent=_helper_ua())
+    return projects.ProjectClient(st["origin"], st["publish_key"], user_agent=_helper_ua())
+
+
+def _proj_call(fn):
+    try:
+        return JSONResponse(fn())
+    except forms.FormsError as e:
+        code = e.code if e.code in (400, 401, 403, 404, 409, 429) else None
+        return JSONResponse({"error": str(e), "relogin": e.code == 401}, status_code=code or 502)
+
+
+@app.get("/api/projects")
+def projects_list() -> JSONResponse:
+    pj, store = _projects()
+    return JSONResponse({"projects": [pj.public(p) for p in store.list()], "origin": forms.settings(config.BASE_DIR)["origin"]})
+
+
+@app.post("/api/projects")
+def projects_create(payload: dict = Body(...)) -> JSONResponse:
+    pj, store = _projects()
+    return _proj_call(lambda: pj.create(store, _project_client(), str(payload.get("title") or ""), str(payload.get("name") or ""),
+                                        str(payload.get("password") or "")))
+
+
+@app.post("/api/projects/login")
+def projects_login(payload: dict = Body(...)) -> JSONResponse:
+    """다른 PC 의 관리자 — 프로젝트 주소 + 이름·비밀번호(초대 코드가 있으면 부관리자로 수락)."""
+    pj, store = _projects()
+
+    def go():
+        origin, pid, _ = pj.parse_project_url(str(payload.get("url") or ""))
+        client = pj.ProjectClient(origin, "", user_agent=_helper_ua())
+        return pj.login(store, client, _FORMS, pid, str(payload.get("name") or ""), str(payload.get("secret") or ""),
+                        str(payload.get("code") or "").strip())
+    return _proj_call(go)
+
+
+@app.get("/api/projects/{pid}")
+def projects_get(pid: str) -> JSONResponse:
+    pj, store = _projects()
+    return _proj_call(lambda: pj.overview(store, _project_client(pj.need(store, pid)), _FORMS, pid))
+
+
+@app.post("/api/projects/{pid}/members/bulk")
+def projects_bulk(pid: str, payload: dict = Body(...)) -> JSONResponse:
+    pj, store = _projects()
+    rows = payload.get("members")
+    if not isinstance(rows, list) or not rows or len(rows) > 300:
+        return JSONResponse({"error": "등록할 명단이 없거나 너무 깁니다(300명까지)."}, status_code=400)
+    clean = [{"name": str((r or {}).get("name") or "")[:30], "org": str((r or {}).get("org") or "")[:60],
+              "license": str((r or {}).get("license") or "")[:40]} for r in rows if isinstance(r, dict)]
+    return _proj_call(lambda: pj.bulk_register(store, _project_client(pj.need(store, pid)), pid, clean))
+
+
+@app.post("/api/projects/{pid}/members/{mid}")
+def projects_member(pid: str, mid: str, payload: dict = Body(...)) -> JSONResponse:
+    pj, store = _projects()
+    ch = {k: payload[k] for k in ("status", "role", "secret", "unlock", "assign", "org", "license") if k in payload}
+
+    def go():
+        p = pj.need(store, pid)
+        return _project_client(p).set_member(pid, p["token"], mid, ch)
+    return _proj_call(go)
+
+
+@app.post("/api/projects/{pid}/invite")
+def projects_invite(pid: str) -> JSONResponse:
+    pj, store = _projects()
+
+    def go():
+        p = pj.need(store, pid)
+        r = _project_client(p).invite(pid, p["token"])
+        return {**r, "url": p["portal"]}
+    return _proj_call(go)
+
+
+@app.post("/api/projects/{pid}/settings")
+def projects_settings(pid: str, payload: dict = Body(...)) -> JSONResponse:
+    pj, store = _projects()
+    ch = {k: payload[k] for k in ("join_open", "members_only", "rotate_join", "title", "notice", "start", "end", "goal") if k in payload}
+
+    def go():
+        p = pj.need(store, pid)
+        return _project_client(p).settings(pid, p["token"], ch)
+    return _proj_call(go)
+
+
+@app.post("/api/projects/{pid}/secret")
+def projects_secret(pid: str, payload: dict = Body(...)) -> JSONResponse:
+    pj, store = _projects()
+
+    def go():
+        p = pj.need(store, pid)
+        return _project_client(p).change_secret(pid, p["token"], str(payload.get("old") or ""), str(payload.get("new") or ""))
+    return _proj_call(go)
+
+
+@app.post("/api/projects/{pid}/forms")
+def projects_add_form(pid: str, payload: dict = Body(...)) -> JSONResponse:
+    pj, store = _projects()
+    return _proj_call(lambda: pj.add_form(store, _project_client(pj.need(store, pid)), _FORMS, pid, str(payload.get("form_id") or "")))
+
+
+@app.delete("/api/projects/{pid}/forms/{form_id}")
+def projects_remove_form(pid: str, form_id: str) -> JSONResponse:
+    pj, store = _projects()
+    return _proj_call(lambda: pj.remove_form(store, _project_client(pj.need(store, pid)), _FORMS, pid, form_id))
+
+
+@app.post("/api/projects/{pid}/import/{form_id}")
+def projects_import(pid: str, form_id: str) -> JSONResponse:
+    pj, store = _projects()
+    return _proj_call(lambda: {"form": pj.import_form(store, _project_client(pj.need(store, pid)), _FORMS, pid, form_id)})
+
+
+@app.post("/api/projects/{pid}/transfer")
+def projects_transfer(pid: str, payload: dict = Body(...)) -> JSONResponse:
+    """만든 사람 넘기기 — 활동 중인 부관리자에게. 이 PC 의 나는 부관리자가 된다."""
+    pj, store = _projects()
+    return _proj_call(lambda: pj.transfer(store, _project_client(pj.need(store, pid)), pid, str(payload.get("member_id") or "")))
+
+
+@app.get("/api/projects/{pid}/audit")
+def projects_audit(pid: str, before: int = 0) -> JSONResponse:
+    pj, store = _projects()
+
+    def go():
+        p = pj.need(store, pid)
+        return _project_client(p).audit(pid, p["token"], before)
+    return _proj_call(go)
+
+
+@app.post("/api/projects/{pid}/roster")
+async def projects_roster(pid: str, file: UploadFile) -> JSONResponse:
+    """조사자 명단(엑셀·CSV: 이름·소속·자격번호) 미리 보기 — 등록은 /members/bulk."""
+    pj, _ = _projects()
+    data = await file.read()
+    if len(data) > 5 * 1024 * 1024:
+        return JSONResponse({"error": "명단 파일이 너무 큽니다(5MB 까지)."}, status_code=413)
+    return _proj_call(lambda: {"members": pj.parse_roster(data, Path(file.filename or "roster.csv").name)})
+
+
+@app.get("/api/projects/{pid}/dashboard")
+def projects_dashboard(pid: str, sync: int = 0) -> JSONResponse:
+    """진행 현황 — sync=1 이면 이 PC 에 있는 프로젝트 양식의 새 기록을 먼저 가져온다."""
+    pj, store = _projects()
+    return _proj_call(lambda: pj.dashboard(store, _project_client(pj.need(store, pid)), _FORMS, pid, bool(sync)))
+
+
+@app.get("/api/projects/{pid}/report.xlsx")
+def projects_report(pid: str):
+    """실적표 엑셀 — 조사자별·날짜별·구역별 · 통합 기록."""
+    import urllib.parse as _up
+    pj, store = _projects()
+    try:
+        data, name = pj.report_xlsx(store, _project_client(pj.need(store, pid)), _FORMS, pid)
+    except forms.FormsError as e:
+        return JSONResponse({"error": str(e)}, status_code=e.code if e.code in (400, 401, 403, 404) else 502)
+    return Response(data, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    headers={"Content-Disposition": f"attachment; filename*=UTF-8''{_up.quote(name)}", "Cache-Control": "no-store"})
+
+
+@app.get("/api/projects/{pid}/qr.svg")
+def projects_qr(pid: str):
+    """조사자 가입 링크 QR."""
+    pj, store = _projects()
+    try:
+        p = pj.need(store, pid)
+        me = _project_client(p).me(pid, p["token"])
+    except forms.FormsError as e:
+        return JSONResponse({"error": str(e)}, status_code=404 if e.code == 404 else 502)
+    jc = me.get("join_url") or ""
+    if not jc:
+        return JSONResponse({"error": "가입 링크가 없습니다."}, status_code=404)
+    return Response(forms.qr_svg(jc), media_type="image/svg+xml", headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/projects/{pid}/logout")
+def projects_logout(pid: str) -> JSONResponse:
+    pj, store = _projects()
+    return _proj_call(lambda: pj.logout(store, _project_client(pj.need(store, pid)), pid))
+
+
+@app.delete("/api/projects/{pid}")
+def projects_destroy(pid: str) -> JSONResponse:
+    """프로젝트 지우기(만든 사람) — 양식·기록은 그대로, 프로젝트·계정만 지운다."""
+    pj, store = _projects()
+
+    def go():
+        p = pj.need(store, pid)
+        _project_client(p).destroy(pid, p["token"])
+        store.remove(pid)
+        for f in _FORMS.list():
+            if f.get("project") == pid and not forms.is_project_copy(f):
+                _FORMS.update(f["id"], project="", project_title="")
+        return {"ok": True}
+    return _proj_call(go)
 
 
 @app.get("/api/forms/{form_id}/qr.svg")
@@ -1268,10 +1481,15 @@ def forms_approve(form_id: str, payload: dict = Body(...)) -> JSONResponse:
     if not _form_or_404(form_id):
         return JSONResponse({"error": "없는 양식입니다."}, status_code=404)
     try:
+        client = _forms_client(form_id)
+        eid = str(payload.get("entry") or "")
         if payload.get("unapprove"):
-            fieldctx.unapprove(_FORMS, form_id, str(payload.get("entry") or ""))
-            return JSONResponse({"ok": True, "approval": None})
-        return JSONResponse({"ok": True, "approval": fieldctx.approve(_FORMS, form_id, str(payload.get("entry") or ""), payload.get("name"))})
+            return JSONResponse({"ok": True, "approval": None, "warn": fieldctx.unapprove(_FORMS, form_id, eid, client)})
+        if payload.get("fix"):            # 보완 요청 — 조사자 포털 '내 기록'에 메모가 보인다
+            r = fieldctx.request_fix(_FORMS, form_id, eid, payload.get("name"), payload.get("note"), client)
+            return JSONResponse({"ok": True, "review": r, "warn": r.get("warn", "")})
+        a = fieldctx.approve(_FORMS, form_id, eid, payload.get("name"), client)
+        return JSONResponse({"ok": True, "approval": a, "warn": a.get("warn", "")})
     except forms.FormsError as e:
         return _forms_err(e)
 

@@ -349,6 +349,9 @@ class CloudClient:
     def set_zones(self, form_id: str, admin_key: str, zones: list) -> dict:
         return self._json("POST", f"/api/forms/{form_id}/zones", {"zones": zones}, {"x-admin-key": admin_key})
 
+    def set_reviews(self, form_id: str, admin_key: str, items: list) -> dict:
+        return self._json("POST", f"/api/forms/{form_id}/reviews", {"items": items}, {"x-admin-key": admin_key})
+
     def set_species(self, form_id: str, admin_key: str, species: list) -> dict:
         return self._json("POST", f"/api/forms/{form_id}/species", {"species": species}, {"x-admin-key": admin_key})
 
@@ -514,6 +517,11 @@ def _atomic_write(path: Path, data: str | bytes) -> None:
     raise FormsError(f"파일을 저장하지 못했습니다({path.name}) — 다른 프로그램(백신 등)이 잡고 있는 것 같습니다. 잠시 뒤 다시 시도하세요.")
 
 
+def is_project_copy(form: dict | None) -> bool:
+    """다른 PC 에서 만든 프로젝트 양식을 받아 온 것인가 — 관리 키 대신 프로젝트 세션('ps.<프로젝트>.<세션>')으로 통신한다."""
+    return str((form or {}).get("admin_key") or "").startswith("ps.")
+
+
 def public_dto(form: dict) -> dict:
     """화면에 주는 정보 — 관리 키는 빼고(가져오기 권한은 이 PC 안에서만)."""
     return {k: v for k, v in form.items() if k != "admin_key"}
@@ -628,6 +636,12 @@ def _clean_meta(m) -> dict:
     return out
 
 
+def _member_id(e: dict) -> str:
+    """프로젝트 회원이 보낸 기록이면 서버가 붙인 회원 id(meta.member.id — 휴대전화가 보낸 값은 서버가 버린다)."""
+    m = (e.get("meta") or {}).get("member") if isinstance(e.get("meta"), dict) else None
+    return str(m.get("id") or "") if isinstance(m, dict) else ""
+
+
 def _reaches(edge: dict[str, str], cur: str, goal: str) -> bool:
     """고침 사슬을 cur 에서 거슬러 오르다 goal 을 만나는가(순환 검사)."""
     seen: set[str] = set()
@@ -647,7 +661,8 @@ def current_records(entries: list[dict]) -> tuple[list[dict], dict]:
       대상이 이미 다른 기록으로 고쳐졌다면 그 고친 기록은 남는다(모르는 새 값을 함부로 지우지 않는다).
     · 사진: 고친 기록이 다시 보내지 않은 사진 칸은 앞선 기록(사슬을 거슬러)의 사진을 쓴다(meta.drop_photos 에 적은 칸은 빼고).
       위치(meta.gps)가 없으면 앞선 기록의 위치를, 기록일시(created)는 처음 기록의 시각을 쓴다(고친 시각은 corrected_at).
-    · 다른 기기(client_id 가 다름)가 보낸 고침·삭제 요청은 무시한다.
+    · 다른 기기(client_id 가 다름)가 보낸 고침·삭제 요청은 무시한다. 단 프로젝트 회원의 기록(meta.member)은 기기와 상관없이
+      같은 회원만 고치고 지울 수 있다(다른 기기에서 로그인해 '내 기록'을 고침 — 같은 기기라도 다른 회원은 못 고친다).
     · 받은 순서와 상관없이 같은 결과(대상이 요청보다 늦게 도착해도 됨). 서로를 가리키는 순환이면 그 고침은 무시해 둘 다 남긴다.
     현재 기록은 복사본이다 — photos 는 위 대체를 반영한 {칸: 상대 경로}, photo_src 는 {칸: 그 사진을 가진 기록 id},
     corrected 는 고쳐 보낸 기록인지. 이 PC 의 entries.json 은 그대로 둔다.
@@ -660,7 +675,11 @@ def current_records(entries: list[dict]) -> tuple[list[dict], dict]:
         t = _meta(e).get("replaces")
         if isinstance(t, str) and e.get("id") and t != e["id"] and _ENTRY_ID.match(t):
             a, b = str(e.get("client_id") or ""), str((by_id.get(t) or {}).get("client_id") or "")
-            if b and a != b:
+            mb = _member_id(by_id.get(t) or {})
+            if mb:
+                if _member_id(e) != mb:
+                    continue                           # 회원의 기록은 그 회원만
+            elif b and a != b:
                 continue                               # 다른 기기(또는 기기 표시가 없는 요청)는 그 기록을 고치거나 지울 수 없다
             edge[e["id"]] = t
     for eid in [k for k, t in edge.items() if _reaches(edge, t, k)]:
@@ -783,6 +802,7 @@ def sync(registry: FormRegistry, client: CloudClient, form_id: str) -> dict:
         closed_at = str(form.get("closed_at") or "")
         added: list[dict] = []
         web_bytes = form.get("web_bytes")
+        reviews = None
         while True:
             try:
                 r = client.entries(form_id, form["admin_key"], since=last)
@@ -798,6 +818,8 @@ def sync(registry: FormRegistry, client: CloudClient, form_id: str) -> dict:
             elif r.get("closed_at"):
                 closed_at = str(r["closed_at"])          # 웹이 적어 둔 닫은 시각(이 PC 시계보다 정확)
             batch = r.get("entries") or []
+            if isinstance(r.get("reviews"), list):
+                reviews = r["reviews"]                   # 검수(보완 요청·승인) — 다른 관리자 PC 가 한 것도
             for e in batch:
                 last = max(last, int(e.get("seq") or 0))
                 if e.get("id") in known or not _ENTRY_ID.match(str(e.get("id") or "")):
@@ -806,6 +828,7 @@ def sync(registry: FormRegistry, client: CloudClient, form_id: str) -> dict:
                        "received": str(e.get("received") or ""), "client_id": str(e.get("client_id") or ""),
                        "values": e.get("values") if isinstance(e.get("values"), dict) else {},
                        "meta": e.get("meta") if isinstance(e.get("meta"), dict) else {}, "photos": {}}
+                rec["meta"].pop("fs", None)              # 휴대전화의 입력 상태(다른 기기에서 고치기용) — 이 PC 에는 필요 없다
                 if closed and _arrived_after(rec["received"], closed_at):
                     rec["late"] = True                   # 닫기 전에 써 둔 기록이 신호가 잡힌 뒤 도착
                 for p in e.get("photos") or []:
@@ -833,6 +856,10 @@ def sync(registry: FormRegistry, client: CloudClient, form_id: str) -> dict:
         if added or changed:
             entries.sort(key=lambda z: z.get("seq", 0))
             registry.save_entries(form_id, entries)
+        if reviews is not None:
+            from core.fieldctx import merge_server_reviews, push_pending
+            pushed = push_pending(registry, client, form_id)      # 알리지 못한 이 PC 의 검수부터 — 웹의 옛 값에 덮이지 않게
+            merge_server_reviews(registry, form_id, reviews, entries, pushed)
         _, s = current_records(entries)
         registry.update(form_id, last_seq=last, count=s["count"], received=s["received"], corrected=s["corrected"],
                         deleted=s["deleted"], late=s["late"], closed=closed, closed_at=closed_at,
@@ -869,7 +896,8 @@ def delete(registry: FormRegistry, client: CloudClient, form_id: str) -> None:
         form = registry.get(form_id)
         if not form:
             raise FormsError("없는 양식입니다.")
-        client.delete(form_id, form["admin_key"])
+        if not is_project_copy(form):            # 프로젝트에서 받아 온 양식은 이 PC 의 사본만 지운다(웹의 양식은 만든 PC 가 관리)
+            client.delete(form_id, form["admin_key"])
         registry.remove(form_id)
     with _FORM_LOCKS_GUARD:
         _FORM_LOCKS.pop(form_id, None)

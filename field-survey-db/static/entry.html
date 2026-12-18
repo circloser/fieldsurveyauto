@@ -117,6 +117,28 @@
     .rv-table .grp { font-size: 12px; color: #2f6e18; }
     .pgps { font-size: 11px; color: var(--text-sub); white-space: nowrap; margin-top: 2px; }
     @media (max-width: 900px) { .rv-body { flex-direction: column; } .rv-pages { flex-basis: auto; width: 100%; max-height: 360px; } }
+    .pj-box { border: 1px solid #e3e8dc; border-radius: 10px; padding: 10px 12px; background: #fbfcf9; margin-top: 8px; }
+    .pj-row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin: 6px 0; }
+    .pj-row input, .pj-row select { padding: 6px 8px; border: 1px solid #d8dfd0; border-radius: 8px; font: inherit; font-size: 13px; }
+    .pj-tabs { display: flex; gap: 6px; flex-wrap: wrap; }
+    .pj-tabs button.on { background: #2f6e18; color: #fff; border-color: #2f6e18; }
+    table.pj-tbl { border-collapse: collapse; width: 100%; font-size: 13px; margin-top: 6px; }
+    table.pj-tbl th, table.pj-tbl td { border-bottom: 1px solid #e6ebe0; padding: 5px 6px; text-align: left; }
+    .pj-qr { width: 120px; height: 120px; background: #fff; border: 1px solid #dfe5da; border-radius: 8px; }
+    .badge.role-owner { background: #2f6e18; color: #fff; }
+    .badge.role-admin { background: #e7f5ff; color: #1864ab; }
+    .badge.role-surveyor { background: #f1f3ee; color: #495057; }
+    .badge.st-off { background: #ffe3e3; color: #b42323; }
+    .pj-tiles { display: flex; gap: 8px; flex-wrap: wrap; margin: 6px 0; }
+    .pj-tile { border: 1px solid #e3e8dc; background: #fff; border-radius: 10px; padding: 6px 12px; min-width: 86px; }
+    .pj-tile b { display: block; font-size: 20px; } .pj-tile span { font-size: 12px; color: #6b7280; }
+    .pj-bar { flex: 1; min-width: 160px; height: 10px; background: #eef1ea; border-radius: 6px; overflow: hidden; }
+    .pj-bar i { display: block; height: 100%; background: #4e9f2f; }
+    .pj-h4 { margin: 10px 0 2px; font-size: 13px; }
+    .pj-days { display: flex; gap: 3px; align-items: flex-end; overflow-x: auto; padding: 4px 0; }
+    .pj-days div { display: flex; flex-direction: column; align-items: center; font-size: 10px; color: #6b7280; min-width: 30px; }
+    .pj-days i { display: block; width: 18px; background: #4e9f2f; border-radius: 3px 3px 0 0; min-height: 2px; }
+    .pj-days b { color: #1e2126; font-size: 11px; }
   </style>
 </head>
 <body>
@@ -268,6 +290,29 @@
             </div>
           </details>
         </div>
+      </div>
+
+      <div class="step-card" id="projCard">
+        <h2>조사 프로젝트 · 계정 <span class="pill" id="projPill">선택</span></h2>
+        <p class="desc">여러 사람이 함께 조사할 때 — 프로젝트를 만들어 양식을 넣으면, 조사자는 가입 링크에서 <b>이름+PIN</b> 으로 가입해
+          어느 휴대전화에서든 로그인해 기록하고 <b>자기가 보낸 기록을 나중에 보고 고칩니다</b>. 만든 사람은 다른 PC 의 담당자를 부관리자로 초대할 수 있습니다.
+          (프로젝트 없이 링크만 나눠 주던 방식도 그대로 됩니다.)</p>
+        <div class="pj-row" id="projPick"></div>
+        <div class="pj-box" id="projNew" hidden>
+          <div class="pj-tabs"><button class="mini-btn on" type="button" data-pt="create">새 프로젝트 만들기</button><button class="mini-btn" type="button" data-pt="join">다른 PC 에서 만든 프로젝트에 로그인</button></div>
+          <div id="pjCreate">
+            <div class="pj-row"><input id="pjTitle" placeholder="프로젝트 이름 (예: 2027 습지 모니터링)" size="34" maxlength="80" /></div>
+            <div class="pj-row"><input id="pjName" placeholder="내 이름 (관리자)" size="14" maxlength="40" /><input id="pjPw" type="password" placeholder="비밀번호 8자 이상" size="18" autocomplete="new-password" /><button class="mini-btn" id="pjCreateBtn" type="button">만들기</button></div>
+            <p class="muted">만든 사람이 가장 큰 권한을 갖습니다. 비밀번호는 다른 PC 에서 이 프로젝트에 로그인할 때 씁니다(잊으면 찾을 수 없습니다).</p>
+          </div>
+          <div id="pjJoin" hidden>
+            <div class="pj-row"><input id="pjUrl" placeholder="프로젝트 주소 https://…/p/…" size="40" /></div>
+            <div class="pj-row"><input id="pjJName" placeholder="이름" size="14" maxlength="40" /><input id="pjJPw" type="password" placeholder="비밀번호(새로 정함 / 기존)" size="20" autocomplete="current-password" /><input id="pjCode" placeholder="초대 코드(처음일 때)" size="16" /><button class="mini-btn" id="pjJoinBtn" type="button">로그인</button></div>
+            <p class="muted">부관리자로 처음 들어올 때는 만든 사람에게 받은 <b>초대 코드</b>와 함께 쓸 이름·비밀번호를 정하세요. 다음부터는 이름·비밀번호만.</p>
+          </div>
+        </div>
+        <div id="projView" hidden></div>
+        <p class="muted" id="projMsg"></p>
       </div>
 
       <div class="step-card" id="entriesCard" hidden>

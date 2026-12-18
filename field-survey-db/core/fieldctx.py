@@ -6,6 +6,7 @@
                     — 관리 키는 이 PC 와 웹만 알므로 PC 가 인터넷 없이 발급하고, 웹이 기록마다 서명을 확인해 보낸 사람을 인증한다.
   approve           PC 담당자가 기록을 승인 — 승인자·시각·기록 값의 해시를 남기고, 현장조사표 PDF·엑셀의 확인자 칸에 넣는다.
                     승인 뒤 값이 바뀌면(고쳐 보낸 기록) 해시가 달라 '승인 무효'.
+  request_fix       보완 요청(메모) — 웹에 알려 조사자 포털 '내 기록'에 보이고, 고쳐 보내면 '보완해 보냄'(review_of).
 """
 from __future__ import annotations
 
@@ -22,6 +23,7 @@ from datetime import datetime
 from pathlib import Path
 
 from core.forms import CloudClient, FormRegistry, FormsError, client_for, _atomic_write, _read_text, _utc_now
+from core.forms import is_project_copy as forms_is_copy
 from core.net import http_open  # http·https 전용(file:// 등 열지 않음)
 
 
@@ -361,6 +363,8 @@ def issue_surveyor(registry: FormRegistry, form_id: str, name: str, org: str = "
     if not name:
         raise FormsError("조사자 이름을 적으세요.")
     days = max(1, min(int(days or 90), 730))
+    if forms_is_copy(form):
+        raise FormsError("프로젝트에서 받아 온 양식은 조사자 링크를 만들 수 없습니다 — 조사자는 프로젝트 가입 링크로 받으세요.")
     prof = {"v": 1, "s": secrets.token_hex(6), "n": name, "o": " ".join(str(org or "").split())[:60],
             "l": " ".join(str(license_no or "").split())[:40], "e": int(time.time()) + days * 86400}
     tok = sign_token(form["admin_key"], prof)
@@ -406,37 +410,185 @@ def load_approvals(registry: FormRegistry, form_id: str) -> dict:
         return {}
 
 
-def approve(registry: FormRegistry, form_id: str, entry_id: str, name: str) -> dict:
+_REVIEW_LOCK = threading.Lock()
+
+
+def _save_approvals(registry: FormRegistry, form_id: str, ap: dict) -> None:
+    _atomic_write(_approvals_path(registry, form_id), json.dumps(ap, ensure_ascii=False, indent=1))
+
+
+def _current(registry: FormRegistry, form_id: str, entry_id: str) -> dict:
     from core.forms import current_records
-    _form(registry, form_id)
-    name = " ".join(str(name or "").split())[:40]
-    if not name:
-        raise FormsError("승인자 이름을 적으세요.")
     cur, _ = current_records(registry.load_entries(form_id))
     e = next((x for x in cur if x.get("id") == entry_id), None)
     if not e:
         raise FormsError("현재 기록이 아닙니다(고쳐 보냈거나 삭제 요청을 받은 기록).", 404)
-    ap = load_approvals(registry, form_id)
-    ap[e.get("root") or e["id"]] = {"name": name, "at": datetime.now().strftime("%Y-%m-%d %H:%M"), "hash": value_hash(e), "id": e["id"]}
-    _atomic_write(_approvals_path(registry, form_id), json.dumps(ap, ensure_ascii=False, indent=1))
-    return approval_of(e, ap)
+    return e
 
 
-def unapprove(registry: FormRegistry, form_id: str, entry_id: str) -> None:
+def _utc() -> str:
+    from datetime import timezone
+    t = datetime.now(timezone.utc)
+    return t.strftime("%Y-%m-%dT%H:%M:%S.") + f"{t.microsecond // 1000:03d}Z"
+
+
+def _push_review(registry: FormRegistry, client: CloudClient | None, form_id: str, root: str) -> str:
+    """이 PC 의 검수(ap[root])를 웹에 알린다(조사자 포털 '내 기록'에 보임). 알리면 sat(웹 시각)를 적고, 지운 표시는 없앤다.
+    실패하면 sat 없이 남겨 두었다가 다음 가져오기 때 다시 알린다(push_pending). 경고 문장을 돌려준다."""
+    form = registry.get(form_id) or {}
+    if client is None or not form.get("admin_key") or form.get("web_cleared"):
+        return ""
+    with _REVIEW_LOCK:
+        a = dict(load_approvals(registry, form_id).get(root) or {})
+    if not a:
+        return ""
+    st = a.get("status", "ok")
+    try:
+        r = client.set_reviews(form_id, form["admin_key"], [{"root": root, "entry_id": a.get("id") or root, "status": st,
+                                                            "note": a.get("note", ""), "by": a.get("name", "")}])
+    except FormsError as ex:
+        return f"웹에 알리지 못했습니다(이 PC 에는 남김 — 다음 가져오기 때 다시 알림): {ex}"
+    with _REVIEW_LOCK:                       # 알리는 사이에 같은 기록의 검수가 바뀌었으면 그대로 둔다
+        ap = load_approvals(registry, form_id)
+        cur = ap.get(root)
+        if isinstance(cur, dict) and cur.get("uat") == a.get("uat") and cur.get("status", "ok") == st:
+            if st == "":
+                ap.pop(root, None)
+            else:
+                cur["sat"] = str(r.get("at") or cur.get("uat") or "")
+            _save_approvals(registry, form_id, ap)
+    return ""
+
+
+def push_pending(registry: FormRegistry, client: CloudClient, form_id: str) -> set:
+    """웹에 알리지 못한 검수(오프라인·로그인 끊김)를 다시 알린다. 알린 기록(root)들."""
+    with _REVIEW_LOCK:
+        roots = [k for k, v in load_approvals(registry, form_id).items() if isinstance(v, dict) and not v.get("sat")]
+    done = set()
+    for root in roots:
+        if _push_review(registry, client, form_id, root):
+            break                            # 웹에 닿지 않음 — 다음에
+        done.add(root)
+    return done
+
+
+def _put(registry: FormRegistry, form_id: str, root: str, rec: dict) -> None:
+    with _REVIEW_LOCK:
+        ap = load_approvals(registry, form_id)
+        ap[root] = {**rec, "at": datetime.now().strftime("%Y-%m-%d %H:%M"), "uat": _utc()}
+        _save_approvals(registry, form_id, ap)
+
+
+def approve(registry: FormRegistry, form_id: str, entry_id: str, name: str, client: CloudClient | None = None) -> dict:
+    _form(registry, form_id)
+    name = " ".join(str(name or "").split())[:40]
+    if not name:
+        raise FormsError("승인자 이름을 적으세요.")
+    e = _current(registry, form_id, entry_id)
+    root = e.get("root") or e["id"]
+    _put(registry, form_id, root, {"status": "ok", "name": name, "hash": value_hash(e), "id": e["id"]})
+    warn = _push_review(registry, client, form_id, root)
+    out = approval_of(e, load_approvals(registry, form_id)) or {}
+    return {**out, "warn": warn} if warn else out
+
+
+def request_fix(registry: FormRegistry, form_id: str, entry_id: str, name: str, note: str, client: CloudClient | None = None) -> dict:
+    """보완 요청 — 조사자가 포털 '내 기록'에서 메모를 보고 고쳐 보내면 '보완해 보냄'(review_of)이 된다."""
+    _form(registry, form_id)
+    name = " ".join(str(name or "").split())[:40]
+    note = str(note or "").strip()[:500]
+    if not name:
+        raise FormsError("검토자 이름을 적으세요.")
+    if not note:
+        raise FormsError("무엇을 고쳐야 하는지 적어 주세요.")
+    e = _current(registry, form_id, entry_id)
+    root = e.get("root") or e["id"]
+    _put(registry, form_id, root, {"status": "fix", "name": name, "note": note, "hash": value_hash(e), "id": e["id"]})
+    warn = _push_review(registry, client, form_id, root)
+    return {**review_of(e, load_approvals(registry, form_id)), "warn": warn}
+
+
+def unapprove(registry: FormRegistry, form_id: str, entry_id: str, client: CloudClient | None = None) -> str:
+    """승인·보완 요청 지우기(검토 전으로). 웹에 알릴 때까지 '지움' 표시(status "")를 남긴다."""
     from core.forms import current_records
     cur, _ = current_records(registry.load_entries(form_id))
     e = next((x for x in cur if x.get("id") == entry_id), None)
-    ap = load_approvals(registry, form_id)
-    if e and ap.pop(e.get("root") or e["id"], None) is not None:
-        _atomic_write(_approvals_path(registry, form_id), json.dumps(ap, ensure_ascii=False, indent=1))
+    if not e:
+        return ""
+    root = e.get("root") or e["id"]
+    a = load_approvals(registry, form_id).get(root)
+    if not isinstance(a, dict) or a.get("status", "ok") == "":
+        return ""
+    form = registry.get(form_id) or {}
+    if client is None or not form.get("admin_key") or form.get("web_cleared"):   # 알릴 웹이 없음 — 바로 지운다
+        with _REVIEW_LOCK:
+            ap = load_approvals(registry, form_id)
+            ap.pop(root, None)
+            _save_approvals(registry, form_id, ap)
+        return ""
+    _put(registry, form_id, root, {"status": "", "id": e["id"]})
+    return _push_review(registry, client, form_id, root)
 
 
 def approval_of(e: dict, ap: dict) -> dict | None:
-    """현재 기록의 승인 — {name, at, valid}. 승인 뒤 값이 바뀌었으면 valid=False(승인 무효)."""
+    """현재 기록의 승인 — {name, at, valid}. 승인 뒤 값이 바뀌었으면 valid=False(승인 무효). 보완 요청은 승인이 아니다."""
     a = ap.get(e.get("root") or e.get("id"))
-    if not isinstance(a, dict):
+    if not isinstance(a, dict) or a.get("status", "ok") != "ok":
         return None
     return {"name": a.get("name", ""), "at": a.get("at", ""), "valid": a.get("hash") == value_hash(e)}
+
+
+REVIEW_KO = {"": "검토 전", "ok": "승인", "stale": "승인 뒤 고침", "fix": "보완 요청", "resub": "보완해 보냄"}
+
+
+def review_of(e: dict, ap: dict) -> dict:
+    """검수 상태 — state: ''(검토 전)·ok(승인)·stale(승인 뒤 고쳐 다시 검토)·fix(보완 요청, 조사자 차례)·resub(보완해 보냄, 검토 차례)."""
+    a = ap.get(e.get("root") or e.get("id"))
+    if not isinstance(a, dict) or a.get("status", "ok") == "":
+        return {"state": "", "label": REVIEW_KO[""]}
+    if a.get("status", "ok") == "ok":
+        same = a.get("hash") == value_hash(e) if a.get("hash") else a.get("id") == e.get("id")
+        st = "ok" if same else "stale"
+    else:                                   # 보완 요청 — 그 뒤에 다시 보냈으면(사진만 다시 찍어도) 검토 차례
+        st = "fix" if a.get("id") == e.get("id") else "resub"
+    return {"state": st, "label": REVIEW_KO[st], "name": a.get("name", ""), "at": a.get("at", ""), "note": a.get("note", "")}
+
+
+def merge_server_reviews(registry: FormRegistry, form_id: str, reviews: list, entries: list[dict], skip=()) -> int:
+    """웹의 검수(다른 관리자 PC 가 한 것 포함)를 이 PC 에 들인다. reviews 는 웹에 있는 검수 전부.
+
+    · 웹 쪽이 더 새로우면(웹 시각 > 이 PC 가 알린/적은 시각) 들인다 — 이 PC 에서 아직 알리지 못한 더 새 검수는 그대로.
+    · 웹에서 지워진 검수(다른 PC 가 취소)는 이 PC 도 지운다 — 이 PC 가 한 번 알린 것(sat 있음)만.
+    바뀐 수."""
+    if not isinstance(reviews, list):
+        return 0
+    from core.forms import current_records, local_time
+    cur, _ = current_records(entries)
+    by_id = {e.get("id"): e for e in cur}            # 현재 기록(앞 기록에서 물려받은 사진 칸 포함)으로 해시
+    n = 0
+    with _REVIEW_LOCK:
+        ap = load_approvals(registry, form_id)
+        seen = set()
+        for r in reviews:
+            if not isinstance(r, dict) or r.get("status") not in ("ok", "fix"):
+                continue
+            root, at = str(r.get("root") or ""), str(r.get("at") or "")
+            seen.add(root)
+            if root in skip:                  # 방금 이 PC 가 알린 것 — 받은 목록은 그 전 것
+                continue
+            mine = ap.get(root)
+            if isinstance(mine, dict) and str(mine.get("sat") or mine.get("uat") or "") >= at:
+                continue
+            e = by_id.get(str(r.get("entry_id") or ""))
+            ap[root] = {"status": r["status"], "name": str(r.get("by") or ""), "note": str(r.get("note") or ""),
+                        "at": local_time(at), "hash": value_hash(e) if e else "", "id": str(r.get("entry_id") or ""), "sat": at, "uat": at}
+            n += 1
+        for root in [k for k, v in ap.items() if isinstance(v, dict) and v.get("sat") and k not in seen and v.get("status", "ok") != ""]:
+            ap.pop(root)
+            n += 1
+        if n:
+            _save_approvals(registry, form_id, ap)
+    return n
 
 
 # ------------------------------------------------------------------ 칸별 출처(증빙판 PDF)

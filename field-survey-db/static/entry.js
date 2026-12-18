@@ -513,7 +513,7 @@ function renderList() {
   FORMS.forEach((f) => {
     const li = document.createElement("li"); li.className = "tpl-item" + (f.id === SELECTED ? " on" : "");
     li.innerHTML = `<span class="tpl-name">📲 ${esc(f.title)}</span>
-      <span class="tpl-sub">${esc(f.template)} · ${esc((f.created || "").slice(0, 10))} · ${f.count || 0}건</span>
+      <span class="tpl-sub">${esc(f.template)} · ${esc((f.created || "").slice(0, 10))} · ${f.count || 0}건${f.project ? ` · 📁 ${esc(f.project_title || "프로젝트")}${String(f.imported || "") ? " (받아 옴)" : ""}` : ""}</span>
       <span class="form-state ${f.web_cleared ? "cleared" : (f.closed ? "closed" : "")}">${f.web_cleared ? "웹에서 비움 · PC 보관" : (f.closed ? "입력 닫힘" : "입력 열림")}</span>
       <button class="tpl-load" data-id="${esc(f.id)}">${f.id === SELECTED ? "보는 중" : "선택"}</button>`;
     li.querySelector(".tpl-load").addEventListener("click", () => selectForm(f.id));
@@ -834,16 +834,24 @@ $("svTable").addEventListener("click", async (e) => {
 $("entryTable").addEventListener("click", async (e) => {      // 확인자 승인 · 취소
   const b = e.target.closest("[data-approve]"); if (!b) return;
   const f = current(); if (!f) return;
-  const un = b.dataset.un === "1";
-  let name = "";
+  const un = b.dataset.un === "1", fix = b.dataset.fix === "1";
+  let name = "", note = "";
   if (!un) {
     try { name = localStorage.getItem("autodata_approver") || ""; } catch (err) {}
-    name = prompt("승인자 이름 — 현장조사표 PDF·엑셀의 확인자 칸에 들어갑니다. 승인 뒤 값이 바뀌면 승인이 무효가 됩니다.", name);
-    if (!name) return;
+    if (fix) {
+      note = prompt("조사자에게 알릴 보완 내용 (예: 사진이 흐립니다 — 다시 찍어 주세요)"); if (!note) return;
+      if (!name) { name = prompt("검토자 이름", name); if (!name) return; }
+    } else {
+      name = prompt("승인자 이름 — 현장조사표 PDF·엑셀의 확인자 칸에 들어갑니다. 승인 뒤 값이 바뀌면 승인이 무효가 됩니다.", name);
+      if (!name) return;
+    }
     try { localStorage.setItem("autodata_approver", name); } catch (err) {}
   }
-  try { await api(`/api/forms/${f.id}/approve`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ entry: b.dataset.approve, name, unapprove: un }) }); refreshEntries(false); }
-  catch (err) { alert(err.message); }
+  try {
+    const r = await api(`/api/forms/${f.id}/approve`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ entry: b.dataset.approve, name, note, fix, unapprove: un }) });
+    if (r.warn) alert(r.warn);
+    refreshEntries(false);
+  } catch (err) { alert(err.message); }
 });
 
 // ---- 종이 원본 대조 · 옮겨 적기(core/sheets.py)
@@ -984,6 +992,294 @@ $("deleteBtn").addEventListener("click", async () => {
   } catch (e) { alert(e.message); } finally { hideOverlay(); }
 });
 
+// ---- 조사 프로젝트 · 계정(core/projects.py) — 관리자·부관리자·조사자, 프로젝트 양식, 다른 PC 로 양식 받아 오기
+let PROJECTS = [], PSEL = "", PDATA = null;
+function pmsg(t, err) { const m = $("projMsg"); m.textContent = t || ""; m.style.color = err ? "#b42323" : ""; }
+async function papi(url, opts) {
+  const o = Object.assign({}, opts || {});
+  if (o.json !== undefined) { o.method = o.method || "POST"; o.headers = { "content-type": "application/json" }; o.body = JSON.stringify(o.json); delete o.json; }
+  return api(url, o);
+}
+async function loadProjects(sel) {
+  try { PROJECTS = (await api("/api/projects")).projects || []; } catch (e) { PROJECTS = []; }
+  if (sel !== undefined) PSEL = sel;
+  if (PSEL && !PROJECTS.some((p) => p.id === PSEL)) PSEL = "";
+  const host = $("projPick");
+  host.innerHTML = PROJECTS.map((p) => `<button class="mini-btn${p.id === PSEL ? " on" : ""}" type="button" data-pid="${esc(p.id)}">📁 ${esc(p.title || p.id)} <span class="badge role-${esc(p.role)}">${p.role === "owner" ? "만든 사람" : (p.role === "admin" ? "부관리자" : esc(p.role))}</span></button>`).join("")
+    + `<button class="mini-btn" type="button" data-pid="+">＋ 프로젝트 만들기 · 로그인</button>`;
+  host.querySelectorAll("[data-pid]").forEach((b) => b.addEventListener("click", () => {
+    const id = b.dataset.pid;
+    if (id === "+") { PSEL = ""; $("projNew").hidden = !$("projNew").hidden; $("projView").hidden = true; loadProjects(); return; }
+    $("projNew").hidden = true; showProject(id);
+  }));
+  $("projPill").textContent = PROJECTS.length ? `${PROJECTS.length}개` : "선택";
+  if (!PROJECTS.length) $("projView").hidden = true;
+}
+async function showProject(pid) {
+  PSEL = pid; await loadProjects();
+  const v = $("projView"), same = PDATA && PDATA.project && PDATA.project.id === pid;
+  v.hidden = false;
+  if (!same) { v.innerHTML = `<p class="muted">프로젝트 정보를 받는 중…</p>`; pmsg(""); }   // 같은 프로젝트를 새로 고칠 때는 화면을 그대로 두고 바꾼다
+  try { PDATA = await api(`/api/projects/${pid}`); }
+  catch (e) {
+    v.innerHTML = `<p class="muted" style="color:#b42323">${esc(e.message)}</p><div class="pj-row"><button class="mini-btn danger" type="button" id="pjForget">이 PC 에서 로그아웃</button></div>`;
+    $("pjForget").onclick = () => pjLogout(pid); return;
+  }
+  renderProject();
+}
+function pjTime(iso) {                     // 서버 시각(UTC) → 이 PC 시각 'YYYY-MM-DD HH:MM'
+  const d = iso ? new Date(iso) : null;
+  if (!d || isNaN(d)) return "";
+  return `${ymd(d)} ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+}
+function roleBadge(m) {
+  return `<span class="badge role-${esc(m.role)}">${esc(m.role_ko || m.role)}</span>` + (m.status !== "active" ? ` <span class="badge st-off">중지</span>` : "")
+    + (m.locked ? ` <span class="badge st-off" title="이름·비밀번호를 여러 번 틀려 잠시 로그인할 수 없습니다">잠김</span>` : "");
+}
+function renderProject() {
+  const d = PDATA, me = d.me, owner = me.role === "owner", st = d.settings || {};
+  const pid = d.project.id;
+  const mem = (d.members || []).map((m) => {
+    const can = m.role !== "owner" && m.id !== me.id && (owner || m.role === "surveyor");
+    const unlock = m.locked && (can || (owner && m.role === "owner")) ? `<button class="ap-btn" data-m="${esc(m.id)}" data-a="unlock">잠금 풀기</button> ` : "";
+    const sv = m.role === "surveyor", act = m.status === "active";
+    const xfer = owner && m.role === "admin" && act ? ` <button class="ap-btn" data-m="${esc(m.id)}" data-a="transfer" title="만든 사람의 권한을 이 부관리자에게 넘기고, 나는 부관리자가 됩니다">만든 사람 넘기기</button>` : "";
+    const acts = unlock + (can && sv ? `<button class="ap-btn" data-m="${esc(m.id)}" data-a="assign">배정</button> ` : "")
+      + (can ? `<button class="ap-btn" data-m="${esc(m.id)}" data-a="org" title="조사표의 소속·자격번호 칸에 자동으로 들어갑니다">소속·자격</button> ` : "") + (!can ? "" : [
+      m.status === "active" ? `<button class="ap-btn" data-m="${esc(m.id)}" data-a="off">중지</button>` : `<button class="ap-btn" data-m="${esc(m.id)}" data-a="on">다시 허용</button>`,
+      `<button class="ap-btn" data-m="${esc(m.id)}" data-a="pin" title="새로 정하면 그 사람의 기기 로그인이 모두 끊깁니다(잃어버린 휴대전화)">${m.role === "surveyor" ? "PIN" : "비밀번호"} 새로 정하기</button>`,
+      owner && m.role === "surveyor" ? `<button class="ap-btn" data-m="${esc(m.id)}" data-a="admin">부관리자로</button>` : "",
+      owner && m.role === "admin" ? `<button class="ap-btn" data-m="${esc(m.id)}" data-a="surveyor">조사자로</button>` : "",
+    ].join(" ")) + xfer;
+    const a = m.assign || {};
+    const asg = [a.zones, a.from || a.to ? `${a.from || "…"}~${a.to || "…"}` : "", a.note].filter(Boolean).map(esc).join(" · ");
+    return `<tr data-row="${esc(m.id)}"><td><b>${esc(m.name)}</b>${m.org ? `<div class="muted" style="font-size:12px">${esc(m.org)}${m.license ? " · " + esc(m.license) : ""}</div>` : ""}</td><td>${roleBadge(m)}${m.must_change ? ` <span class="badge late" title="관리자가 정해 준 처음 PIN 을 아직 바꾸지 않았습니다">처음 PIN</span>` : ""}</td><td style="font-size:12px">${asg || (sv ? '<span class="muted">-</span>' : "")}</td><td>${esc(pjTime(m.created).slice(0, 10))}</td><td>${esc(pjTime(m.last_login))}</td><td>${acts}</td></tr>`;
+  }).join("");
+  const forms = (d.forms || []).map((f) => `<tr><td>📲 ${esc(f.title)}</td><td>${f.here ? (f.copy ? "받아 옴(이 PC)" : "이 PC 에서 만듦") : "<span class='muted'>다른 PC</span>"}</td>
+      <td>${f.here ? `<button class="ap-btn" data-f="${esc(f.id)}" data-a="sel">보기</button>` : `<button class="ap-btn" data-f="${esc(f.id)}" data-a="import">이 PC 로 받아 오기</button>`}
+      ${f.here && !f.copy ? ` <button class="ap-btn" data-f="${esc(f.id)}" data-a="remove">프로젝트에서 빼기</button>` : ""}</td></tr>`).join("");
+  const addable = (d.addable || []).map((f) => `<option value="${esc(f.id)}">${esc(f.title)}</option>`).join("");
+  $("projView").innerHTML = `
+    <div class="pj-box">
+      <div class="pj-row"><b style="font-size:15px">📁 ${esc(st.title || d.project.title)}</b> · 나: <b>${esc(me.name)}</b> ${roleBadge(me)}
+        <span style="flex:1"></span><button class="mini-btn" type="button" id="pjRefresh">🔄</button><button class="mini-btn" type="button" id="pjPwBtn">비밀번호 바꾸기</button><button class="mini-btn" type="button" id="pjOut">이 PC 에서 로그아웃</button>${owner ? `<button class="mini-btn danger" type="button" id="pjDel">프로젝트 지우기</button>` : ""}</div>
+      <div class="share-box" style="margin-top:6px">
+        ${d.join_url ? `<img class="pj-qr" src="/api/projects/${esc(pid)}/qr.svg?t=${Date.now()}" alt="조사자 가입 QR" />` : ""}
+        <div class="share-text">
+          <div class="share-title">조사자 가입 링크</div>
+          <div class="share-link-row"><input readonly id="pjJoinUrl" value="${esc(d.join_url || "")}" /><button class="mini-btn" type="button" id="pjCopy">📋 복사</button></div>
+          <p class="muted" style="margin:6px 0">조사자는 이 링크(또는 QR)에서 이름과 PIN(숫자 4~8자리)으로 가입하고, 다음부터는 <b>${esc(d.portal)}</b> 에서 로그인합니다.</p>
+          <div class="pj-row">
+            <label class="chk-row"><input type="checkbox" id="pjOpen" ${st.join_open ? "checked" : ""}/> 가입 받기</label>
+            <label class="chk-row" title="켜면 프로젝트 양식은 로그인한 회원만 보낼 수 있습니다(공유 링크만 가진 사람은 못 보냄)"><input type="checkbox" id="pjOnly" ${st.members_only ? "checked" : ""}/> 회원만 보내기</label>
+            <button class="mini-btn" type="button" id="pjRotate" title="예전 가입 링크로는 더 가입할 수 없게 새 링크를 만듭니다(이미 가입한 사람은 그대로)">가입 링크 새로 만들기</button>
+          </div>
+        </div>
+      </div>
+      <h3 style="margin:12px 0 2px;font-size:14px">운영</h3>
+      <div class="pj-row"><b>조사 기간</b><input type="date" id="pjStart" value="${esc(st.start || "")}" /> ~ <input type="date" id="pjEnd" value="${esc(st.end || "")}" />
+        <b style="margin-left:8px">목표</b><input type="number" id="pjGoal" min="0" step="1" style="width:90px" value="${st.goal ? esc(String(st.goal)) : ""}" placeholder="건" /> 건
+        <button class="mini-btn" type="button" id="pjPlanSave">저장</button>${st.ended ? ` <span class="badge st-off">기간 끝 — 입력 닫힘</span>` : ""}</div>
+      <p class="muted" style="margin:0 0 4px">끝나는 날이 지나면(다음 날 0시) 프로젝트 양식의 입력을 자동으로 닫습니다 — 닫기 전에 써 둔 기록은 7일 더 받습니다. 목표는 진행 현황의 달성률에 씁니다.</p>
+      <div class="pj-row" style="align-items:flex-start"><b>공지</b><textarea id="pjNotice" rows="2" maxlength="1000" style="flex:1;min-width:260px;padding:6px 8px;border:1px solid #d8dfd0;border-radius:8px;font:inherit;font-size:13px" placeholder="조사자 포털과 입력 화면 위에 보입니다 (예: 12일은 비 예보로 조사 쉼)">${esc(st.notice || "")}</textarea>
+        <button class="mini-btn" type="button" id="pjNoticeSave">공지 올리기</button>${st.notice ? `<button class="mini-btn" type="button" id="pjNoticeDel">내리기</button>` : ""}</div>
+      <div class="pj-row"><button class="mini-btn" type="button" id="pjDash">📊 진행 현황</button><button class="mini-btn" type="button" id="pjReport">📥 실적표 엑셀</button><button class="mini-btn" type="button" id="pjAudit">📜 활동 기록</button>
+        <span class="muted">진행 현황·실적표는 이 PC 에 받아 둔 프로젝트 양식의 기록으로 셉니다.</span></div>
+      <div id="pjDashOut"></div>
+      <h3 style="margin:12px 0 2px;font-size:14px">프로젝트 양식</h3>
+      ${forms ? `<table class="pj-tbl"><tr><th>양식</th><th>이 PC</th><th></th></tr>${forms}</table>` : `<p class="muted">아직 넣은 양식이 없습니다.</p>`}
+      <div class="pj-row">${addable ? `<select id="pjAddSel">${addable}</select><button class="mini-btn" type="button" id="pjAdd">＋ 프로젝트에 넣기</button><span class="muted">조사자 포털에 나타나고, 템플릿·조사표 PDF 도 프로젝트에 맡겨 다른 관리자 PC 가 받아 갑니다.</span>` : `<span class="muted">넣을 수 있는 양식이 없습니다(이 PC 에서 같은 서버에 만든, 다른 프로젝트에 없는 양식만).</span>`}</div>
+      <h3 style="margin:12px 0 2px;font-size:14px">회원 ${(d.members || []).length}명</h3>
+      <table class="pj-tbl" id="pjMemTbl"><tr><th>이름</th><th>역할</th><th>배정(구역·기간·메모)</th><th>가입</th><th>마지막 로그인</th><th></th></tr>${mem}</table>
+      <div class="pj-row"><label class="mini-btn" style="cursor:pointer">📄 명단으로 조사자 한꺼번에 등록<input type="file" id="pjRoster" accept=".xlsx,.xlsm,.csv" hidden /></label>
+        <span class="muted">엑셀·CSV 첫 줄에 <b>이름 · 소속 · 자격번호</b> — 계정마다 처음 PIN(6자리)을 만들어 줍니다.</span></div>
+      <div id="pjBulkOut"></div>
+      ${owner ? `<div class="pj-row"><button class="mini-btn" type="button" id="pjInvite">부관리자 초대 코드 만들기</button><span class="muted" id="pjInviteOut">다른 PC 의 담당자에게 프로젝트 주소와 초대 코드(7일, 한 번)를 주면, 그 PC 의 도우미에서 ‘프로젝트에 로그인’으로 들어옵니다.</span></div>` : ""}
+    </div>`;
+  const reload = () => showProject(pid);
+  $("pjRefresh").onclick = reload;
+  $("pjCopy").onclick = () => { navigator.clipboard.writeText($("pjJoinUrl").value).then(() => pmsg("가입 링크를 복사했습니다.")); };
+  $("pjOut").onclick = () => pjLogout(pid);
+  $("pjPwBtn").onclick = async () => {
+    const old = prompt("지금 비밀번호"); if (!old) return;
+    const nw = prompt("새 비밀번호(8자 이상)"); if (!nw) return;
+    try { await papi(`/api/projects/${pid}/secret`, { json: { old, new: nw } }); pmsg("비밀번호를 바꿨습니다."); } catch (e) { pmsg(e.message, true); }
+  };
+  if ($("pjDel")) $("pjDel").onclick = async () => {
+    if (!confirm("프로젝트를 지울까요? 회원 계정과 로그인이 모두 사라집니다(양식과 받은 기록은 그대로). 되돌릴 수 없습니다.")) return;
+    try { await api(`/api/projects/${pid}`, { method: "DELETE" }); pmsg("프로젝트를 지웠습니다."); PSEL = ""; $("projView").hidden = true; loadProjects(); loadForms(SELECTED); } catch (e) { pmsg(e.message, true); }
+  };
+  const setting = async (ch, okMsg) => {
+    try { const r = await papi(`/api/projects/${pid}/settings`, { json: ch }); pmsg(okMsg + (r.failed && r.failed.length ? ` (양식 ${r.failed.length}개에는 알리지 못함 — 다시 눌러 주세요)` : "")); reload(); }
+    catch (e) { pmsg(e.message, true); }
+  };
+  $("pjOpen").onchange = (e) => setting({ join_open: e.target.checked }, e.target.checked ? "가입을 받습니다." : "가입을 닫았습니다(가입한 사람은 계속 로그인).");
+  $("pjOnly").onchange = (e) => setting({ members_only: e.target.checked }, e.target.checked ? "이제 로그인한 회원만 보낼 수 있습니다." : "공유 링크만 있어도 보낼 수 있습니다.");
+  $("pjRotate").onclick = () => { if (confirm("가입 링크를 새로 만들까요? 예전 링크(QR)로는 더 가입할 수 없습니다.")) setting({ rotate_join: true }, "가입 링크를 새로 만들었습니다."); };
+  if ($("pjAdd")) $("pjAdd").onclick = async () => {
+    showOverlay("프로젝트에 양식을 넣는 중…");
+    try { const r = await papi(`/api/projects/${pid}/forms`, { json: { form_id: $("pjAddSel").value } }); pmsg(`양식을 넣었습니다${r.files && r.files.length ? " — 템플릿·조사표도 맡겼습니다" : ""}.`); reload(); loadForms(SELECTED); }
+    catch (e) { pmsg(e.message, true); } finally { hideOverlay(); }
+  };
+  if ($("pjInvite")) $("pjInvite").onclick = async () => {
+    try {
+      const r = await papi(`/api/projects/${pid}/invite`, { method: "POST" });
+      const out = $("pjInviteOut") || $("projMsg");
+      out.innerHTML = `프로젝트 주소 <b>${esc(r.url)}</b> · 초대 코드 <b style="font-size:15px;letter-spacing:1px">${esc(r.code)}</b> (${esc(pjTime(r.expires).slice(0, 10))} 까지, 한 번만) — 이 화면을 닫으면 다시 볼 수 없습니다.`;
+    } catch (e) { pmsg(e.message, true); }
+  };
+  $("pjPlanSave").onclick = () => {
+    const end = $("pjEnd").value, today = new Date().toISOString().slice(0, 10);
+    if (end && end < today && !confirm("끝나는 날이 이미 지났습니다 — 저장하면 프로젝트 양식의 입력이 바로 닫힙니다. 계속할까요?")) return;
+    setting({ start: $("pjStart").value, end, goal: Number($("pjGoal").value || 0) }, "조사 기간·목표를 저장했습니다.");
+  };
+  $("pjNoticeSave").onclick = () => { if ($("pjNotice").value.trim()) setting({ notice: $("pjNotice").value }, "공지를 올렸습니다 — 조사자 포털과 입력 화면에 보입니다."); else pmsg("공지 내용을 적으세요.", true); };
+  if ($("pjNoticeDel")) $("pjNoticeDel").onclick = () => setting({ notice: "" }, "공지를 내렸습니다.");
+  $("pjDash").onclick = () => pjDashboard(pid, true);
+  $("pjReport").onclick = (e) => download(`/api/projects/${pid}/report.xlsx`, e.currentTarget);
+  $("pjAudit").onclick = () => pjAudit(pid, 0);
+  $("pjRoster").onchange = (e) => pjRoster(pid, e.target);
+  $("projView").querySelectorAll("[data-m]").forEach((b) => b.addEventListener("click", async () => {
+    const mid = b.dataset.m, a = b.dataset.a; let ch;
+    const m = (d.members || []).find((x) => x.id === mid) || {};
+    if (a === "assign" || a === "org") { pjEditRow(pid, m, a, b.closest("tr")); return; }
+    if (a === "transfer") {
+      if (!confirm(`만든 사람의 권한을 ${m.name} 님에게 넘길까요?\n넘기면 나는 부관리자가 되고, 되돌리려면 그 사람이 다시 넘겨 줘야 합니다.`)) return;
+      try { await papi(`/api/projects/${pid}/transfer`, { json: { member_id: mid } }); pmsg(`${m.name} 님이 이제 만든 사람입니다.`); reload(); } catch (e) { pmsg(e.message, true); }
+      return;
+    }
+    if (a === "off") { if (!confirm("이 회원을 중지할까요? 바로 로그아웃되고 더 보낼 수 없습니다(보낸 기록은 그대로).")) return; ch = { status: "suspended" }; }
+    else if (a === "on") ch = { status: "active" };
+    else if (a === "unlock") ch = { unlock: true };
+    else if (a === "pin") { const s = prompt("새 PIN(조사자: 숫자 4~8자리) 또는 비밀번호(부관리자: 8자 이상) — 본인에게 따로 알려 주세요"); if (!s) return; ch = { secret: s }; }
+    else { const s = prompt(`역할을 바꾸면 새 ${a === "admin" ? "비밀번호(8자 이상)" : "PIN(숫자 4~8자리)"}가 필요합니다 — 본인에게 따로 알려 주세요`); if (!s) return; ch = { role: a, secret: s }; }
+    try { await papi(`/api/projects/${pid}/members/${mid}`, { json: ch }); pmsg("바꿨습니다."); reload(); } catch (e) { pmsg(e.message, true); }
+  }));
+  $("projView").querySelectorAll("[data-f]").forEach((b) => b.addEventListener("click", async () => {
+    const fid = b.dataset.f, a = b.dataset.a;
+    if (a === "sel") { selectForm(fid); $("formDetail").scrollIntoView({ behavior: "smooth", block: "start" }); return; }
+    if (a === "remove") {
+      if (!confirm("이 양식을 프로젝트에서 뺄까요? 조사자 포털에서 사라지고, 다른 관리자 PC 는 더 가져갈 수 없습니다(양식·기록은 그대로).")) return;
+      try { await api(`/api/projects/${pid}/forms/${fid}`, { method: "DELETE" }); pmsg("프로젝트에서 뺐습니다."); reload(); loadForms(SELECTED); } catch (e) { pmsg(e.message, true); }
+      return;
+    }
+    showOverlay("양식을 이 PC 로 받아 오는 중…");
+    try { await papi(`/api/projects/${pid}/import/${fid}`, { method: "POST" }); pmsg("받아 왔습니다 — ‘2. 만든 양식’에서 고르면 기록을 가져옵니다."); await loadForms(fid); reload(); }
+    catch (e) { pmsg(e.message, true); } finally { hideOverlay(); }
+  }));
+}
+function pjEditRow(pid, m, kind, tr) {
+  const old = document.querySelector("#pjMemTbl tr.pj-edit"); if (old) old.remove();
+  const a = m.assign || {};
+  const body = kind === "assign"
+    ? `<b>${esc(m.name)}</b> 배정 — 구역 <input id="peZones" size="22" maxlength="200" placeholder="예: A1, A2 (쉼표로)" value="${esc(a.zones || "")}" />
+       기간 <input type="date" id="peFrom" value="${esc(a.from || "")}" /> ~ <input type="date" id="peTo" value="${esc(a.to || "")}" />
+       메모 <input id="peNote" size="20" maxlength="200" value="${esc(a.note || "")}" />`
+    : `<b>${esc(m.name)}</b> — 소속 <input id="peOrg" size="20" maxlength="60" value="${esc(m.org || "")}" /> 자격번호 <input id="peLic" size="16" maxlength="40" value="${esc(m.license || "")}" />
+       <span class="muted">조사자가 보낸 기록의 소속·자격번호 칸을 이 값으로 채우고 잠급니다.</span>`;
+  tr.insertAdjacentHTML("afterend", `<tr class="pj-edit"><td colspan="6"><div class="pj-row">${body}<button class="mini-btn" type="button" id="peSave">저장</button>${kind === "assign" && (a.zones || a.from || a.to || a.note) ? `<button class="mini-btn" type="button" id="peClear">배정 지우기</button>` : ""}<button class="mini-btn" type="button" id="peCancel">닫기</button></div></td></tr>`);
+  const save = async (ch) => {
+    try { await papi(`/api/projects/${pid}/members/${m.id}`, { json: ch }); pmsg("바꿨습니다."); showProject(pid); } catch (e) { pmsg(e.message, true); }
+  };
+  $("peCancel").onclick = () => document.querySelector("#pjMemTbl tr.pj-edit").remove();
+  if ($("peClear")) $("peClear").onclick = () => save({ assign: null });
+  $("peSave").onclick = () => save(kind === "assign"
+    ? { assign: { zones: $("peZones").value, from: $("peFrom").value, to: $("peTo").value, note: $("peNote").value } }
+    : { org: $("peOrg").value, license: $("peLic").value });
+}
+async function pjRoster(pid, input) {
+  const f = input.files && input.files[0]; input.value = ""; if (!f) return;
+  const out = $("pjBulkOut");
+  const fd = new FormData(); fd.append("file", f);
+  let list;
+  try { list = (await api(`/api/projects/${pid}/roster`, { method: "POST", body: fd })).members; } catch (e) { pmsg(e.message, true); return; }
+  out.innerHTML = `<div class="pj-box"><b>${esc(f.name)}</b> — ${list.length}명
+    <table class="pj-tbl"><tr><th>이름</th><th>소속</th><th>자격번호</th></tr>${list.slice(0, 300).map((r) => `<tr><td>${esc(r.name)}</td><td>${esc(r.org)}</td><td>${esc(r.license)}</td></tr>`).join("")}</table>
+    <div class="pj-row"><button class="mini-btn" type="button" id="pjBulkGo">${list.length}명 등록</button><button class="mini-btn" type="button" id="pjBulkNo">취소</button><span class="muted">이미 있는 이름은 건너뜁니다.</span></div></div>`;
+  $("pjBulkNo").onclick = () => { out.innerHTML = ""; };
+  $("pjBulkGo").onclick = async () => {
+    showOverlay(`조사자 ${list.length}명을 등록하는 중…`);
+    let r;
+    try { r = await papi(`/api/projects/${pid}/members/bulk`, { json: { members: list } }); } catch (e) { pmsg(e.message, true); return; } finally { hideOverlay(); }
+    const rows = r.created || [];
+    out.innerHTML = `<div class="pj-box"><b>등록 ${rows.length}명</b>${(r.skipped || []).length ? ` · 건너뜀 ${r.skipped.length}명` : ""} — <b style="color:#b42323">처음 PIN 은 지금만 볼 수 있습니다.</b> 표를 받아 두고 한 사람씩 알려 주세요(처음 로그인하면 PIN 을 바꾸라고 안내합니다).
+      <table class="pj-tbl"><tr><th>이름</th><th>소속</th><th>자격번호</th><th>처음 PIN</th></tr>${rows.map((x) => `<tr><td>${esc(x.name)}</td><td>${esc(x.org)}</td><td>${esc(x.license)}</td><td><b style="letter-spacing:1px">${esc(x.pin)}</b></td></tr>`).join("")}</table>
+      ${(r.skipped || []).length ? `<p class="muted">건너뜀: ${r.skipped.map((x) => esc(x.name) + "(" + esc(x.reason) + ")").join(", ")}</p>` : ""}
+      <div class="pj-row"><button class="mini-btn" type="button" id="pjPinCsv">📥 PIN 표 받기(CSV)</button><button class="mini-btn" type="button" id="pjBulkDone">다 받았음 — 닫기</button><span class="muted">로그인 주소: ${esc(r.portal)}</span></div></div>`;
+    $("pjPinCsv").onclick = () => {
+      const q = (v) => { let t = String(v ?? ""); if (/^[=+\-@\t\r]/.test(t)) t = "'" + t; return '"' + t.replace(/"/g, '""') + '"'; };   // 수식으로 읽히지 않게
+      const csv = "\ufeff" + [["이름", "소속", "자격번호", "처음 PIN", "로그인 주소"]].concat(rows.map((x) => [x.name, x.org, x.license, x.pin, r.portal])).map((l) => l.map(q).join(",")).join("\r\n");
+      const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" })); a.download = "조사자_처음PIN.csv"; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+    };
+    $("pjBulkDone").onclick = () => { if (confirm("닫으면 처음 PIN 을 다시 볼 수 없습니다(잊은 사람은 ‘PIN 새로 정하기’). 닫을까요?")) { out.innerHTML = ""; showProject(pid); } };
+  };
+}
+const RV_KO = { ok: "승인", fix: "보완 요청", resub: "보완해 보냄", stale: "승인 뒤 고침", wait: "검토 전" };
+async function pjDashboard(pid, sync) {
+  const out = $("pjDashOut");
+  showOverlay(sync ? "새 기록을 가져와 진행 현황을 세는 중…" : "진행 현황을 세는 중…");
+  let d;
+  try { d = await api(`/api/projects/${pid}/dashboard?sync=${sync ? 1 : 0}`); } catch (e) { pmsg(e.message, true); return; } finally { hideOverlay(); }
+  const t = d.totals, maxDay = Math.max(1, ...d.days.map((x) => x.n));
+  const tile = (n, l, c) => `<div class="pj-tile"${c ? ` style="color:${c}"` : ""}><b>${n}</b><span>${l}</span></div>`;
+  const pct = d.rate == null ? "" : `<div class="pj-row"><b>목표 ${d.goal}건 대비 ${d.rate}%</b><div class="pj-bar"><i style="width:${Math.min(100, d.rate)}%"></i></div></div>`;
+  out.innerHTML = `<div class="pj-box">
+    <div class="pj-row"><b>📊 진행 현황</b>${d.start || d.end ? ` · 기간 ${esc(d.start || "…")} ~ ${esc(d.end || "…")}` : ""} · 이 PC 의 양식 ${d.forms_here}개<span style="flex:1"></span><button class="mini-btn" type="button" id="pjDashClose">닫기</button></div>
+    ${d.missing.length ? `<p class="muted">⚠ 이 PC 에 없는 양식은 세지 않았습니다: ${d.missing.map(esc).join(", ")} — ‘이 PC 로 받아 오기’ 하세요.</p>` : ""}
+    ${d.sync_err.length ? `<p class="muted">⚠ 가져오지 못함: ${d.sync_err.map(esc).join(" / ")}</p>` : ""}
+    <div class="pj-tiles">${tile(t.records, "기록")}${tile(t.photos, "사진")}${tile(t.ok, "승인", "#087f5b")}${tile(t.wait + t.stale + t.resub, "검토 기다림", "#1f5fae")}${tile(t.fix, "보완 요청(조사자 차례)", "#b42323")}</div>
+    ${pct}
+    <h4 class="pj-h4">조사자별</h4>
+    <table class="pj-tbl"><tr><th>이름</th><th>소속</th><th>조사 일수</th><th>기록</th><th>사진</th><th>승인</th><th>보완 요청</th><th>마지막 기록</th><th>마지막 로그인</th><th>배정 중 남은 구역</th></tr>
+    ${d.people.map((p) => `<tr${p.records ? "" : ' style="color:#868e96"'}><td><b>${esc(p.name)}</b> <span class="muted" style="font-size:11px">${esc(p.role || "")}</span></td><td>${esc(p.org || "")}</td><td>${p.days}</td><td><b>${p.records}</b></td><td>${p.photos}</td><td>${p.ok}</td><td>${p.fix ? `<b style="color:#b42323">${p.fix}</b>` : 0}${p.resub ? ` · 보냄 ${p.resub}` : ""}</td><td>${esc(p.last || "-")}</td><td>${esc(pjTime(p.last_login) || "-")}</td><td>${p.assign_left.length ? p.assign_left.map(esc).join(", ") : (p.assign && p.assign.zones ? "✓" : "")}</td></tr>`).join("")}</table>
+    <h4 class="pj-h4">날짜별</h4>
+    ${d.days.length ? `<div class="pj-days">${d.days.map((x) => `<div title="${esc(x.day)} ${x.n}건"><i style="height:${Math.round(x.n * 60 / maxDay)}px"></i><span>${esc(x.day.slice(5))}</span><b>${x.n}</b></div>`).join("")}</div>` : `<p class="muted">아직 기록이 없습니다.</p>`}
+    <h4 class="pj-h4">조사구역별</h4>
+    ${d.zones.length ? `<div class="pj-row">${d.zones.map((z) => `<span class="badge ${z.n ? "ok" : "bad"}" title="${z.n ? z.n + "건" : "아직 기록이 없습니다"}">${esc(z.name)} ${z.n}</span>`).join(" ")}</div>
+      ${d.uncovered.length ? `<p style="color:#b42323;margin:4px 0">아직 기록이 없는 구역 ${d.uncovered.length}곳: ${d.uncovered.map(esc).join(", ")}</p>` : `<p class="muted">모든 구역에 기록이 있습니다.</p>`}`
+      : `<p class="muted">조사구역 칸이 있는 양식에 조사구역 파일을 올리면(‘현장 맥락’) 구역별로 셉니다.</p>`}
+  </div>`;
+  $("pjDashClose").onclick = () => { out.innerHTML = ""; };
+}
+async function pjAudit(pid, before) {
+  const out = $("pjDashOut");
+  let d;
+  try { d = await api(`/api/projects/${pid}/audit${before ? "?before=" + before : ""}`); } catch (e) { pmsg(e.message, true); return; }
+  const rows = (d.items || []).map((x) => `<tr><td style="white-space:nowrap">${esc(pjTime(x.at))}</td><td>${esc(x.actor)}</td><td><b>${esc(x.action)}</b></td><td>${esc(x.target || "")}</td><td>${esc(x.detail || "")}</td></tr>`).join("");
+  const last = (d.items || []).length ? d.items[d.items.length - 1].seq : 0;
+  if (before && $("pjAuditTbl")) { $("pjAuditTbl").insertAdjacentHTML("beforeend", rows); }
+  else out.innerHTML = `<div class="pj-box"><div class="pj-row"><b>📜 활동 기록</b><span class="muted">가입·중지·역할·PIN·배정·양식·설정·권한 넘기기를 누가 언제 했는지(최근 순)</span><span style="flex:1"></span><button class="mini-btn" type="button" id="pjDashClose">닫기</button></div>
+    <table class="pj-tbl" id="pjAuditTbl"><tr><th>시각</th><th>누가</th><th>무엇을</th><th>대상</th><th>내용</th></tr>${rows || `<tr><td colspan="5" class="muted">아직 기록이 없습니다.</td></tr>`}</table>
+    <div class="pj-row" id="pjAuditMoreRow"></div></div>`;
+  $("pjDashClose").onclick = () => { out.innerHTML = ""; };
+  $("pjAuditMoreRow").innerHTML = (d.items || []).length >= 100 ? `<button class="mini-btn" type="button" id="pjAuditMore">더 보기</button>` : "";
+  if ($("pjAuditMore")) $("pjAuditMore").onclick = () => pjAudit(pid, last);
+}
+async function pjLogout(pid) {
+  if (!confirm("이 PC 에서 프로젝트 로그아웃할까요? 이 PC 가 받아 온 프로젝트 양식은 다시 로그인할 때까지 기록을 가져오지 못합니다.")) return;
+  try { await api(`/api/projects/${pid}/logout`, { method: "POST" }); } catch (e) { /* 그래도 이 PC 에서는 지움 */ }
+  PSEL = ""; $("projView").hidden = true; pmsg("로그아웃했습니다."); loadProjects();
+}
+document.querySelectorAll("[data-pt]").forEach((b) => b.addEventListener("click", () => {
+  document.querySelectorAll("[data-pt]").forEach((x) => x.classList.toggle("on", x === b));
+  $("pjCreate").hidden = b.dataset.pt !== "create"; $("pjJoin").hidden = b.dataset.pt !== "join";
+}));
+$("pjCreateBtn").onclick = async () => {
+  showOverlay("프로젝트를 만드는 중…");
+  try {
+    const p = await papi("/api/projects", { json: { title: $("pjTitle").value, name: $("pjName").value, password: $("pjPw").value } });
+    $("pjPw").value = ""; $("projNew").hidden = true; pmsg("프로젝트를 만들었습니다 — 양식을 넣고 가입 링크를 조사자에게 주세요."); showProject(p.id);
+  } catch (e) { pmsg(e.message, true); } finally { hideOverlay(); }
+};
+$("pjJoinBtn").onclick = async () => {
+  showOverlay("프로젝트에 로그인하는 중…");
+  try {
+    const p = await papi("/api/projects/login", { json: { url: $("pjUrl").value, name: $("pjJName").value, secret: $("pjJPw").value, code: $("pjCode").value } });
+    $("pjJPw").value = ""; $("pjCode").value = ""; $("projNew").hidden = true; pmsg("로그인했습니다 — 프로젝트 양식을 ‘이 PC 로 받아 오기’ 하세요."); showProject(p.id);
+  } catch (e) { pmsg(e.message, true); } finally { hideOverlay(); }
+};
+loadProjects();
+
 // ---- 3. 실시간 기록
 function startTimer() {
   if (TIMER) return;
@@ -1105,9 +1401,12 @@ function renderEntries(form, entries, summary, total) {
     const m = e.meta || {}, ap = e.approval;
     const who = esc(String(m.sender || "")) + (m.auth && typeof m.auth === "object" ? ` <span class="badge auth" title="조사자 링크의 서명을 웹이 확인했습니다${m.auth.o ? " · " + esc(String(m.auth.o)) : ""}">🔒 인증</span>` : "")
       + (m.auth_err ? ` <span class="badge bad" title="${esc(String(m.auth_err))}">인증 안 됨</span>` : "");
-    const apHtml = ap ? (ap.valid ? `<span class="badge ok" title="${esc(ap.at)}">승인 ${esc(ap.name)}</span> <button class="ap-btn" data-approve="${esc(e.id)}" data-un="1">취소</button>`
-      : `<span class="badge bad" title="승인한 뒤 값이 바뀌었습니다(고쳐 보낸 기록)">승인 무효</span> <button class="ap-btn" data-approve="${esc(e.id)}">다시 승인</button>`)
-      : `<button class="ap-btn" data-approve="${esc(e.id)}">승인</button>`;
+    const rv = e.review || {}, fixBtn = form.project ? ` <button class="ap-btn" data-approve="${esc(e.id)}" data-fix="1" title="조사자에게 고칠 점을 알립니다(조사자 포털 ‘내 기록’에 보임)">보완 요청</button>` : "";
+    const apHtml = rv.state === "fix" ? `<span class="badge bad" title="${esc((rv.note || "") + " — " + (rv.name || "") + " " + (rv.at || ""))}">보완 요청</span> <button class="ap-btn" data-approve="${esc(e.id)}" data-un="1">취소</button>`
+      : rv.state === "resub" ? `<span class="badge late" title="보완 요청: ${esc(rv.note || "")}">보완해 보냄</span> <button class="ap-btn" data-approve="${esc(e.id)}">승인</button>${fixBtn}`
+      : ap ? (ap.valid ? `<span class="badge ok" title="${esc(ap.at)}">승인 ${esc(ap.name)}</span> <button class="ap-btn" data-approve="${esc(e.id)}" data-un="1">취소</button>`
+      : `<span class="badge bad" title="승인한 뒤 값이 바뀌었습니다(고쳐 보낸 기록)">승인 무효</span> <button class="ap-btn" data-approve="${esc(e.id)}">다시 승인</button>${fixBtn}`)
+      : `<button class="ap-btn" data-approve="${esc(e.id)}">승인</button>${fixBtn}`;
     const cells = [`<td>${e.seq}${badges}<div>${apHtml}</div></td>`, `<td>${esc(e.created_local || e.created)}</td>`,
       `<td>${who}</td>`];
     const lat = Number(g && g.lat), lon = Number(g && g.lon), okLoc = g && Number.isFinite(lat) && Number.isFinite(lon);   // 휴대전화가 보낸 값 — 숫자일 때만

@@ -268,6 +268,8 @@ def release_due(registry, client, form_id: str, settings_file: Path, data_dir: P
     form = registry.get(form_id)
     if not s["photo_release"] or not form or form.get("web_cleared"):
         return {"on": bool(s["photo_release"]), "released": 0}
+    if form.get("project"):        # 프로젝트 양식 — 다른 관리자 PC 가 아직 못 받은 사진이 웹에서 사라지지 않게 자동으로 지우지 않는다
+        return {"on": True, "released": 0, "skipped": "project"}
     now = now or _now()
     last = _utc(form.get("release_checked"))
     if not force and last and (now - last).total_seconds() < CHECK_EVERY:
@@ -325,6 +327,8 @@ def clear_ready(form: dict, now: datetime | None = None) -> tuple[bool, str]:
     """웹에서 비울 수 있는가 — (가능, 안 되는 이유)."""
     if form.get("web_cleared"):
         return False, "이미 웹에서 비웠습니다."
+    if forms.is_project_copy(form):
+        return False, "프로젝트에서 받아 온 양식은 양식을 만든 PC 에서만 웹에서 비울 수 있습니다."
     if not form.get("closed"):
         return False, "먼저 입력을 닫으세요."
     at = _utc(form.get("closed_at"))

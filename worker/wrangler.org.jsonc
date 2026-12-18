@@ -13,9 +13,9 @@
   "compatibility_date": "2026-09-15",
   "assets": { "directory": "./org_assets" },
   "durable_objects": {
-    "bindings": [{ "name": "FORMS", "class_name": "FormRoom" }]
+    "bindings": [{ "name": "FORMS", "class_name": "FormRoom" }, { "name": "PROJECTS", "class_name": "ProjectRoom" }]
   },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["FormRoom"] }],
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["FormRoom"] }, { "tag": "v2", "new_sqlite_classes": ["ProjectRoom"] }],
   "preview_urls": false,
   "observability": { "enabled": true }
 }
