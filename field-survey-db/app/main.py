@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import os
 import re
@@ -809,41 +810,130 @@ def forms_sync(form_id: str) -> JSONResponse:
     return JSONResponse({"ok": True, **r, "form": forms.public_dto(_FORMS.get(form_id) or {})})
 
 
+def _entries_rev(form_id: str, form: dict) -> str:
+    """기록 화면의 판(版) — 받은 기록·승인·닫힘이 바뀌면 달라진다. 기록 파일을 읽지 않고 파일 시각만 본다."""
+    parts = []
+    for name in ("entries.json", "approvals.json"):
+        try:
+            st = (_FORMS.root / form_id / name).stat()
+            parts.append(f"{st.st_mtime_ns:x}-{st.st_size:x}")
+        except OSError:
+            parts.append("0")
+    parts.append(f"{int(bool(form.get('closed')))}{form.get('closed_at') or ''}{form.get('web_cleared') or ''}")
+    return hashlib.sha1("|".join(parts).encode()).hexdigest()[:16]
+
+
 @app.get("/api/forms/{form_id}/entries")
-def forms_entries(form_id: str) -> JSONResponse:
-    """이 PC에 받아 둔 '현재 기록'(고쳐진·삭제된 기록은 빼고, 사진은 주소로) + 건수 요약(summary)."""
+def forms_entries(form_id: str, limit: int = 0, offset: int = 0, day_from: str = "", day_to: str = "",
+                  rev: str = "") -> JSONResponse:
+    """이 PC에 받아 둔 '현재 기록'(고쳐진·삭제된 기록은 빼고, 사진은 주소로) + 건수 요약(summary).
+
+    화면이 느려지지 않게 나눠 받는다: limit·offset = 최근 기록부터 몇 건씩, day_from·day_to = 기록 날짜(YYYY-MM-DD, 이 PC 시간대).
+    rev = 화면이 가진 판 — 그 뒤로 바뀐 것이 없으면 {unchanged: true} 만 돌려준다(기록 파일을 읽지 않음).
+    total = 현재 기록 전체 수, matched = 날짜 조건에 맞는 수, days = 날짜별 건수(최근 날짜부터). 인자가 없으면 전부."""
     form = _form_or_404(form_id)
     if not form:
         return JSONResponse({"error": "없는 양식입니다."}, status_code=404)
+    now_rev = _entries_rev(form_id, form)
+    if rev and rev == now_rev:
+        return JSONResponse({"unchanged": True, "rev": now_rev})
     try:
         current, summary = forms.current_records(_FORMS.load_entries(form_id))
     except forms.FormsError as e:
         return _forms_err(e)
     from core import fieldctx
     ap = fieldctx.load_approvals(_FORMS, form_id)
-    out = []
+    current.sort(key=lambda z: z.get("seq", 0), reverse=True)            # 최근 기록부터
+    days: dict[str, int] = {}
+    picked = []
     for e in current:
+        e["created_local"] = forms.local_time(e.get("created", ""))
+        day = e["created_local"][:10]
+        days[day] = days.get(day, 0) + 1
+        if (day_from and day < day_from) or (day_to and day > day_to):
+            continue
+        picked.append(e)
+    matched = len(picked)
+    if limit > 0:
+        picked = picked[max(0, offset):max(0, offset) + min(limit, 2000)]
+    else:
+        picked.reverse()                                                  # 나누지 않으면 예전처럼 받은 차례대로
+    out = []
+    for e in picked:
         e["approval"] = fieldctx.approval_of(e, ap)   # 확인자 승인(승인 뒤 고쳐졌으면 valid=False)
         src = e.pop("photo_src", {})        # 고쳐 보낸 기록이 다시 안 보낸 사진은 앞선 기록의 것 — 그 기록 id 로 주소를 만든다
         photos = {k: f"/api/forms/{form_id}/photo/{src.get(k, e['id'])}/{k}" for k, v in (e.get("photos") or {}).items() if v}
-        out.append({**e, "photos": photos, "created_local": forms.local_time(e.get("created", ""))})
-    return JSONResponse({"form": forms.public_dto(form), "entries": out, "summary": summary})
+        out.append({**e, "photos": photos})
+    return JSONResponse({"form": forms.public_dto(form), "entries": out, "summary": summary, "rev": now_rev,
+                         "total": len(current), "matched": matched,
+                         "days": [{"day": d, "n": n} for d, n in sorted(days.items(), reverse=True)]})
+
+
+_PHOTO_IDX: dict[str, tuple[str, dict]] = {}
+_THUMB_PX = 240
+
+
+def _photo_index(form_id: str) -> dict:
+    """기록 id → {칸: 사진 경로}. 기록 파일이 바뀔 때만 다시 읽는다 — 사진 수백 장을 부를 때 장마다 기록 전체를 읽지 않게."""
+    p = _FORMS.root / form_id / "entries.json"
+    try:
+        st = p.stat()
+        key = f"{p}|{st.st_mtime_ns}|{st.st_size}"
+    except OSError:
+        key = f"{p}|none"
+    hit = _PHOTO_IDX.get(form_id)
+    if hit and hit[0] == key:
+        return hit[1]
+    idx = {str(e.get("id")): dict(e.get("photos") or {}) for e in _FORMS.load_entries(form_id)
+           if isinstance(e.get("photos"), dict)}
+    _PHOTO_IDX[form_id] = (key, idx)
+    return idx
+
+
+def _photo_thumb(form_id: str, src: Path) -> Path | None:
+    """표에 쓰는 작은 사진(긴 변 240px JPEG). data/thumb_cache/<양식>/ 에 한 번 만들어 두고 원본이 바뀌면 다시 만든다.
+    백업·웹 저장공간 계산에 섞이지 않게 양식 폴더 밖에 둔다. 만들 수 없으면 None(원본을 준다)."""
+    try:
+        st = src.stat()
+    except OSError:
+        return None
+    d = _FORMS.root.parent / "thumb_cache" / form_id
+    out = d / f"{src.stem}.{st.st_mtime_ns:x}.jpg"
+    if out.exists():
+        return out
+    try:
+        from PIL import Image, ImageOps
+        d.mkdir(parents=True, exist_ok=True)
+        for old in d.glob(f"{src.stem}.*.jpg"):              # 원본이 바뀌기 전의 작은 사진
+            old.unlink(missing_ok=True)
+        with Image.open(src) as im:
+            im = ImageOps.exif_transpose(im)                 # 휴대전화 사진의 회전 정보 반영
+            im.thumbnail((_THUMB_PX, _THUMB_PX))
+            tmp = d / f"{uuid.uuid4().hex}.tmp"
+            im.convert("RGB").save(tmp, "JPEG", quality=72, optimize=True)
+            os.replace(tmp, out)
+        return out
+    except Exception:  # noqa: BLE001 — 그림이 아니거나 깨진 파일: 원본을 그대로 준다
+        return None
 
 
 @app.get("/api/forms/{form_id}/photo/{entry_id}/{field}")
-def forms_photo(form_id: str, entry_id: str, field: str):
+def forms_photo(form_id: str, entry_id: str, field: str, thumb: int = 0):
     form = _form_or_404(form_id)
     if not form:
         return JSONResponse({"error": "없는 양식입니다."}, status_code=404)
     try:
-        entry = next((e for e in _FORMS.load_entries(form_id) if e.get("id") == entry_id), None)
+        rel = _photo_index(form_id).get(entry_id, {}).get(field)
     except forms.FormsError as e:
         return _forms_err(e)
-    rel = ((entry or {}).get("photos") or {}).get(field)
     path = (_FORMS.root / form_id / rel) if rel else None
+    if path and thumb:
+        t = _photo_thumb(form_id, path)
+        if t:
+            return FileResponse(str(t), media_type="image/jpeg", headers={"Cache-Control": "private, max-age=86400"})
     if not path or not path.exists():
         return JSONResponse({"error": "사진이 없습니다."}, status_code=404)
-    return FileResponse(str(path))
+    return FileResponse(str(path), headers={"Cache-Control": "private, max-age=3600"})
 
 
 @app.get("/api/forms/{form_id}/qr.svg")

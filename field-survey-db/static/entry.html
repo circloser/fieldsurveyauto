@@ -278,6 +278,13 @@
           <label class="chk-row"><input type="checkbox" id="autoChk" checked /> 자동 새로고침</label>
           <span class="muted" id="syncMsg" style="margin:0"></span>
         </div>
+        <div class="sync-row" id="entryView">
+          <label class="muted" for="dayPick" style="margin:0">기간</label>
+          <select id="dayPick"><option value="all">전체 기간</option><option value="7d">최근 7일</option><option value="today">오늘</option></select>
+          <button class="mini-btn" id="pagePrev" title="더 최근 기록">◀</button>
+          <span class="muted" id="pageInfo" style="margin:0"></span>
+          <button class="mini-btn" id="pageNext" title="더 앞선 기록">▶</button>
+        </div>
         <div class="entry-note" id="entryNote" hidden></div>
         <div class="entry-scroll"><table class="preview" id="entryTable"></table></div>
       </div>

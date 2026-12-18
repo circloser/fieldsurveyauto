@@ -473,6 +473,19 @@ def test_publish_sync_export_roundtrip(cloud):
     p = c.get(photo_url)
     assert p.status_code == 200 and p.content == jpg
     assert (reg.root / fid / "photos").exists()
+
+    # 3-1. 나눠 보기: 최근 기록부터 limit 건, 날짜별 건수, 바뀐 것이 없으면 unchanged, 작은 사진
+    day = ents[0]["created_local"][:10]
+    pg = c.get(f"/api/forms/{fid}/entries?limit=1").json()
+    assert [e["seq"] for e in pg["entries"]] == [2] and pg["total"] == 2 and pg["matched"] == 2
+    assert pg["days"] == [{"day": day, "n": 2}] and pg["rev"]
+    assert [e["seq"] for e in c.get(f"/api/forms/{fid}/entries?limit=1&offset=1").json()["entries"]] == [1]
+    assert c.get(f"/api/forms/{fid}/entries?limit=10&day_from=2099-01-01").json()["matched"] == 0
+    assert c.get(f"/api/forms/{fid}/entries?limit=10&day_from={day}&day_to={day}").json()["matched"] == 2
+    assert c.get(f"/api/forms/{fid}/entries?limit=1&rev={pg['rev']}").json() == {"unchanged": True, "rev": pg["rev"]}
+    th = c.get(photo_url + "?thumb=1")
+    assert th.status_code == 200 and th.headers["content-type"] == "image/jpeg" and th.content[:2] == b"\xff\xd8"
+    assert list((reg.root.parent / "thumb_cache" / fid).glob("*.jpg"))      # 양식 폴더 밖(백업에 섞이지 않게)
     assert c.post(f"/api/forms/{fid}/sync").json()["new"] == 0          # 다시 가져와도 새 기록 없음
 
     # 4. 엑셀 — 표 기록은 줄마다 한 행, 숫자·위도는 수, 체크는 항목 이름, 사진은 그림

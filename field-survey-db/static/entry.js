@@ -1,9 +1,11 @@
 // 데이터 입력 관리 — 템플릿 → 디지털 입력 양식(공유 링크·QR) → 실시간 기록 → 엑셀·현장조사표 PDF.
 // 기록은 오토다타 웹(클라우드플레어)에 모였다가 이 PC의 도우미가 관리 키로 가져온다(/api/forms/…, core/forms.py).
 const $ = (id) => document.getElementById(id);
-let FORMS = [], SELECTED = null, TIMER = null, SYNCING = false;
+let FORMS = [], SELECTED = null, TIMER = null, SYNCING = false, AGAIN = false;   // AGAIN: 가져오는 중에 기간·쪽을 바꿈 → 끝나면 한 번 더
 const LAST_COUNT = {};                 // 양식별 마지막으로 본 기록 수(바뀌면 원본 목록·전사 품질을 새로)
 const POLL_MS = 5000;
+const PAGE_N = 100;                    // 기록 표 한 쪽에 보이는 수(최근 기록부터)
+const VIEW = { id: null, q: "", rev: "", day: "all", page: 0, matched: 0 };   // 기록 표가 보고 있는 범위와 그 판(rev)
 
 function showOverlay(m) { $("overlayMsg").textContent = m || "처리 중…"; $("overlay").hidden = false; }
 function hideOverlay() { $("overlay").hidden = true; }
@@ -519,7 +521,42 @@ function renderList() {
   });
 }
 
+function ymd(d) { return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`; }
+
+function viewQuery() {
+  const p = new URLSearchParams({ limit: PAGE_N, offset: VIEW.page * PAGE_N });
+  const today = new Date();
+  if (VIEW.day === "today") { p.set("day_from", ymd(today)); p.set("day_to", ymd(today)); }
+  else if (VIEW.day === "7d") { const a = new Date(today); a.setDate(a.getDate() - 6); p.set("day_from", ymd(a)); }
+  else if (/^\d{4}-\d{2}-\d{2}$/.test(VIEW.day)) { p.set("day_from", VIEW.day); p.set("day_to", VIEW.day); }
+  return p.toString();
+}
+
+function renderView(d) {
+  VIEW.matched = d.matched || 0;
+  const sel = $("dayPick");
+  const fixed = [["all", `전체 기간 (${d.total || 0}건)`], ["7d", "최근 7일"], ["today", "오늘"]];
+  sel.innerHTML = fixed.map(([v, t]) => `<option value="${v}">${t}</option>`).join("")
+    + (d.days || []).map((x) => `<option value="${esc(x.day)}">${esc(x.day || "날짜 없음")} (${x.n}건)</option>`).join("");
+  sel.value = VIEW.day;
+  if (sel.value !== VIEW.day) { sel.value = "all"; }
+  const pages = Math.max(1, Math.ceil(VIEW.matched / PAGE_N));
+  const a = VIEW.matched ? VIEW.page * PAGE_N + 1 : 0, b = Math.min(VIEW.matched, (VIEW.page + 1) * PAGE_N);
+  $("pageInfo").textContent = `${a}–${b} / ${VIEW.matched}건` + (pages > 1 ? ` (${VIEW.page + 1}/${pages}쪽)` : "");
+  $("pagePrev").disabled = VIEW.page <= 0;
+  $("pageNext").disabled = VIEW.page + 1 >= pages;
+}
+
+function setView(day, page) {
+  VIEW.day = day; VIEW.page = Math.max(0, page); VIEW.rev = "";
+  refreshEntries(false);
+}
+$("dayPick").addEventListener("change", (ev) => setView(ev.target.value, 0));
+$("pagePrev").addEventListener("click", () => setView(VIEW.day, VIEW.page - 1));
+$("pageNext").addEventListener("click", () => setView(VIEW.day, VIEW.page + 1));
+
 function selectForm(id) {
+  if (id !== SELECTED) Object.assign(VIEW, { id: null, rev: "", day: "all", page: 0 });
   SELECTED = id;
   renderList();
   renderDetail();
@@ -960,31 +997,57 @@ $("syncBtn").addEventListener("click", () => refreshEntries(true));
 
 async function refreshEntries(sync) {
   const id = SELECTED;
-  if (!id || SYNCING) return;
+  if (!id) return;
+  if (SYNCING) { AGAIN = true; return; }
   SYNCING = true;
   try {
-    if (sync) {
-      const r = await api(`/api/forms/${id}/sync`, { method: "POST" });
-      const f = FORMS.find((x) => x.id === id);
-      if (f) Object.assign(f, r.form);
-      // 새 기록 = 새로 온 기록(고쳐 보낸 것 포함, 삭제 요청은 따로) · 전체 = 고치고 지운 것을 반영한 현재 기록 수
-      $("syncMsg").textContent = `${nowText()} 가져옴 · 새 기록 ${r.new}건`
-        + (r.corrections ? `(고쳐 보낸 ${r.corrections}건 포함)` : "")
-        + (r.deletions ? ` · 삭제 요청 ${r.deletions}건` : "")
-        + (r.late ? ` · 닫은 뒤에 도착 ${r.late}건` : "")
-        + ` · 전체 ${r.total}건` + (r.closed ? " · 입력 닫힘" : "");
-      if (f && f.count !== undefined) renderList();
-      if (r.new || r.photos_fixed || Date.now() - WS_AT > 60000) loadWS();   // 웹 저장공간 통계 — 새 기록·사진이 오면 바로, 아니면 1분에 한 번
-    }
-    const d = await api(`/api/forms/${id}/entries`);
-    if (SELECTED === id) renderEntries(d.form, d.entries || [], d.summary || {});
-    if (SELECTED === id && sync && LAST_COUNT[id] !== (d.entries || []).length) {   // 새 기록 — 원본 '옮겨 적음'·전사 품질도 새로
-      LAST_COUNT[id] = (d.entries || []).length;
-      loadSheets(); loadQuality();
+    // 1) 이 PC 에 받아 둔 기록을 먼저 보인다(웹을 기다리지 않음 — 신호가 없어도 표가 뜬다)
+    await showLocal(id, false);
+    if (sync && SELECTED === id) {
+      try {
+        await pullNew(id);
+      } catch (e) {
+        $("syncMsg").textContent = `가져오기 실패: ${e.message} — 이 PC 에 받아 둔 기록을 보여 줍니다.`;
+        return;
+      }
+      // 2) 새로 받은 것이 있으면 표를 고친다(없으면 rev 가 같아 다시 그리지 않음)
+      await showLocal(id, true);
     }
   } catch (e) {
-    $("syncMsg").textContent = "가져오기 실패: " + e.message;
-  } finally { SYNCING = false; }
+    $("syncMsg").textContent = "기록을 보이지 못함: " + e.message;
+  } finally {
+    SYNCING = false;
+    if (AGAIN) { AGAIN = false; refreshEntries(false); }
+  }
+}
+
+async function pullNew(id) {
+  const r = await api(`/api/forms/${id}/sync`, { method: "POST" });
+  const f = FORMS.find((x) => x.id === id);
+  if (f) Object.assign(f, r.form);
+  // 새 기록 = 새로 온 기록(고쳐 보낸 것 포함, 삭제 요청은 따로) · 전체 = 고치고 지운 것을 반영한 현재 기록 수
+  $("syncMsg").textContent = `${nowText()} 가져옴 · 새 기록 ${r.new}건`
+    + (r.corrections ? `(고쳐 보낸 ${r.corrections}건 포함)` : "")
+    + (r.deletions ? ` · 삭제 요청 ${r.deletions}건` : "")
+    + (r.late ? ` · 닫은 뒤에 도착 ${r.late}건` : "")
+    + ` · 전체 ${r.total}건` + (r.closed ? " · 입력 닫힘" : "");
+  if (f && f.count !== undefined) renderList();
+  if (r.new || r.photos_fixed || Date.now() - WS_AT > 60000) loadWS();   // 웹 저장공간 통계 — 새 기록·사진이 오면 바로, 아니면 1분에 한 번
+}
+
+async function showLocal(id, pulled) {
+  // 화면에 보이는 만큼만(기간·쪽) 받고, 그 뒤로 바뀐 것이 없으면(rev 같음) 표를 다시 그리지 않는다
+  const q = viewQuery();
+  const same = VIEW.id === id && VIEW.q === q && VIEW.rev;
+  const d = await api(`/api/forms/${id}/entries?${q}` + (same ? `&rev=${encodeURIComponent(VIEW.rev)}` : ""));
+  if (SELECTED !== id || d.unchanged) return;
+  Object.assign(VIEW, { id, q, rev: d.rev });
+  renderView(d);
+  renderEntries(d.form, d.entries || [], d.summary || {}, d.total);
+  if (pulled && LAST_COUNT[id] !== d.total) {   // 새 기록 — 원본 '옮겨 적음'·전사 품질도 새로
+    LAST_COUNT[id] = d.total;
+    loadSheets(); loadQuality();
+  }
 }
 
 function cellValue(f, e) {
@@ -993,7 +1056,8 @@ function cellValue(f, e) {
     const url = (e.photos || {})[f.key], g = (e.photo_gps || {})[f.key];
     const where = g && typeof g.lat === "number" && typeof g.lon === "number"
       ? `<div class="pgps" title="사진의 촬영 위치(EXIF GPS)">📍 ${g.lat.toFixed(5)}, ${g.lon.toFixed(5)}${g.t ? " · " + esc(g.t) : ""}</div>` : "";
-    return url ? `<a href="${esc(url)}" target="_blank" rel="noopener"><img class="thumb" src="${esc(url)}" alt="사진"></a>${where}` : "";
+    // 표에는 작은 사진(서버가 한 번 만들어 둠)을 보이는 줄만 불러오고, 누르면 원본을 연다
+    return url ? `<a href="${esc(url)}" target="_blank" rel="noopener"><img class="thumb" loading="lazy" decoding="async" src="${esc(url)}?thumb=1" alt="사진"></a>${where}` : "";
   }
   if (f.type === "check") return v === true ? "☑" : "";
   if (Array.isArray(v) && f.type !== "table") return esc(v.join(", "));
@@ -1021,10 +1085,10 @@ function entryNote(form, sm) {
   $("entryNote").hidden = !lines.length;
 }
 
-function renderEntries(form, entries, summary) {
+function renderEntries(form, entries, summary, total) {
   const def = form.definition || { fields: [] };
   const fields = (def.fields || []).filter((f) => f.type !== "title");
-  $("countPill").textContent = `${entries.length}건`;
+  $("countPill").textContent = `${total ?? entries.length}건`;
   entryNote(form, summary || {});
   const head = ["#", "기록 시각", "보낸 사람"].concat(def.gps ? ["위치"] : []).concat(fields.map((f) => f.label || f.key));
   const rows = entries.slice().sort((a, b) => (b.seq || 0) - (a.seq || 0)).map((e) => {
@@ -1052,7 +1116,7 @@ function renderEntries(form, entries, summary) {
     return `<tr>${cells.join("")}</tr>`;
   });
   $("entryTable").innerHTML = `<thead><tr>${head.map((h) => `<th>${esc(h)}</th>`).join("")}</tr></thead>`
-    + `<tbody>${rows.join("") || `<tr><td colspan="${head.length}" class="empty-hint">아직 받은 기록이 없습니다 — 조사자가 링크로 보내면 여기에 나타납니다.</td></tr>`}</tbody>`;
+    + `<tbody>${rows.join("") || `<tr><td colspan="${head.length}" class="empty-hint">${total ? "이 기간에는 기록이 없습니다 — 위의 기간을 바꿔 보세요." : "아직 받은 기록이 없습니다 — 조사자가 링크로 보내면 여기에 나타납니다."}</td></tr>`}</tbody>`;
 }
 
 // ---- 4. 내보내기(오류는 JSON 으로 오므로 링크 대신 fetch 로 받아 저장)
