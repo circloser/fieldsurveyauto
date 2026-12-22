@@ -26,11 +26,13 @@ LINES = [
     "파트 2와 3에서는 [데이터 입력 관리]로\n디지털 입력 양식을 만들고 조사 프로젝트를 운영합니다.",
 ]
 
+LAST = "휴대전화 입력에 필요한 기관 서버는 파트 4에서 세웁니다.\n그럼 파트 1부터 시작합니다."
+
 
 async def run(studio):
     T = E.Talk(studio)
     async with studio.paused():                         # 음성 미리 만들기(영상에서 잘라 낸다)
-        await asyncio.to_thread(E.warm, LINES)
+        await asyncio.to_thread(E.warm, LINES + [LAST])
     async with studio.paused():
         pc = await studio.pc()
         await pc.goto("/")
@@ -62,6 +64,6 @@ async def run(studio):
     T.say(LINES[10])
     await pc.highlight("a.card[href='/entry']", seconds=3.2, label="파트 2 · 3")
     await T.done()
-    await E.card(studio, T, "그럼 파트 1부터 시작합니다.", "영상 순서",
+    await E.card(studio, T, LAST, "영상 순서",
                  ["파트 1  쌓인 조사표를 한꺼번에 엑셀로", "파트 2  조사표를 디지털 입력 양식으로",
-                  "파트 3  조사 프로젝트 만들기 · 조사자 화면 · 검수와 보고"])
+                  "파트 3  조사 프로젝트 만들기 · 조사자 화면 · 검수와 보고", "파트 4  휴대전화 입력에 필요한 기관 서버 세우기(처음 한 번)"])

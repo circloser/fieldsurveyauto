@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""교육 영상(도입 · 파트 1~3) + 통합편 만들기 — make_final 로 편마다 합성(자막 영상·내레이션 영상)하고 자막을 SRT 로 따로 남긴다.
+"""교육 영상(도입 · 파트 1~4) + 통합편 만들기 — make_final 로 편마다 합성(자막 영상·내레이션 영상)하고 자막을 SRT 로 따로 남긴다.
 
     .venv/Scripts/python.exe tools/demo_video/make_edu.py [--only 1,3] [--out-dir ../교육영상]
 take 는 미리 녹화돼 있어야 한다(make_demo.py --scenes ... --preview 또는 --record).
@@ -20,8 +20,9 @@ EPISODES = [
     ("1", "1 파트1 - 쌓인 조사표를 한꺼번에 엑셀로", ["p1_card", "t1_flow1", "t2_flow2"]),
     ("2", "2 파트2 - 조사표를 디지털 입력 양식으로", ["p2_card", "t3_flow3"]),
     ("3", "3 파트3 - 디지털 입력 조사 프로젝트 운영", ["p3_card", "e5_project", "e2_field", "e6_review"]),
+    ("4", "4 파트4 - 기관 서버 세우기", ["e7_server"]),
     ("all", "통합편", ["e0_intro", "p1_card", "t1_flow1", "t2_flow2", "p2_card", "t3_flow3",
-                       "p3_card", "e5_project", "e2_field", "e6_review", "e9_outro"]),
+                       "p3_card", "e5_project", "e2_field", "e6_review", "e7_server", "e9_outro"]),
 ]
 
 

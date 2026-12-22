@@ -85,8 +85,14 @@ if (-not $has) {
   [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
   $key = -join ($bytes | ForEach-Object { $chars[$_ % $chars.Length] })
   if (-not $DryRun) {
-    $key | cmd /c "npx --yes wrangler@4 secret put PUBLISH_KEY --config `"$config`" --name $Name 2>&1" | Out-Null
-    if ($LASTEXITCODE -ne 0) { Stop-Here "키를 넣지 못했습니다. 다시 실행해 주세요." }
+    # 콘솔이 UTF-8 이면 PowerShell 5.1 이 넘기는 값 앞에 BOM(EF BB BF)을 붙여 다른 키가 저장된다 → 넘기는 동안만 ASCII
+    $enc = [Console]::InputEncoding
+    try {
+      [Console]::InputEncoding = [System.Text.Encoding]::ASCII
+      $key | cmd /c "npx --yes wrangler@4 secret put PUBLISH_KEY --config `"$config`" --name $Name 2>&1" | Out-Null
+      $putCode = $LASTEXITCODE
+    } finally { [Console]::InputEncoding = $enc }
+    if ($putCode -ne 0) { Stop-Here "키를 넣지 못했습니다. 다시 실행해 주세요." }
   }
   Say "새 양식 만들기 키를 만들어 서버에 넣었습니다."
 }
@@ -95,13 +101,19 @@ if (-not $has) {
 Step 5 "연결 확인"
 if ($DryRun) { Say "(시험 실행 — 건너뜀)" "Yellow" }
 elseif ($key) {
-  $ok = $false
-  for ($i = 0; $i -lt 6 -and -not $ok; $i++) {
-    Start-Sleep -Seconds 5
-    try { Invoke-WebRequest -Uri "$url/api/forms" -Method Post -Headers @{ "x-publish-key" = $key } -UserAgent "AutoData-setup" -UseBasicParsing | Out-Null }
-    catch { $code = [int]$_.Exception.Response.StatusCode; if ($code -eq 400) { $ok = $true } }
+  # 새 키는 몇 초~1분에 걸쳐 퍼지므로 한 번 통과로는 이르다(바로 다음 요청이 403 이 되기도 한다) → 연달아 4번 통과해야 정상
+  $ok = $false; $code = 0; $pass = 0; $everPass = $false
+  Say "새 키가 퍼질 때까지 확인합니다(보통 30초~2분)..."
+  for ($i = 0; $i -lt 30 -and -not $ok; $i++) {
+    Start-Sleep -Seconds 4
+    $code = 0
+    try { Invoke-WebRequest -Uri "$url/api/forms" -Method Post -Headers @{ "x-publish-key" = $key } -UserAgent "AutoData-setup" -UseBasicParsing -TimeoutSec 15 -DisableKeepAlive | Out-Null }
+    catch { if ($_.Exception.Response) { $code = [int]$_.Exception.Response.StatusCode } }
+    if ($code -eq 400) { $pass++; $everPass = $true } else { $pass = 0 }
+    if ($pass -ge 4) { $ok = $true }
   }
   if ($ok) { Say "서버가 키를 받아들입니다. 정상입니다." "Green" }
+  elseif ($code -eq 403 -and -not $everPass) { Stop-Here "서버가 키를 받아들이지 않습니다. 1~2분 뒤 다시 실행해서 '새 키로 바꿀까요?'에 y 를 입력하세요." }
   else { Say "아직 응답이 없습니다. 몇 분 뒤 오토다타 환경설정의 [연결 확인 후 저장] 으로 다시 확인해 보세요." "Yellow" }
 }
 
