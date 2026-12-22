@@ -296,7 +296,7 @@ def shot_entry_auto(s: Shooter, base: str) -> None:
     s.fit()
     card = s.rect(".steps-bottom .step-card", 16, nth=0)
     s.shot("entry_auto", [s.rect("#rvPages"), s.rect("#rvTable"), s.rect("#autoPublishBtn")],
-           crop=(0, card[1], WIDTH, card[3]))
+           crop=(card[0], card[1], card[2], card[3]))
     p.click("#autoCancelBtn")
 
 
@@ -308,7 +308,7 @@ def shot_entry(s: Shooter, base: str) -> dict | None:
     s.fit()
     card = s.rect(".steps-bottom .step-card", 16, nth=0)
     s.shot("entry_publish", [s.rect("#tplSel"), s.rect("#titleInput"), s.rect("#gpsChk", 6), s.rect("#publishBtn")],
-           crop=(0, card[1], WIDTH, card[3]))
+           crop=(card[0], card[1], card[2], card[3]))
     p.select_option("#tplSel", TEMPLATE)
     p.fill("#titleInput", FORM_TITLE)
     p.check("#gpsChk")
@@ -480,7 +480,7 @@ def shot_project(pw, s: Shooter, base: str, form: dict, origin: str):
     s.shot("project_admin", [s.rect("#projPick"), s.rect("#projView .share-box"), s.rect("label:has(#pjOpen)", 3), s.rect("label:has(#pjOnly)", 3),
                              s.rect("#projView table.pj-tbl", 4, nth=0), s.rect("#projView table.pj-tbl", 4, nth=1),
                              s.rect("#pjInvite", 4)],
-           crop=(0, card[1], WIDTH, card[3]))
+           crop=(card[0], card[1], card[2], card[3]))
     # 1-1) 진행 현황
     p.click("#pjDash")
     p.wait_for_selector("#pjDashOut .pj-tiles", timeout=60000)
@@ -624,6 +624,66 @@ def shot_system(s: Shooter, base: str):
     s.shot("system", [s.rect("#overall"), s.rect("#tbl"), s.rect(".btns"), s.rect(".card", nth=1)])
 
 
+SAMPLE_ORIGIN = "https://autodata-forms.nie-team.workers.dev"   # 설명서 그림용 예시 주소(실제 서버 아님)
+SAMPLE_KEY = "Xq7Hk2…(예시 — 실제 키는 실행할 때마다 새로 만들어짐)…9mPa"
+
+
+def shot_settings_server(s: Shooter, base: str):
+    """환경설정 › 6 — 서버 주소·키를 넣고 [연결 확인 후 저장] 을 누르는 자리(예시 주소만 채워 둔다, 저장하지 않음)."""
+    p = s.page
+    p.goto(base + "/settings#formsrv")
+    p.wait_for_function("document.getElementById('pill_srv').textContent !== '확인 중'", timeout=15000)
+    # 그림용 도우미는 시험 서버를 환경변수로 받아 '연결됨·환경변수로 정함'이 보인다 → 처음 연결하는 모습으로(표시만)
+    p.evaluate("""() => { const pl = document.getElementById('pill_srv'); pl.textContent = '연결 안 됨'; pl.className = 'pill';
+                         document.getElementById('srv_src').textContent = ''; document.getElementById('srv_msg').textContent = ''; }""")
+    p.fill("#srv_origin", SAMPLE_ORIGIN)
+    p.fill("#srv_key", "x" * 40)
+    s.fit()
+    card = s.rect("#formsrv", 8)
+    s.shot("settings_server", [s.rect("#srv_origin"), s.rect("#srv_key"), s.rect("#srv_save")],
+           crop=(card[0], card[1], card[2], card[3]))
+
+
+SETUP_CONSOLE = [
+    ("g", "============================================="),
+    ("g", "  오토다타 — 기관 입력 양식 서버 세우기"),
+    ("g", "============================================="),
+    ("", "휴대전화로 입력한 조사 기록이 모이는 서버를 기관의 클라우드플레어 계정에 세웁니다."),
+    ("", ""), ("g", "[1/5] Node.js 확인"), ("", "Node.js v24.12.0 확인"),
+    ("", ""), ("g", "[2/5] 클라우드플레어 로그인 확인"), ("", "로그인된 계정: wetland-team@example.go.kr"),
+    ("", ""), ("g", "[3/5] 서버 올리기"),
+    ("y", "서버 이름(영문 소문자·숫자·-) — 그냥 엔터면 autodata-forms: "),
+    ("", "Uploaded autodata-forms"), ("c", "서버 주소: " + SAMPLE_ORIGIN),
+    ("", ""), ("g", "[4/5] 양식 만들기 키"), ("", "새 양식 만들기 키를 만들어 서버에 넣었습니다."),
+    ("", ""), ("g", "[5/5] 연결 확인"), ("g", "서버가 키를 받아들입니다. 정상입니다."),
+    ("", ""),
+    ("g", "============================================="),
+    ("g", "  완료 — 아래 두 가지를 오토다타 환경설정 › 6 에 넣으세요"),
+    ("g", "============================================="),
+    ("c", "  서버 주소       : " + SAMPLE_ORIGIN),
+    ("c", "  양식 만들기 키  : " + SAMPLE_KEY),
+    ("", "  (키를 클립보드에 복사해 두었습니다 — 붙여넣기 하면 됩니다)"),
+]
+
+
+def shot_setup_console(s: Shooter):
+    """서버_세우기.cmd 를 실행했을 때의 창(설명서용 재현 — 예시 계정·주소·키)."""
+    import html as _h
+    col = {"g": "#5fd75f", "y": "#e5c07b", "c": "#56d4dd", "": "#d6d6d6"}
+    rows = "".join(f'<div style="white-space:pre;color:{col[k]}">{_h.escape(t) or "&nbsp;"}</div>' for k, t in SETUP_CONSOLE)
+    doc = ('<html><body style="margin:0;background:#e9ecef;padding:24px;font-family:Malgun Gothic,sans-serif">'
+           '<div style="width:880px;border-radius:8px;overflow:hidden;box-shadow:0 8px 24px rgba(0,0,0,.25)">'
+           '<div style="background:#2b2b2b;color:#ccc;font-size:13px;padding:8px 12px">C:\\WINDOWS\\system32\\cmd.exe — 서버_세우기</div>'
+           '<div id="con" style="background:#0c0c0c;padding:14px 16px;font:14px/1.55 Consolas,\'D2Coding\',\'Malgun Gothic\',monospace">'
+           + rows + '</div></div></body></html>')
+    p = s.page
+    p.set_content(doc)
+    p.wait_for_timeout(200)
+    s.fit()
+    box = s.rect("#con", 0)
+    s.shot("setup_console", [], crop=(0, 0, 940, box[3] + 30))
+
+
 CHANNEL = "msedge"
 
 
@@ -632,7 +692,9 @@ def main():
     ap = argparse.ArgumentParser(description="사용 설명서 그림 만들기")
     ap.add_argument("--forms-origin", default="http://127.0.0.1:8787", help="디지털 입력 양식 서버(wrangler dev)")
     ap.add_argument("--browser", default="msedge", choices=["msedge", "chrome"])
+    ap.add_argument("--only", default="", help="이 그림만(쉼표로): settings_server,setup_console")
     a = ap.parse_args()
+    only = {x.strip() for x in a.only.split(",") if x.strip()}
     CHANNEL = a.browser
     if not (EXAMPLES / "template_boxes.json").exists():
         from tools.make_examples import main as make
@@ -654,6 +716,14 @@ def main():
         ctx = browser.new_context(viewport={"width": WIDTH, "height": 900}, device_scale_factor=1, locale="ko-KR")
         page = ctx.new_page()
         s = Shooter(page)
+        if only:
+            if "settings_server" in only:
+                shot_settings_server(s, base)
+            if "setup_console" in only:
+                shot_setup_console(s)
+            browser.close()
+            log("완료:", OUT)
+            return
         shot_web_start(s, web, port)
         shot_start(s, base)
         shot_designer(s, base)
@@ -668,6 +738,8 @@ def main():
         shot_extract(s, base)
         shot_ai(s, base)
         shot_settings(s, base)
+        shot_settings_server(s, base)
+        shot_setup_console(s)
         shot_system(s, base)
         if made:   # 시험 서버의 양식·프로젝트는 지운다
             if made.get("pid"):

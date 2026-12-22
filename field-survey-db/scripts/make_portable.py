@@ -81,6 +81,17 @@ def add_extras():
             shutil.copy2(src, DIST / name)
         else:
             print(f"경고: packaging/{name} 없음 — 동봉 생략")
+    # 기관 입력 양식 서버 — 사업 담당자가 '기관서버\서버_세우기.cmd' 를 더블클릭해 자기 클라우드플레어 계정에 세운다(설명서 8.5절)
+    worker = ROOT.parent / "worker"
+    if (worker / "wrangler.org.jsonc").exists():
+        dst = DIST / "기관서버"
+        shutil.rmtree(dst, ignore_errors=True)
+        dst.mkdir()
+        for name in ("index.js", "xv_core.js", "ctx_core.js", "wrangler.org.jsonc", "setup_server.ps1", "서버_세우기.cmd"):
+            shutil.copy2(worker / name, dst / name)
+        shutil.copytree(worker / "org_assets", dst / "org_assets")
+    else:
+        print("경고: worker 폴더 없음 — 기관서버 동봉 생략")
     # 사용 설명서(HTML 은 프로그램의 📖 버튼이 여는 것과 같은 파일, 한글 문서는 원고에서 생성) + 예제 조사표
     manual = ROOT / "web" / "manual.html"
     if manual.exists():
