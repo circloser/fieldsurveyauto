@@ -94,7 +94,11 @@ jobs:
           foreach ($f in @("dist/AutoData_Windows.zip", "dist/AutoData_Windows_offline.zip")) {
             $zip = [IO.Compression.ZipFile]::OpenRead((Resolve-Path $f))
             $bad = $zip.Entries | Where-Object { $_.FullName -like "FieldSurveyDB/data/*" -or $_.Name -in @("ai_config.txt", "sce_config.json") }
+            # 기관 입력 양식 서버(설명서 8.5절)가 빠진 채 배포되지 않게
+            $srv = @("index.js", "xv_core.js", "ctx_core.js", "wrangler.org.jsonc", "setup_server.ps1") | Where-Object { $n = $_; -not ($zip.Entries | Where-Object { $_.Name -eq $n }) }
+            if (-not ($zip.Entries | Where-Object { $_.Name -like "*.cmd" -and $_.FullName -notlike "*_internal*" })) { $srv = @($srv) + "서버_세우기.cmd" }
             $zip.Dispose()
+            if ($srv) { throw "$f 에 기관서버 파일이 없음: $($srv -join ', ')" }
             if ($bad) { throw "$f 에 넣으면 안 되는 파일: $($bad.FullName -join ', ')" }
             "{0}: {1:N0} MB" -f $f, ((Get-Item $f).Length / 1MB)
           }

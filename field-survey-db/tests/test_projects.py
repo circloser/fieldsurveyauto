@@ -115,6 +115,7 @@ def test_sync_drops_phone_input_state(tmp_path):
 
 def test_review_states_and_server_merge(tmp_path):
     """검수 — 보완 요청은 승인이 아니고, 고쳐 보내면 '보완해 보냄', 웹의 더 새 검수는 들인다."""
+    from datetime import datetime, timedelta, timezone
     from core import fieldctx
     reg = forms.FormRegistry(tmp_path / "forms.json", tmp_path / "forms")
     reg.add({"id": "formabc123", "title": "t", "definition": {"fields": []}})
@@ -135,13 +136,14 @@ def test_review_states_and_server_merge(tmp_path):
     assert fieldctx.review_of(cur[0], ap)["state"] == "ok" and fieldctx.approval_of(cur[0], ap)["valid"]
     # 웹에 더 새 검수(다른 관리자 PC 의 보완 요청) — 들인다. 같은 시각이거나 오래된 것은 그대로
     root = a["id"]
+    later = lambda m: (datetime.now(timezone.utc) + timedelta(minutes=m)).strftime("%Y-%m-%dT%H:%M:%S.000Z")   # noqa: E731
     n = fieldctx.merge_server_reviews(reg, "formabc123", [{"root": root, "entry_id": fix["id"], "status": "fix", "note": "사진 흐림",
-                                                         "by": "최부관", "at": "2026-12-18T05:00:00.000Z"}], [a, fix])
+                                                         "by": "최부관", "at": later(60)}], [a, fix])
     ap = fieldctx.load_approvals(reg, "formabc123")
     rv = fieldctx.review_of(cur[0], ap)
     assert n == 1 and rv["state"] == "fix" and rv["name"] == "최부관"
     assert fieldctx.merge_server_reviews(reg, "formabc123", [{"root": root, "entry_id": fix["id"], "status": "ok", "by": "x",
-                                                            "at": "2026-12-18T04:00:00.000Z"}], [a, fix]) == 0
+                                                            "at": later(30)}], [a, fix]) == 0
 
 
 def test_parse_roster():
